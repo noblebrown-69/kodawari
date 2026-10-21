@@ -1,0 +1,193 @@
+#include "selftest.h"
+#include "catalog.h"
+#include "imageio.h"
+#include "photomodel.h"
+#include "thumbcache.h"
+#include "xmp.h"
+#include <QDir>
+#include <QDirIterator>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QPainter>
+#include <QTemporaryDir>
+#include <QMap>
+#include <algorithm>
+#include <cstdio>
+
+static int g_fail = 0;
+static void check(bool ok, const QString &what) {
+    std::printf("%s  %s\n", ok ? "PASS" : "FAIL", what.toUtf8().constData());
+    if (!ok) ++g_fail;
+}
+
+int makeSamples(const QString &dir, int count) {
+    QDir().mkpath(dir);
+    for (int i = 0; i < count; ++i) {
+        QImage img(i % 3 == 0 ? 2000 : 3000, i % 3 == 0 ? 3000 : 2000, QImage::Format_RGB32);
+        QPainter p(&img);
+        QLinearGradient g(0, 0, img.width(), img.height());
+        g.setColorAt(0, QColor::fromHsv((i * 37) % 360, 160, 230));
+        g.setColorAt(1, QColor::fromHsv((i * 37 + 140) % 360, 200, 60));
+        p.fillRect(img.rect(), g);
+        p.setPen(QPen(Qt::white, 3));
+        for (int y = 0; y < img.height(); y += 40) p.drawLine(0, y, img.width(), y + 20);   // focus texture
+        QFont f; f.setPixelSize(img.height() / 6); p.setFont(f);
+        p.drawText(img.rect(), Qt::AlignCenter, QStringLiteral("SAMPLE %1").arg(i + 1, 2, 10, QChar('0')));
+        p.end();
+        img.save(QStringLiteral("%1/sample_%2.jpg").arg(dir).arg(i + 1, 2, 10, QChar('0')), "JPEG", 90);
+    }
+    return 0;
+}
+
+int runSelfTest(const QString &samplesDir) {
+    std::printf("Kodawari %s self-test (LibRaw %s)\n", KODAWARI_VERSION, imageio::librawVersion().toUtf8().constData());
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temp dir");
+    const QString photos = tmp.filePath("photos");
+    makeSamples(photos, 4);
+
+    Catalog cat;
+    check(cat.open(tmp.filePath("catalog.db")), "catalog opens");
+    QVector<Photo> v = cat.importFolder(photos);
+    check(v.size() == 4, QStringLiteral("import finds 4 photos (got %1)").arg(v.size()));
+    check(cat.importFolder(photos).size() == 4, "re-import does not duplicate");
+    check(QFile::exists(photos + "/sample_01.jpg"), "import leaves files in place");
+
+    // XMP round trip, both sidecar flavours.
+    XmpMeta m; m.rating = 4; m.label = Green; m.flag = Flag::Pick;
+    check(writeXmp(v[0].path, m), "write XMP");
+    for (const QString &s : sidecarPaths(v[0].path)) check(QFile::exists(s), "sidecar " + QFileInfo(s).fileName());
+    XmpMeta r = readXmp(v[0].path);
+    check(r.rating == 4 && r.label == Green && r.flag == Flag::Pick, "XMP reads back rating/label/pick");
+    m.flag = Flag::Reject;
+    writeXmp(v[0].path, m);
+    check(readXmp(v[0].path).flag == Flag::Reject, "reject stored as xmp:Rating=-1");
+
+    // Existing darktable sidecar keeps its history; element-form Lightroom tags are updated.
+    const QString dt = QStringLiteral(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:darktable=\"http://darktable.sf.net/\""
+        " xmp:Rating=\"1\" darktable:history_end=\"3\"><darktable:history><rdf:Seq/></darktable:history>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>");
+    XmpMeta m2; m2.rating = 5; m2.label = Red;
+    const QString out = applyXmp(dt, m2);
+    check(out.contains("darktable:history_end=\"3\"") && out.contains("<darktable:history>"), "darktable history preserved");
+    const XmpMeta back = parseXmp(out);
+    check(back.rating == 5 && back.label == Red, "darktable sidecar updated");
+    const QString lr = QStringLiteral(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\">"
+        "<xmp:Rating>2</xmp:Rating><xmp:Label>Blue</xmp:Label><crs:Exposure2012>+0.50</crs:Exposure2012>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>");
+    check(parseXmp(lr).rating == 2 && parseXmp(lr).label == Blue, "Lightroom element-form XMP read");
+    const QString lr2 = applyXmp(lr, m2);
+    check(parseXmp(lr2).rating == 5 && lr2.contains("crs:Exposure2012>+0.50"), "Lightroom develop settings preserved");
+
+    // New files pick up existing sidecars on import.
+    writeXmp(v[1].path, m2);
+    Catalog cat2;
+    cat2.open(tmp.filePath("catalog2.db"));
+    QVector<Photo> v2 = cat2.importFolder(photos);
+    check(v2.size() == 4 && v2[1].rating == 5 && v2[1].label == Red, "import reads existing XMP");
+
+    // Catalog persistence.
+    Photo p = v[2]; p.rating = 3; p.flag = Flag::Pick;
+    check(cat.update(p), "catalog update");
+    bool found = false;
+    for (const Photo &q : cat.all()) if (q.id == p.id) found = q.rating == 3 && q.flag == Flag::Pick;
+    check(found, "catalog persists rating + flag");
+
+    // Previews and the thumbnail cache.
+    const imageio::Preview pv = imageio::loadPreview(v[0].path, ThumbCache::kEdge);
+    check(!pv.image.isNull() && qMax(pv.image.width(), pv.image.height()) <= ThumbCache::kEdge, "JPEG preview scaled");
+    check(pv.fullSize == QSize(2000, 3000), "JPEG full size known");
+    ThumbCache tc(tmp.filePath("thumbs"));
+    const QString cf = tc.cacheFile(v[0].path, v[0].mtime);
+    check(!ThumbCache::loadOrMake(cf, v[0].path).isNull() && QFile::exists(cf), "thumbnail written to disk cache");
+    QElapsedTimer t; t.start();
+    ThumbCache::loadOrMake(cf, v[0].path);
+    check(t.elapsed() < 50, QStringLiteral("cached thumbnail loads fast (%1 ms)").arg(t.elapsed()));
+
+    // Filters.
+    PhotoModel model(&tc);
+    QVector<Photo> fv = cat.all();
+    model.setPhotos(fv);
+    PhotoFilter f;
+    f.setSourceModel(&model);
+    f.setFlagFilter(PhotoFilter::PicksOnly);
+    check(f.rowCount() == 1, QStringLiteral("filter picks (got %1)").arg(f.rowCount()));
+    f.setFlagFilter(PhotoFilter::AllFlags);
+    f.setMinRating(3);
+    check(f.rowCount() == 1, "filter rating >= 3");
+    f.setMinRating(0);
+    check(f.rowCount() == 4, "filters clear");
+
+    // Real RAW files, when samples are present.
+    int raws = 0;
+    if (!samplesDir.isEmpty() && QDir(samplesDir).exists()) {
+        QDirIterator it(samplesDir, QDir::Files);
+        while (it.hasNext()) {
+            const QString path = it.next();
+            if (!isRawSuffix(QFileInfo(path).suffix())) continue;
+            ++raws;
+            t.restart();
+            const imageio::Preview rp = imageio::loadPreview(path, 0);
+            check(!rp.image.isNull(), QStringLiteral("RAW preview %1: %2x%3 of %4x%5 in %6 ms")
+                      .arg(QFileInfo(path).fileName()).arg(rp.image.width()).arg(rp.image.height())
+                      .arg(rp.fullSize.width()).arg(rp.fullSize.height()).arg(t.elapsed()));
+            if (raws == 1) {
+                t.restart();
+                const QImage full = imageio::decodeFull(path);
+                check(!full.isNull(), QStringLiteral("RAW full decode %1x%2 in %3 ms")
+                          .arg(full.width()).arg(full.height()).arg(t.elapsed()));
+            }
+        }
+    }
+    if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
+    std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
+    return g_fail ? 1 : 0;
+}
+
+static double pct(QVector<qint64> v, double q) {
+    if (v.isEmpty()) return 0;
+    std::sort(v.begin(), v.end());
+    return double(v[qMin(v.size() - 1, qsizetype(q * double(v.size())))]);
+}
+
+int runBench(const QStringList &dirs) {
+    int total = 0, okAll = 0;
+    QMap<QString, int> cameras, formats;
+    for (int d = 0; d < dirs.size(); ++d) {
+        QVector<qint64> thumbMs, previewMs;
+        int n = 0, ok = 0;
+        QDirIterator it(dirs[d], QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString path = it.next();
+            const QString suf = QFileInfo(path).suffix().toLower();
+            if (!isSupportedSuffix(suf)) continue;
+            ++n;
+            formats[suf]++;
+            if (isRawSuffix(suf)) cameras[imageio::cameraModel(path)]++;
+            QElapsedTimer t; t.start();
+            const imageio::Preview th = imageio::loadPreview(path, ThumbCache::kEdge);
+            thumbMs << t.elapsed();
+            t.restart();
+            const imageio::Preview pv = imageio::loadPreview(path, 0);
+            previewMs << t.elapsed();
+            if (!th.image.isNull() && !pv.image.isNull()) ++ok;
+        }
+        std::printf("folder %d: %d files, %d decoded (%.1f%%), thumb median %.0f ms p95 %.0f ms, "
+                    "loupe preview median %.0f ms p95 %.0f ms\n",
+                    d + 1, n, ok, n ? 100.0 * ok / n : 0.0, pct(thumbMs, .5), pct(thumbMs, .95),
+                    pct(previewMs, .5), pct(previewMs, .95));
+        total += n;
+        okAll += ok;
+    }
+    for (auto it = cameras.cbegin(); it != cameras.cend(); ++it)
+        std::printf("camera %s: %d\n", it.key().toUtf8().constData(), it.value());
+    for (auto it = formats.cbegin(); it != formats.cend(); ++it)
+        std::printf("format .%s: %d\n", it.key().toUtf8().constData(), it.value());
+    std::printf("total %d files, %d decoded (%.2f%%)\n", total, okAll, total ? 100.0 * okAll / total : 0.0);
+    return okAll == total ? 0 : 1;
+}

@@ -1,0 +1,19 @@
+build/
+dist/
+tools/cache/
+*.AppImage
+*.xmp
+*.db
+*.db-wal
+*.db-shm
+thumbs/
+.cache/
+# Photos and anything derived from them never go in git
+*.CR2
+*.CR3
+*.NEF
+*.ARW
+*.RAF
+*.DNG
+*.ORF
+*.RW2

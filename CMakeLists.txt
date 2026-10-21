@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.21)
+project(kodawari VERSION 0.1.0 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent)
+find_package(SQLite3 REQUIRED)
+find_package(Threads REQUIRED)
+
+# --- LibRaw, vendored and built static (third_party/LibRaw-*, LGPL-2.1 / CDDL) ---
+file(GLOB LIBRAW_DIR LIST_DIRECTORIES true ${CMAKE_SOURCE_DIR}/third_party/LibRaw-*)
+file(GLOB_RECURSE LIBRAW_SRC ${LIBRAW_DIR}/src/*.cpp)
+list(FILTER LIBRAW_SRC EXCLUDE REGEX ".*libraw_c_api\\.cpp$")
+add_library(libraw_static STATIC ${LIBRAW_SRC})
+target_include_directories(libraw_static PUBLIC ${LIBRAW_DIR})
+target_compile_definitions(libraw_static PUBLIC LIBRAW_NODLL)
+target_compile_options(libraw_static PRIVATE -w -O2)
+set_target_properties(libraw_static PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 11)
+
+set(KODAWARI_SRC
+  src/main.cpp src/catalog.cpp src/xmp.cpp src/imageio.cpp src/thumbcache.cpp
+  src/photomodel.cpp src/imageview.cpp src/mainwindow.cpp src/theme.cpp src/selftest.cpp)
+if(EXISTS ${CMAKE_SOURCE_DIR}/assets/kodawari.png)
+  list(APPEND KODAWARI_SRC assets/assets.qrc)
+endif()
+add_executable(kodawari ${KODAWARI_SRC})
+target_compile_options(kodawari PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
+target_compile_definitions(kodawari PRIVATE KODAWARI_VERSION="${PROJECT_VERSION}" QT_NO_KEYWORDS)
+target_link_libraries(kodawari PRIVATE Qt6::Widgets Qt6::Concurrent SQLite::SQLite3 libraw_static Threads::Threads)
+install(TARGETS kodawari RUNTIME DESTINATION bin)

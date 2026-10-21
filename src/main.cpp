@@ -1,0 +1,76 @@
+// こだわり Kodawari — cull, rate and label RAW shoots, Lightroom-style.
+#include "catalog.h"
+#include "mainwindow.h"
+#include "selftest.h"
+#include "theme.h"
+#include "thumbcache.h"
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QStandardPaths>
+#include <QThreadPool>
+#include <QTimer>
+#include <cstdio>
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    QApplication::setApplicationName(QStringLiteral("kodawari"));
+    QApplication::setApplicationDisplayName(QStringLiteral("こだわり Kodawari"));
+    QApplication::setApplicationVersion(QStringLiteral(KODAWARI_VERSION));
+    qRegisterMetaType<Photo>();
+
+    QCommandLineParser cli;
+    cli.setApplicationDescription(QStringLiteral("Kodawari: cull, rate and label RAW shoots."));
+    cli.addHelpOption();
+    cli.addVersionOption();
+    QCommandLineOption selfTest("self-test", "Run headless checks and exit.");
+    QCommandLineOption samples("samples", "Sample RAW folder for --self-test.", "dir",
+                               QStringLiteral("~/kodawari-samples"));
+    QCommandLineOption makeSamplesOpt("make-samples", "Write synthetic JPEGs into <dir> and exit.", "dir");
+    QCommandLineOption catalogOpt("catalog", "Catalog file.", "file");
+    QCommandLineOption screenshot("screenshot", "Render the window to <png> and exit.", "png");
+    QCommandLineOption view("view", "Start in grid, loupe or compare.", "name", "grid");
+    QCommandLineOption icon("render-icon", "Write the app icon to <png> and exit.", "png");
+    QCommandLineOption bench("bench", "Read-only timing over the given folders; prints numbers only.");
+    cli.addOptions({bench, selfTest, samples, makeSamplesOpt, catalogOpt, screenshot, view, icon});
+    cli.addPositionalArgument("folder", "Folder to import (files are never moved).");
+    cli.process(app);
+
+    if (cli.isSet(bench)) return runBench(cli.positionalArguments());
+    if (cli.isSet(selfTest)) return runSelfTest(cli.value(samples));
+    if (cli.isSet(makeSamplesOpt)) return makeSamples(cli.value(makeSamplesOpt), 12);
+    if (cli.isSet(icon)) return theme::renderIcon(512).save(cli.value(icon)) ? 0 : 1;
+
+    theme::apply(app);
+    const QString data = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    Catalog catalog;
+    const QString catFile = cli.isSet(catalogOpt) ? cli.value(catalogOpt) : data + "/catalog.db";
+    if (!catalog.open(catFile)) {
+        std::fprintf(stderr, "kodawari: cannot open catalog %s: %s\n", catFile.toUtf8().constData(),
+                     catalog.error().toUtf8().constData());
+        return 1;
+    }
+    ThumbCache thumbs(cache + "/thumbs");
+    MainWindow w(catalog, thumbs);
+    if (!cli.positionalArguments().isEmpty()) w.importFolder(cli.positionalArguments().constFirst());
+    const QString v = cli.value(view);
+    w.showView(v == "loupe" ? MainWindow::Loupe : v == "compare" ? MainWindow::Compare : MainWindow::Grid);
+    w.show();
+
+    if (cli.isSet(screenshot)) {
+        const QString out = cli.value(screenshot);
+        auto *timer = new QTimer(&app);
+        int ticks = 0;
+        QObject::connect(timer, &QTimer::timeout, &app, [&w, &thumbs, out, &ticks] {
+            if (++ticks < 40 && (thumbs.pending() > 0 || ticks < 15)) return;   // let previews land
+            w.grab().save(out);
+            QApplication::quit();
+        });
+        timer->start(250);
+    }
+    const int rc = QApplication::exec();
+    QThreadPool::globalInstance()->waitForDone();
+    thumbs.waitForDone();
+    return rc;
+}

@@ -1,0 +1,62 @@
+#pragma once
+#include "photo.h"
+#include <QAbstractListModel>
+#include <QHash>
+#include <QPixmap>
+#include <QSortFilterProxyModel>
+#include <QStyledItemDelegate>
+#include <QVector>
+
+class ThumbCache;
+
+class PhotoModel : public QAbstractListModel {
+    Q_OBJECT
+public:
+    enum Roles { PhotoRole = Qt::UserRole + 1, ThumbRole };
+    PhotoModel(ThumbCache *thumbs, QObject *parent = nullptr);
+    void setPhotos(QVector<Photo> photos);
+    const Photo &photo(int row) const { return m_photos[row]; }
+    void setPhoto(int row, const Photo &p);
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QPixmap thumb(int row) const;
+private:
+    void onThumb(qint64 id, const QImage &img);
+    ThumbCache *m_thumbs;
+    QVector<Photo> m_photos;
+    QHash<qint64, int> m_rowOf;
+    mutable QHash<qint64, QPixmap> m_pix;
+};
+
+// Lightroom-style library filter: flag, minimum rating, colour label.
+class PhotoFilter : public QSortFilterProxyModel {
+    Q_OBJECT
+public:
+    enum FlagFilter { AllFlags, PicksOnly, Unflagged, RejectsOnly, NotRejected };
+    using QSortFilterProxyModel::QSortFilterProxyModel;
+    void setFlagFilter(int f) { m_flag = f; invalidateFilter(); }
+    void setMinRating(int r) { m_minRating = r; invalidateFilter(); }
+    void setLabel(int l) { m_label = l; invalidateFilter(); }
+    void refilter() { invalidateFilter(); }
+    bool isFiltering() const { return m_flag != AllFlags || m_minRating > 0 || m_label > 0; }
+protected:
+    bool filterAcceptsRow(int row, const QModelIndex &parent) const override;
+private:
+    int m_flag = AllFlags, m_minRating = 0, m_label = 0;
+};
+
+// Draws a cell: thumbnail, pick/reject flag, stars, label chip, file name.
+class PhotoDelegate : public QStyledItemDelegate {
+    Q_OBJECT
+public:
+    PhotoDelegate(QSize cell, bool compact, QObject *parent = nullptr)
+        : QStyledItemDelegate(parent), m_cell(cell), m_compact(compact) {}
+    void setCell(QSize s) { m_cell = s; }
+    void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
+    QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override { return m_cell; }
+private:
+    QSize m_cell;
+    bool m_compact;
+};
+
+QColor labelColor(int label);
