@@ -803,6 +803,7 @@ void MainWindow::showView(View v) {
     m_stack->setCurrentIndex(int(v));
     m_viewActions[int(v)]->setChecked(true);
     if (v == Grid) m_grid->setFocus();
+    else if (qobject_cast<QLineEdit *>(QApplication::focusWidget()) || !QApplication::focusWidget()) setFocus();   // keys go to culling, not the search box
     onCurrentChanged();
 }
 

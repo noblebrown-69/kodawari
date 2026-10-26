@@ -5,13 +5,19 @@
 #include "develop.h"
 #include "exif.h"
 #include "imageview.h"
+#include "mainwindow.h"
 #include "panels.h"
 #include "exporter.h"
 #include "imageio.h"
 #include "photomodel.h"
 #include "thumbcache.h"
 #include "xmp.h"
+#include <QApplication>
 #include <QDir>
+#include <QKeyEvent>
+#include <QRegularExpression>
+#include <QStatusBar>
+#include <QToolBar>
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
@@ -569,6 +575,55 @@ int runSelfTest(const QString &samplesDir) {
                           .arg(full.width()).arg(full.height()).arg(t.elapsed()));
             }
         }
+    }
+    // Cull mode (F11) and the three passes, driven through real key events on a MainWindow.
+    {
+        QTemporaryDir ct;
+        makeSamples(ct.filePath("cull"), 6);
+        Catalog cc; cc.open(ct.filePath("cull.db"));
+        ThumbCache cth(ct.filePath("thumbs"));
+        MainWindow w(cc, cth);
+        w.importFolder(ct.filePath("cull"));
+        w.showView(MainWindow::Loupe);
+        w.show();
+        auto pump = [] { for (int i = 0; i < 5; ++i) QCoreApplication::processEvents(); };
+        auto key = [&](int k, Qt::KeyboardModifiers mods = Qt::NoModifier) {
+            pump();
+            QKeyEvent ev(QEvent::KeyPress, k, mods);
+            QWidget *fw = QApplication::focusWidget();
+            QApplication::sendEvent(fw && fw->window() == &w ? fw : static_cast<QWidget *>(&w), &ev);
+            pump();
+        };
+        auto field = [&](const QString &name) {
+            const QRegularExpressionMatch mm = QRegularExpression(QStringLiteral("\\b%1=(-?\\d+)").arg(name)).match(w.debugState());
+            return mm.hasMatch() ? mm.captured(1).toInt() : -99;
+        };
+        auto toolbarsVisible = [&] { int n = 0; for (QToolBar *tb : w.findChildren<QToolBar *>()) n += tb->isVisible(); return n; };
+        const int tbBefore = toolbarsVisible();
+        pump();
+        key(Qt::Key_F11);
+        check(field("cull") == 1 && toolbarsVisible() == 0 && w.isFullScreen() && !w.statusBar()->isVisible(),
+              "cull mode: full screen, toolbars and status bar hidden");
+        key(Qt::Key_P); key(Qt::Key_P); key(Qt::Key_P);
+        check(field("row") == 3, QStringLiteral("cull mode auto-advances after each flag (row %1)").arg(field("row")));
+        key(Qt::Key_X);
+        key(Qt::Key_F11);
+        check(field("cull") == 0 && toolbarsVisible() == tbBefore && !w.isFullScreen() && w.statusBar()->isVisible(),
+              QStringLiteral("leaving cull mode restores the layout (%1 toolbars)").arg(toolbarsVisible()));
+        check(field("visible") == 6, "pass 1 shows all 6 photos");
+        key(Qt::Key_2, Qt::ControlModifier);
+        check(field("pass") == 2 && field("visible") == 3 && field("row") == 0, QStringLiteral("pass 2: picks only (%1 visible)").arg(field("visible")));
+        key(Qt::Key_2);
+        key(Qt::Key_End);
+        key(Qt::Key_5);
+        key(Qt::Key_3, Qt::ControlModifier);
+        check(field("pass") == 3 && field("visible") == 2 && field("rating") == 5,
+              QStringLiteral("pass 3: rated picks, best first (%1 visible, top rating %2)").arg(field("visible")).arg(field("rating")));
+        key(Qt::Key_1, Qt::ControlModifier);
+        check(field("pass") == 1 && field("visible") == 6, "pass 1 again shows everything");
+        int picks = 0, rejects = 0;
+        for (const Photo &ph : cc.all()) { picks += ph.flag == Flag::Pick; rejects += ph.flag == Flag::Reject; }
+        check(picks == 3 && rejects == 1, QStringLiteral("cull flags saved to catalog (%1 picks, %2 reject)").arg(picks).arg(rejects));
     }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
