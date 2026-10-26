@@ -16,11 +16,18 @@ public:
     PhotoModel(ThumbCache *thumbs, QObject *parent = nullptr);
     void setPhotos(QVector<Photo> photos);
     const Photo &photo(int row) const { return m_photos[row]; }
+    int rowOfId(qint64 id) const { return m_rowOf.value(id, -1); }
     void setPhoto(int row, const Photo &p);
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
     QPixmap thumb(int row) const;
+    // Bursts: consecutive frames from one camera <= 2 s apart form a stack.
+    int stackIndex(int row) const { return m_stackIndex.value(row); }
+    int stackSize(int row) const { return m_stackSize.value(row, 1); }
+    QVector<int> stackRows(int row) const;
 private:
+    void computeStacks();
+    QVector<int> m_stackIndex, m_stackSize, m_stackStart;
     void onThumb(qint64 id, const QImage &img);
     ThumbCache *m_thumbs;
     QVector<Photo> m_photos;
@@ -37,12 +44,16 @@ public:
     void setFlagFilter(int f) { m_flag = f; invalidateFilter(); }
     void setMinRating(int r) { m_minRating = r; invalidateFilter(); }
     void setLabel(int l) { m_label = l; invalidateFilter(); }
+    void setSearch(const QString &s) { m_search = s.trimmed(); invalidateFilter(); }
+    void setCollapseStacks(bool on) { m_collapse = on; invalidateFilter(); }
+    bool collapseStacks() const { return m_collapse; }
     void refilter() { invalidateFilter(); }
-    bool isFiltering() const { return m_flag != AllFlags || m_minRating > 0 || m_label > 0; }
 protected:
     bool filterAcceptsRow(int row, const QModelIndex &parent) const override;
 private:
     int m_flag = AllFlags, m_minRating = 0, m_label = 0;
+    QString m_search;
+    bool m_collapse = false;
 };
 
 // Draws a cell: thumbnail, pick/reject flag, stars, label chip, file name.

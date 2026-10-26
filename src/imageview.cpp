@@ -12,6 +12,9 @@ ImageView::ImageView(QWidget *parent) : QWidget(parent) {
 void ImageView::setImage(const QImage &img, QSize fullSize) {
     m_img = img;
     m_full = fullSize.isValid() ? fullSize : img.size();
+    // Zoom (and its centre) persists across photos, so eyes can be compared
+    // frame to frame through a burst.
+    if (m_zoomed && needsFull()) Q_EMIT fullResolutionWanted();
     update();
 }
 

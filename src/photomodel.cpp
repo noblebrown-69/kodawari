@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QPainter>
 #include <QPainterPath>
+#include <algorithm>
 
 QColor labelColor(int label) {
     switch (label) {
@@ -23,6 +24,14 @@ PhotoModel::PhotoModel(ThumbCache *thumbs, QObject *parent) : QAbstractListModel
 void PhotoModel::setPhotos(QVector<Photo> photos) {
     beginResetModel();
     m_photos = std::move(photos);
+    // Capture-time order (Lightroom's default); untimed files keep path order.
+    std::stable_sort(m_photos.begin(), m_photos.end(), [](const Photo &a, const Photo &b) {
+        if (!a.taken || !b.taken) return a.path < b.path;
+        if (a.taken != b.taken) return a.taken < b.taken;
+        if (a.subsec != b.subsec) return a.subsec < b.subsec;
+        return a.path < b.path;
+    });
+    computeStacks();
     m_rowOf.clear();
     for (int i = 0; i < m_photos.size(); ++i) m_rowOf.insert(m_photos[i].id, i);
     endResetModel();
@@ -32,6 +41,29 @@ void PhotoModel::setPhoto(int row, const Photo &p) {
     m_photos[row] = p;
     const QModelIndex i = index(row);
     Q_EMIT dataChanged(i, i);
+}
+
+void PhotoModel::computeStacks() {
+    const int n = int(m_photos.size());
+    m_stackIndex = QVector<int>(n, 0);
+    m_stackSize = QVector<int>(n, 1);
+    m_stackStart = QVector<int>(n, 0);
+    int start = 0;
+    for (int i = 1; i <= n; ++i) {
+        const bool joins = i < n && m_photos[i].taken && m_photos[i - 1].taken &&
+                           m_photos[i].camera == m_photos[i - 1].camera &&
+                           m_photos[i].taken - m_photos[i - 1].taken <= 2;
+        if (joins) continue;
+        for (int k = start; k < i; ++k) { m_stackIndex[k] = k - start; m_stackSize[k] = i - start; m_stackStart[k] = start; }
+        start = i;
+    }
+}
+
+QVector<int> PhotoModel::stackRows(int row) const {
+    QVector<int> out;
+    if (row < 0 || row >= m_photos.size()) return out;
+    for (int k = m_stackStart[row]; k < m_stackStart[row] + m_stackSize[row]; ++k) out << k;
+    return out;
 }
 
 int PhotoModel::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : int(m_photos.size()); }
@@ -75,6 +107,15 @@ bool PhotoFilter::filterAcceptsRow(int row, const QModelIndex &parent) const {
     }
     if (p.rating < m_minRating) return false;
     if (m_label > 0 && p.label != m_label) return false;
+    if (m_collapse) {
+        const auto *m = static_cast<const PhotoModel *>(sourceModel());
+        if (m->stackIndex(row) != 0) return false;
+    }
+    if (!m_search.isEmpty()) {
+        const QString hay = QFileInfo(p.path).fileName() + ' ' + p.keywords.join(' ') + ' ' + p.camera;
+        for (const QString &w : m_search.split(' ', Qt::SkipEmptyParts))
+            if (!hay.contains(w, Qt::CaseInsensitive)) return false;
+    }
     return true;
 }
 
@@ -118,6 +159,27 @@ void PhotoDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QM
         const QRect b(imgArea.right() - 14, imgArea.top() + 4, 14, 14);
         QPainterPath c; c.addRoundedRect(b, 3, 3);
         p->fillPath(c, labelColor(ph.label));
+    }
+    // Stack badge, bottom-right of the image: position in burst / burst size.
+    const auto *pm = qobject_cast<const PhotoModel *>(idx.model()) ? static_cast<const PhotoModel *>(idx.model()) : nullptr;
+    int srow = idx.row();
+    if (!pm) {
+        if (auto *proxy = qobject_cast<const QSortFilterProxyModel *>(idx.model())) {
+            pm = qobject_cast<const PhotoModel *>(proxy->sourceModel());
+            srow = proxy->mapToSource(idx).row();
+        }
+    }
+    if (pm && pm->stackSize(srow) > 1) {
+        p->save();
+        const QString t = QStringLiteral("%1/%2").arg(pm->stackIndex(srow) + 1).arg(pm->stackSize(srow));
+        QFont f = p->font(); f.setPointSizeF(f.pointSizeF() * 0.8); f.setBold(true); p->setFont(f);
+        const int w = p->fontMetrics().horizontalAdvance(t) + 10;
+        const QRect b(imgArea.right() - w, imgArea.bottom() - 18, w, 18);
+        QPainterPath c; c.addRoundedRect(b, 4, 4);
+        p->fillPath(c, QColor(0, 0, 0, 170));
+        p->setPen(theme::kCyan);
+        p->drawText(b, Qt::AlignCenter, t);
+        p->restore();
     }
     if (!m_compact) {
         const QRect foot(cell.left() + 8, cell.bottom() - footer + 2, cell.width() - 16, footer - 4);
