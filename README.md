@@ -48,6 +48,32 @@ darktable read.
 ![survey](docs/screenshots/survey.png)
 ![loupe](docs/screenshots/loupe.png)
 
+## 0.3 additions
+- **Library sidebar (Tab).** Recent folders (last 10), collections and smart albums, and a folder tree.
+  Folders and collections open unfiltered; a smart album restores its saved filter.
+- **Collections and smart albums.** Right-click → *Add to collection*; *Save as smart album…* stores the
+  current filter bar across the whole catalog. Both live in the catalog (schema v3).
+- **Filter bar and sort.** Flag, rating, colour label, keyword, camera, focus (sharp/soft) and search
+  (name, keyword, camera, lens). Sort by capture time, name, rating or sharpness.
+- **Colour labels 6–9** (red, yellow, green, blue as in Lightroom); purple from the right-click menu.
+- **RAW+JPEG pairs** show as one frame with a `RAW+JPG` badge; ratings, flags, labels and keywords go to both.
+- **Find Similar (F).** A 64-bit perceptual hash (dHash); frames within 12 bits are shown. Esc or F clears.
+- **Sharpness score** (0–100, best 1/25 tile of the thumbnail by Laplacian variance) in the loupe caption,
+  a `SOFT` badge under 40, a focus filter, and **Z** zooms to 100% at the sharpest spot.
+  Analysis costs about 0.6 ms per photo in the background.
+- **Lens** in the overlay and search. **Watch folder:** new photos in the open folder appear within ~1.5 s,
+  keeping your place and undo history.
+- **Develop:** a 5-point tone curve (blacks, darks, mids, lights, whites), clarity and texture,
+  straighten (auto-crop, no empty corners) and per-side crop. Processing runs at 16 bits per channel;
+  exports from RAW decode at 16 bits and are only reduced to 8 bits when the JPEG is written.
+- **Export:** long edge, JPEG quality, output sharpening and a file-name template
+  (`{name} {date} {seq} {profile} {rating}`) are editable and remembered per profile.
+- **Memory:** preview and full-resolution caches have byte budgets (192 MB and 256 MB) and full RAW
+  decodes run one at a time.
+
+![library](docs/screenshots/library.png)
+![develop](docs/screenshots/develop.png)
+
 ## Build and run
 ```
 cmake -S . -B build -G Ninja && cmake --build build

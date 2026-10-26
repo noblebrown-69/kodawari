@@ -13,7 +13,7 @@ Still open (culling):
 - Collections and smart albums (saved searches), a folder tree, RAW+JPEG pairing, and watch folders.
 - Lens and focal length in the overlay (needs EXIF beyond what the catalog has now).
 
-## Phase 2: develop (basic sliders shipped in 0.2, in 8-bit on previews and export)
+## Phase 2: develop (sliders in 0.2; tone curve, clarity/texture, crop/straighten and a 16-bit pipeline in 0.3)
 Start by driving a proven engine instead of writing one:
 - **darktable-cli** with a generated XMP history (exposure, filmic/sigmoid, colour balance rgb,
   white balance). Rendered in the background into a preview cache.
@@ -30,10 +30,20 @@ Start by driving a proven engine instead of writing one:
   HSL, tone curve, Texture/Clarity/Dehaze and grain onto the Phase 2 engine. Report anything that can't be mapped.
 - A native preset format in TOML, with a preset browser and hover preview.
 
-## Phase 4: export (profiles, metadata stripping, text watermark and background export shipped in 0.2)
+## Phase 4: export (profiles, metadata stripping, watermark, background export in 0.2; editable size/quality, rename templates, output sharpening in 0.3)
 - Export profiles: Web (long edge 2048, sRGB, q85), Client (full size, q95), Print (TIFF 16-bit, Adobe RGB), Instagram (1080×1350).
 - Renaming templates, metadata stripping (GPS off by default), and text or PNG watermarks with position, opacity and scale.
 - Background export queue with progress.
+
+## Culling, done in 0.3
+RAW+JPEG pairing, library sidebar, collections and smart albums, filter bar and sort, colour labels 6–9,
+Find Similar (dHash), sharpness score with zoom-to-focus, lens info, watch folder.
+
+## Still open
+- Eye-open / blink detection: skipped; no cheap method without a large face model.
+- Print profile (16-bit TIFF, Adobe RGB), PNG watermarks with position/opacity.
+- Interactive crop handles and an on-image curve editor (0.3 uses sliders).
+- Peak memory during a full 24–26 MP RAW decode is ~0.75 GB (LibRaw working buffers).
 
 ## Phase 5: masks
 - Brush, linear and radial masks first. Then subject/skin masks from a local

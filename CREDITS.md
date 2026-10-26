@@ -11,10 +11,12 @@
 ## Ideas borrowed (no code copied)
 | Idea | From | Where in Kodawari |
 |---|---|---|
-| Burst/similar grouping kept in sync with the grid; "Find Similar" (perceptual hash) is planned next | LightCraft v0.12–v0.14 ([releases](https://github.com/storytold/lightcraft/releases)) | `photomodel.cpp` stacks |
+| Burst/similar grouping kept in sync with the grid; "Find Similar" (perceptual hash, dHash idea from Neal Krawetz's "Kind of Like That", own code) | LightCraft v0.12–v0.14 ([releases](https://github.com/storytold/lightcraft/releases)) | `photomodel.cpp` stacks |
 | Fast keyword entry (Ctrl+K) and keywords in `dc:subject` | LightCraft keyword shortcuts | `MainWindow::editKeywords`, `xmp.cpp` |
 | Escaping/stripping XML-forbidden characters in XMP | LightCraft v0.14 fix | `xmp.cpp` escape helpers |
-| Smart albums (saved searches): roadmap | LightCraft | ROADMAP |
+| Smart albums (saved searches) | LightCraft | `MainWindow::saveSmartAlbum`, catalog `collections` |
+| Monotone tone curve (Fritsch–Carlson interpolation) | Fritsch & Carlson, 1980 (published method) | `develop.cpp` `evalCurve` |
+| Sharpness by Laplacian variance | Pech-Pacheco et al., 2000 (published method) | `analysis.cpp` |
 | Prefetching the full-resolution image before zoom is requested | darktable 5.4 (pre-calculating a larger area on zoom) | `MainWindow::requestFull` dwell prefetch |
 | Workspaces and local AI masks (SAM-style, ONNX, CPU first): roadmap | darktable 5.4/5.6 ([5.6.0 notes](https://github.com/darktable-org/darktable/releases/tag/release-5.6.0)) | ROADMAP Phase 5 |
 
