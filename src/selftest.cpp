@@ -136,7 +136,7 @@ int runSelfTest(const QString &samplesDir) {
             check(!rp.image.isNull(), QStringLiteral("RAW preview %1: %2x%3 of %4x%5 in %6 ms")
                       .arg(QFileInfo(path).fileName()).arg(rp.image.width()).arg(rp.image.height())
                       .arg(rp.fullSize.width()).arg(rp.fullSize.height()).arg(t.elapsed()));
-            if (raws == 1) {
+            {
                 t.restart();
                 const QImage full = imageio::decodeFull(path);
                 check(!full.isNull(), QStringLiteral("RAW full decode %1x%2 in %3 ms")

@@ -11,6 +11,7 @@ endif()
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent)
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
+find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 # --- LibRaw, vendored and built static (third_party/LibRaw-*, LGPL-2.1 / CDDL) ---
 file(GLOB LIBRAW_DIR LIST_DIRECTORIES true ${CMAKE_SOURCE_DIR}/third_party/LibRaw-*)
@@ -19,7 +20,8 @@ list(FILTER LIBRAW_SRC EXCLUDE REGEX ".*libraw_c_api\\.cpp$")
 add_library(libraw_static STATIC ${LIBRAW_SRC})
 target_include_directories(libraw_static PUBLIC ${LIBRAW_DIR})
 target_compile_definitions(libraw_static PUBLIC LIBRAW_NODLL)
-target_compile_options(libraw_static PRIVATE -w -O2)
+target_compile_options(libraw_static PRIVATE -w -O3)
+target_link_libraries(libraw_static PUBLIC OpenMP::OpenMP_CXX)
 set_target_properties(libraw_static PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 11)
 
 set(KODAWARI_SRC

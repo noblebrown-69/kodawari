@@ -49,8 +49,11 @@ QImage decodeFull(const QString &path, bool halfSize) {
     p.output_bps = 8;
     p.output_color = 1;   // sRGB
     p.half_size = halfSize ? 1 : 0;
-    p.user_qual = halfSize ? 0 : 3;   // AHD for 100% views
-    if (raw->unpack() != LIBRAW_SUCCESS || raw->dcraw_process() != LIBRAW_SUCCESS) return {};
+    if (raw->unpack() != LIBRAW_SUCCESS) return {};
+    // Bayer: AHD (crisp edges for eye checks). X-Trans: the 1-pass Markesteijn,
+    // ~4x faster than 3-pass and visually equivalent at 100% for focus checks.
+    p.user_qual = halfSize ? 0 : (raw->imgdata.idata.filters == 9 ? 2 : 3);
+    if (raw->dcraw_process() != LIBRAW_SUCCESS) return {};
     int err = 0;
     return fromProcessed(raw->dcraw_make_mem_image(&err));   // LibRaw applies the flip
 }
