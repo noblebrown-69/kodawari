@@ -64,6 +64,11 @@ void ImageView::zoomToNormalized(QPointF c) {
 }
 
 void ImageView::paintEvent(QPaintEvent *) {
+    paintContent();
+    Q_EMIT painted();   // flip-latency measurement
+}
+
+void ImageView::paintContent() {
     QPainter p(this);
     p.fillRect(rect(), theme::kBg);
     if (m_img.isNull()) {

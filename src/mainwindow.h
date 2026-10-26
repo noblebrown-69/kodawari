@@ -4,6 +4,7 @@
 #include "photo.h"
 #include <QHash>
 #include <QList>
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <atomic>
 #include <functional>
@@ -38,6 +39,7 @@ public:
     void showView(View v);
     int visibleCount() const;
     QString debugState() const;   // for --script checks
+    QString flipStats() const;    // loupe flip latency: n, median, p95, preview hit rate
     // --script verbs: collect:NAME, smart:NAME, open:NAME, folder:PATH, filter:STATE, rate:N
     bool scriptCommand(const QString &verb, const QString &arg);
 
@@ -75,6 +77,10 @@ private:
     void buildSidebar();
     void refreshSidebar();
     void highlightSidebar();
+    void setCullMode(bool on);   // F11: full-screen first-pass cull
+    void setPass(int pass);      // Ctrl+1 all, Ctrl+2 picks, Ctrl+3 rated picks
+    void setGridCell(int width);
+    void prefetchAround(int row);
     void refreshFilterChoices();
     void setPhotos(const QVector<Photo> &photos);
     void rescanFolder();
@@ -110,6 +116,17 @@ private:
     QFileSystemWatcher *m_watcher = nullptr;
     QTimer *m_rescan = nullptr;
     QString m_folder;
+    bool m_cull = false;
+    int m_pass = 1;
+    bool m_cullWasMax = false, m_cullAuto = false;
+    QByteArray m_cullState;
+    QElapsedTimer m_flipClock;
+    bool m_flipPending = false, m_loupeSharp = false;
+    QVector<double> m_flipMs;
+    int m_flipHits = 0;
+    int m_previewEdge = 2560;
+    class PhotoDelegate *m_gridDelegate = nullptr;
+    class QSlider *m_zoomSlider = nullptr;
     QStringList m_folderFiles;
     qint64 m_collection = 0;
     std::atomic<int> m_analysisGen{0};

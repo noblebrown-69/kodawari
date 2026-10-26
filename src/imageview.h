@@ -22,8 +22,10 @@ public:
     bool needsFull() const { return m_full.isValid() && m_img.width() < m_full.width(); }
 Q_SIGNALS:
     void fullResolutionWanted();
+    void painted();
 protected:
     void paintEvent(QPaintEvent *) override;
+    void paintContent();
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;

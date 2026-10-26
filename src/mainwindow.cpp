@@ -1,4 +1,7 @@
 #include "mainwindow.h"
+#include <QGuiApplication>
+#include <QScreen>
+#include <QSlider>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -96,7 +99,8 @@ MainWindow::MainWindow(Catalog &catalog, ThumbCache &thumbs)
     m_grid->setUniformItemSizes(true);
     m_grid->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_grid->setModel(m_filter);
-    m_grid->setItemDelegate(new PhotoDelegate(QSize(232, 236), false, m_grid));
+    m_gridDelegate = new PhotoDelegate(QSize(232, 236), false, m_grid);
+    m_grid->setItemDelegate(m_gridDelegate);
     m_grid->setSpacing(2);
     connect(m_grid, &QListView::doubleClicked, this, [this] { showView(Loupe); });
 
@@ -138,6 +142,26 @@ MainWindow::MainWindow(Catalog &catalog, ThumbCache &thumbs)
     buildSidebar();
     m_status = new QLabel;
     statusBar()->addWidget(m_status, 1);
+    // Lightroom-style grid zoom (also Ctrl+= / Ctrl+-).
+    m_zoomSlider = new QSlider(Qt::Horizontal);
+    m_zoomSlider->setRange(110, 420);
+    m_zoomSlider->setFixedWidth(140);
+    m_zoomSlider->setFocusPolicy(Qt::NoFocus);
+    m_zoomSlider->setToolTip(QStringLiteral("Thumbnail size (Ctrl+= / Ctrl+-)"));
+    statusBar()->addPermanentWidget(new QLabel(QStringLiteral("▫")));
+    statusBar()->addPermanentWidget(m_zoomSlider);
+    statusBar()->addPermanentWidget(new QLabel(QStringLiteral("◻")));
+    connect(m_zoomSlider, &QSlider::valueChanged, this, &MainWindow::setGridCell);
+    m_zoomSlider->setValue(QSettings().value("grid/cell", 232).toInt());
+    // Loupe previews only need screen resolution; 100% uses the full decode.
+    if (QScreen *sc = QGuiApplication::primaryScreen())
+        m_previewEdge = qMax(2560, int(qMax(sc->size().width(), sc->size().height()) * sc->devicePixelRatio()));
+    connect(m_loupe, &ImageView::painted, this, [this] {
+        if (!m_flipPending) return;
+        m_flipPending = false;
+        m_flipMs << double(m_flipClock.nsecsElapsed()) / 1e6;
+        if (m_loupeSharp) ++m_flipHits;
+    });
     qApp->installEventFilter(this);
     updateStatus();
 }
@@ -656,7 +680,64 @@ void MainWindow::setCurrentProxyRow(int row) {
     for (auto *s : m_strips) s->scrollTo(i, QAbstractItemView::PositionAtCenter);
 }
 
+void MainWindow::setGridCell(int width) {
+    m_gridDelegate->setCell(QSize(width, width + 4));
+    m_grid->setSpacing(m_grid->spacing());   // relayout
+    QSettings().setValue("grid/cell", width);
+}
+
+void MainWindow::setCullMode(bool on) {
+    if (on == m_cull) return;
+    m_cull = on;
+    if (on) {   // save before hiding anything, so leaving restores the layout exactly
+        m_cullState = saveState();
+        m_cullWasMax = isMaximized();
+        m_cullAuto = m_autoAdvance->isChecked();
+    }
+    for (QToolBar *t : findChildren<QToolBar *>()) t->setVisible(!on);
+    for (QListView *s : m_strips) s->setVisible(!on);
+    m_develop->setVisible(!on);
+    statusBar()->setVisible(!on);
+    if (on) {
+        m_sidebar->hide();
+        m_autoAdvance->setChecked(true);
+        if (m_view != Loupe) showView(Loupe);
+        showFullScreen();
+    } else {
+        restoreState(m_cullState);
+        for (QToolBar *t : findChildren<QToolBar *>()) t->setVisible(true);
+        m_autoAdvance->setChecked(m_cullAuto);
+        if (m_cullWasMax) showMaximized(); else showNormal();
+    }
+    refreshViews();
+    onCurrentChanged();
+}
+
+void MainWindow::setPass(int pass) {
+    m_pass = qBound(1, pass, 3);
+    // 1: everything, P/X.  2: picks only, rate them.  3: rated picks, best first.
+    m_flagBox->setCurrentIndex(m_pass == 1 ? PhotoFilter::AllFlags : PhotoFilter::PicksOnly);
+    m_ratingBox->setCurrentIndex(m_pass == 3 ? 1 : 0);
+    m_sortBox->setCurrentIndex(m_pass == 3 ? 2 : 0);
+    setCurrentProxyRow(0);
+    statusBar()->showMessage(QStringLiteral("Pass %1: %2 (%3 photos)").arg(m_pass)
+        .arg(m_pass == 1 ? QStringLiteral("pick or reject everything") : m_pass == 2 ? QStringLiteral("rate the picks") : QStringLiteral("rated picks, best first"))
+        .arg(visibleCount()), 4000);
+    refreshViews();
+}
+
+QString MainWindow::flipStats() const {
+    if (m_flipMs.isEmpty()) return QStringLiteral("flips=0");
+    QVector<double> v = m_flipMs;
+    std::sort(v.begin(), v.end());
+    auto q = [&v](double f) { return v[qMin(v.size() - 1, qsizetype(f * double(v.size())))]; };
+    return QStringLiteral("flips=%1 median=%2ms p95=%3ms max=%4ms sharp=%5%")
+        .arg(v.size()).arg(q(0.5), 0, 'f', 1).arg(q(0.95), 0, 'f', 1).arg(v.last(), 0, 'f', 1)
+        .arg(100.0 * m_flipHits / double(v.size()), 0, 'f', 0);
+}
+
 void MainWindow::move(int delta) {
+    if (m_view == Loupe) { m_flipClock.start(); m_flipPending = true; }
     if (m_view == Survey && !m_surveyRows.isEmpty()) {
         const int cur = sourceRow(currentProxyRow());
         const int at = qBound(0, int(m_surveyRows.indexOf(cur)) + delta, int(m_surveyRows.size()) - 1);
@@ -754,6 +835,9 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     if (ctrl) {
         switch (key) {
         case Qt::Key_Z: undo(); return true;
+        case Qt::Key_1: case Qt::Key_2: case Qt::Key_3: setPass(key - Qt::Key_0); return true;
+        case Qt::Key_Equal: case Qt::Key_Plus: m_zoomSlider->setValue(m_zoomSlider->value() + 40); return true;
+        case Qt::Key_Minus: m_zoomSlider->setValue(m_zoomSlider->value() - 40); return true;
         case Qt::Key_K: editKeywords(); return true;
         case Qt::Key_F: m_search->setFocus(); m_search->selectAll(); return true;
         case Qt::Key_Comma: preferences(); return true;
@@ -804,7 +888,9 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
         return true;
     case Qt::Key_Home: setCurrentProxyRow(0); return true;
     case Qt::Key_End: setCurrentProxyRow(visibleCount() - 1); return true;
+    case Qt::Key_F11: setCullMode(!m_cull); return true;
     case Qt::Key_Escape:
+        if (m_cull) { setCullMode(false); return true; }
         if (m_filter->similarActive()) { findSimilar(); return true; }
         showView(Grid);
         return true;
@@ -854,15 +940,23 @@ void MainWindow::onCurrentChanged() {
     const int row = currentProxyRow();
     refreshViews();
     if (row >= 0 && row < visibleCount()) m_develop->setAdjust(Adjust::parse(m_model->photo(sourceRow(row)).develop));
-    // Prefetch the next two so arrowing through a shoot never waits.
-    if (m_view != Grid)
-        for (int d = 1; d <= 2; ++d)
-            if (row + d < visibleCount()) {
-                const Photo &p = m_model->photo(sourceRow(row + d));
-                requestPreview(p.id, p.path);
-            }
+    if (m_view != Grid) prefetchAround(row);
     if (m_view == Loupe) m_dwell->start();
     updateStatus();
+}
+
+// Preloads neighbours, nearest first: 2 ahead / 1 back normally, 5 / 3 in cull mode,
+// so flipping either way never waits on a decode.
+void MainWindow::prefetchAround(int row) {
+    const int ahead = m_cull ? 5 : 2, back = m_cull ? 3 : 1;
+    for (int d = 1; d <= ahead; ++d) {
+        for (int r : {row + d, row - d}) {
+            if (r == row - d && d > back) continue;
+            if (r < 0 || r >= visibleCount()) continue;
+            const Photo &p = m_model->photo(sourceRow(r));
+            requestPreview(p.id, p.path);
+        }
+    }
 }
 
 void MainWindow::refreshViews() {
@@ -893,14 +987,25 @@ void MainWindow::showIn(ImageView *view, int proxyRow) {
             cap += QStringLiteral("   ·   burst %1/%2").arg(m_model->stackIndex(row) + 1).arg(m_model->stackSize(row));
         if (m_before) cap += QStringLiteral("   ·   BEFORE");
     }
+    if (m_cull && view == m_loupe) {
+        cap = QStringLiteral("PASS %1   ·   %2 / %3   ·   %4%5   ·   ").arg(m_pass).arg(proxyRow + 1).arg(visibleCount())
+                  .arg(p.flag == Flag::Pick ? QStringLiteral("PICK") : p.flag == Flag::Reject ? QStringLiteral("REJECT") : QStringLiteral("—"))
+                  .arg(p.rating ? QStringLiteral("   ") + QString(p.rating, QChar(0x2605)) : QString()) + cap;
+    }
     view->setCaption(cap);
     if (view->zoomed()) {
-        if (auto f = m_full.constFind(p.id); f != m_full.constEnd()) { view->setImage(developed(p, *f), f->size()); return; }
+        if (auto f = m_full.constFind(p.id); f != m_full.constEnd()) {
+            if (view == m_loupe) m_loupeSharp = true;
+            view->setImage(developed(p, *f), f->size());
+            return;
+        }
     }
     if (auto it = m_previews.constFind(p.id); it != m_previews.constEnd()) {
+        if (view == m_loupe) m_loupeSharp = true;
         view->setImage(developed(p, it->image), it->fullSize);
         return;
     }
+    if (view == m_loupe) m_loupeSharp = false;
     const QPixmap t = m_model->thumb(row);   // instant placeholder
     view->setImage(t.isNull() ? QImage() : developed(p, t.toImage()), {});
     requestPreview(p.id, p.path);
@@ -924,8 +1029,9 @@ void MainWindow::refreshSurvey() {
 void MainWindow::requestPreview(qint64 id, const QString &path) {
     if (m_previews.contains(id) || m_previewPending.contains(id)) return;
     m_previewPending.insert(id, 1);
-    QThreadPool::globalInstance()->start([this, id, path] {
-        imageio::Preview pv = imageio::loadPreview(path, 0);
+    const int edge = m_previewEdge;
+    QThreadPool::globalInstance()->start([this, id, path, edge] {
+        imageio::Preview pv = imageio::loadPreview(path, edge);
         QMetaObject::invokeMethod(this, [this, id, pv] {
             m_previewPending.remove(id);
             m_previews.insert(id, pv);
@@ -1202,6 +1308,7 @@ QString MainWindow::debugState() const {
         s += QStringLiteral(" pair=%1 sharp=%2 lens=[%3]").arg(QFileInfo(p.pairPath).fileName()).arg(int(p.sharp)).arg(p.lens);
     }
     s += QStringLiteral(" collections=%1 album=%2 filter=[%3]").arg(m_catalog.collections().size()).arg(m_collection).arg(filterState());
+    s += QStringLiteral(" cull=%1 pass=%2 cell=%3 ").arg(m_cull).arg(m_pass).arg(m_zoomSlider->value()) + flipStats();
     s += QStringLiteral(" hl=[%1|%2] status=[%3]")
              .arg(m_collectionList->currentItem() ? m_collectionList->currentItem()->text() : QString(),
                   m_recentList->currentItem() ? m_recentList->currentItem()->text() : QString(), statusBar()->currentMessage());
