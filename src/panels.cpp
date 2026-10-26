@@ -1,4 +1,6 @@
 #include "panels.h"
+#include <QFrame>
+#include <QScrollArea>
 #include "photomodel.h"
 #include "theme.h"
 #include <QComboBox>
@@ -74,13 +76,22 @@ void SurveyView::mousePressEvent(QMouseEvent *e) {
 // --- Develop panel ------------------------------------------------------------
 
 namespace {
-struct SliderDef { const char *label; double Adjust::*member; double scale; };
+struct SliderDef { const char *section; const char *label; double &(*ref)(Adjust &); double scale; int lo, hi; };
+#define KREF(expr) [](Adjust &a) -> double & { return a.expr; }
 const SliderDef kSliders[] = {
-    {"Exposure", &Adjust::exposure, 100}, {"Contrast", &Adjust::contrast, 1},
-    {"Highlights", &Adjust::highlights, 1}, {"Shadows", &Adjust::shadows, 1},
-    {"Warmth", &Adjust::warmth, 1}, {"Tint", &Adjust::tint, 1},
-    {"Vibrance", &Adjust::vibrance, 1}, {"Saturation", &Adjust::saturation, 1},
-    {"Skin saturation", &Adjust::skinSat, 1}, {"Skin brightness", &Adjust::skinLum, 1}};
+    {"LIGHT", "Exposure", KREF(exposure), 100, -500, 500}, {nullptr, "Contrast", KREF(contrast), 1, -100, 100},
+    {nullptr, "Highlights", KREF(highlights), 1, -100, 100}, {nullptr, "Shadows", KREF(shadows), 1, -100, 100},
+    {"TONE CURVE", "Blacks", KREF(curve[0]), 1, -50, 50}, {nullptr, "Darks", KREF(curve[1]), 1, -50, 50},
+    {nullptr, "Mids", KREF(curve[2]), 1, -50, 50}, {nullptr, "Lights", KREF(curve[3]), 1, -50, 50},
+    {nullptr, "Whites", KREF(curve[4]), 1, -50, 50},
+    {"COLOUR", "Warmth", KREF(warmth), 1, -100, 100}, {nullptr, "Tint", KREF(tint), 1, -100, 100},
+    {nullptr, "Vibrance", KREF(vibrance), 1, -100, 100}, {nullptr, "Saturation", KREF(saturation), 1, -100, 100},
+    {nullptr, "Skin saturation", KREF(skinSat), 1, -100, 100}, {nullptr, "Skin brightness", KREF(skinLum), 1, -100, 100},
+    {"PRESENCE", "Clarity", KREF(clarity), 1, -100, 100}, {nullptr, "Texture", KREF(texture), 1, -100, 100},
+    {"CROP", "Straighten °", KREF(angle), 10, -450, 450}, {nullptr, "Crop left %", KREF(cropL), 1, 0, 45},
+    {nullptr, "Crop top %", KREF(cropT), 1, 0, 45}, {nullptr, "Crop right %", KREF(cropR), 1, 0, 45},
+    {nullptr, "Crop bottom %", KREF(cropB), 1, 0, 45}};
+#undef KREF
 }
 
 DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
@@ -100,17 +111,29 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         m_presets->setCurrentIndex(0);
     });
 
-    auto *grid = new QGridLayout;
-    grid->setVerticalSpacing(4);
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setFocusPolicy(Qt::NoFocus);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *inner = new QWidget;
+    auto *grid = new QGridLayout(inner);
+    grid->setContentsMargins(0, 0, 8, 0);
+    grid->setVerticalSpacing(3);
     int r = 0;
     for (const SliderDef &d : kSliders) {
-        auto *name = new QLabel(QString::fromLatin1(d.label));
+        if (d.section) {
+            auto *sec = new QLabel(QString::fromUtf8(d.section));
+            sec->setStyleSheet(QStringLiteral("color:#8a8cff; font-size:8pt; letter-spacing:1px; margin-top:6px;"));
+            grid->addWidget(sec, r++, 0, 1, 2);
+        }
+        auto *name = new QLabel(QString::fromUtf8(d.label));
         auto *val = new QLabel(QStringLiteral("0"));
         val->setAlignment(Qt::AlignRight);
         val->setMinimumWidth(44);
         auto *s = new QSlider(Qt::Horizontal);
         s->setFocusPolicy(Qt::NoFocus);
-        s->setRange(d.scale > 1 ? -500 : -100, d.scale > 1 ? 500 : 100);
+        s->setRange(d.lo, d.hi);
         grid->addWidget(name, r, 0);
         grid->addWidget(val, r, 1);
         grid->addWidget(s, r + 1, 0, 1, 2);
@@ -120,13 +143,14 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         connect(s, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
         connect(s, &QSlider::valueChanged, this, [this, idx](int value) {
             const Row &row = m_rows[idx];
-            row.value->setText(row.scale > 1 ? QString::number(value / row.scale, 'f', 2) : QString::number(value));
+            row.value->setText(row.scale > 1 ? QString::number(value / row.scale, 'f', row.scale >= 100 ? 2 : 1) : QString::number(value));
             if (m_quiet) return;
             if (!row.slider->isSliderDown()) Q_EMIT editStarted();
             Q_EMIT adjustChanged(adjust());
         });
     }
-    v->addLayout(grid);
+    scroll->setWidget(inner);
+    v->addWidget(scroll, 1);
 
     auto *buttons = new QGridLayout;
     auto button = [this](const QString &t) { auto *b = new QPushButton(t); b->setFocusPolicy(Qt::NoFocus); return b; };
@@ -136,7 +160,6 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     buttons->addWidget(save, 0, 1);
     buttons->addWidget(imp, 1, 0, 1, 2);
     v->addLayout(buttons);
-    v->addStretch(1);
     auto *hint = new QLabel(QStringLiteral("\\ before/after   Ctrl+Shift+C/V copy/paste\nCtrl+Z undo   Ctrl+Shift+E export"));
     hint->setStyleSheet(QStringLiteral("color:#6e708c; font-size:8pt;"));
     v->addWidget(hint);
@@ -155,13 +178,14 @@ void DevelopPanel::reloadPresets() {
 
 void DevelopPanel::setAdjust(const Adjust &a) {
     m_quiet = true;
+    Adjust copy = a;
     for (int i = 0; i < m_rows.size(); ++i)
-        m_rows[i].slider->setValue(int(std::lround(a.*(kSliders[i].member) * m_rows[i].scale)));
+        m_rows[i].slider->setValue(int(std::lround(kSliders[i].ref(copy) * m_rows[i].scale)));
     m_quiet = false;
 }
 
 Adjust DevelopPanel::adjust() const {
     Adjust a;
-    for (int i = 0; i < m_rows.size(); ++i) a.*(kSliders[i].member) = m_rows[i].slider->value() / m_rows[i].scale;
+    for (int i = 0; i < m_rows.size(); ++i) kSliders[i].ref(a) = m_rows[i].slider->value() / m_rows[i].scale;
     return a;
 }

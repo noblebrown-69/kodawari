@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include <QSpinBox>
 #include "catalog.h"
 #include "exporter.h"
 #include "analysis.h"
@@ -953,9 +954,24 @@ void MainWindow::exportDialog() {
     d.setWindowTitle(QStringLiteral("Export"));
     auto *form = new QFormLayout(&d);
     auto *profile = new QComboBox;
-    const QVector<ExportProfile> profiles = builtinProfiles();
-    for (const ExportProfile &p : profiles)
-        profile->addItem(QStringLiteral("%1 — %2, JPEG q%3").arg(p.name, p.longEdge ? QString::number(p.longEdge) + " px" : QStringLiteral("full size")).arg(p.quality));
+    QVector<ExportProfile> profiles = exportProfiles();
+    for (const ExportProfile &p : profiles) profile->addItem(p.name);
+    auto *edge = new QSpinBox;
+    edge->setRange(0, 20000); edge->setSingleStep(100); edge->setSuffix(QStringLiteral(" px")); edge->setSpecialValueText(QStringLiteral("Full size"));
+    auto *quality = new QSpinBox;
+    quality->setRange(1, 100);
+    auto *sharpen = new QSpinBox;
+    sharpen->setRange(0, 100); sharpen->setSpecialValueText(QStringLiteral("Off"));
+    auto *tmpl = new QLineEdit;
+    tmpl->setToolTip(QStringLiteral("{name} {date} {seq} {profile} {rating}"));
+    auto *preview = new QLabel;
+    preview->setStyleSheet(QStringLiteral("color:#6e708c;"));
+    const Photo sample = m_model->rowCount() ? m_model->photo(currentProxyRow() >= 0 ? sourceRow(currentProxyRow()) : 0) : Photo{};
+    auto updatePreview = [&] {
+        ExportProfile pp = profiles[profile->currentIndex()];
+        preview->setText(QStringLiteral("e.g. ") + exportBaseName(tmpl->text(), sample, pp, 1) + QStringLiteral(".jpg"));
+    };
+    connect(tmpl, &QLineEdit::textChanged, &d, updatePreview);
     auto *which = new QComboBox;
     which->addItems({QStringLiteral("Selected photos"), QStringLiteral("Picks in view"), QStringLiteral("All photos in view")});
     if (targetRows().size() <= 1) which->setCurrentIndex(1);
@@ -970,8 +986,20 @@ void MainWindow::exportDialog() {
     });
     auto *wm = new QLineEdit;
     wm->setPlaceholderText(QStringLiteral("Watermark text (optional)"));
-    connect(profile, &QComboBox::currentIndexChanged, &d, [&](int i) { wm->setText(profiles[i].watermark); });
+    auto loadProfile = [&](int i) {
+        const ExportProfile &p = profiles[i];
+        wm->setText(p.watermark); edge->setValue(p.longEdge); quality->setValue(p.quality);
+        sharpen->setValue(p.sharpen); tmpl->setText(p.nameTemplate);
+        updatePreview();
+    };
+    connect(profile, &QComboBox::currentIndexChanged, &d, loadProfile);
+    loadProfile(0);
     form->addRow(QStringLiteral("Profile"), profile);
+    form->addRow(QStringLiteral("Long edge"), edge);
+    form->addRow(QStringLiteral("JPEG quality"), quality);
+    form->addRow(QStringLiteral("Output sharpening"), sharpen);
+    form->addRow(QStringLiteral("File name"), tmpl);
+    form->addRow(QString(), preview);
     form->addRow(QStringLiteral("Photos"), which);
     form->addRow(QStringLiteral("Folder"), dirRow);
     form->addRow(QStringLiteral("Watermark"), wm);
@@ -997,12 +1025,17 @@ void MainWindow::exportDialog() {
     QSettings().setValue("export/dir", m_exportDir);
     ExportProfile prof = profiles[profile->currentIndex()];
     prof.watermark = wm->text();
+    prof.longEdge = edge->value(); prof.quality = quality->value(); prof.sharpen = sharpen->value();
+    prof.nameTemplate = tmpl->text();
+    saveExportProfile(prof);   // remembered per profile
     auto done = std::make_shared<int>(0);
     const int total = int(photos.size());
     const QString outDir = m_exportDir;
+    int seq = 0;
     for (const Photo &p : photos) {
-        QThreadPool::globalInstance()->start([this, p, prof, outDir, done, total] {
-            exportPhoto(p, prof, outDir);
+        ++seq;
+        QThreadPool::globalInstance()->start([this, p, prof, outDir, done, total, seq] {
+            exportPhoto(p, prof, outDir, nullptr, seq);
             QMetaObject::invokeMethod(this, [this, done, total, outDir] {
                 ++*done;
                 statusBar()->showMessage(*done < total ? QStringLiteral("Exporting %1 of %2…").arg(*done).arg(total)

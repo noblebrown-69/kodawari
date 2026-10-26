@@ -18,6 +18,7 @@
 #include <QPainter>
 #include <QTemporaryDir>
 #include <QMap>
+#include <QSet>
 #include <algorithm>
 #include <cstdio>
 
@@ -222,6 +223,65 @@ int runSelfTest(const QString &samplesDir) {
         check(!ex1.isEmpty() && qMax(rd.size().width(), rd.size().height()) == 800, "export resized JPEG");
         const QString ex2 = exportPhoto(ep, prof, tmp.filePath("export"));
         check(!ex2.isEmpty() && ex2 != ex1, "export never overwrites");
+    }
+    // 0.3 develop: tone curve, clarity/texture, crop/straighten, 16-bit, sharpening, file names.
+    {
+        Adjust c; c.curve[2] = 20; c.clarity = 50; c.angle = 2.5; c.cropL = 10; c.curve[0] = -5;
+        check(Adjust::parse(c.serialize()) == c && Adjust::parse(c.serialize()).curve[2] == 20, "new develop fields round-trip");
+        QImage ramp(256, 16, QImage::Format_RGB32);
+        for (int y = 0; y < 16; ++y) for (int x = 0; x < 256; ++x) ramp.setPixel(x, y, qRgb(x, x, x));
+        Adjust mids; mids.curve[2] = 20;
+        const QImage rc = applyAdjust(ramp, mids);
+        bool mono = true;
+        for (int x = 1; x < 256; ++x) mono &= qGray(rc.pixel(x, 8)) >= qGray(rc.pixel(x - 1, 8));
+        check(mono && qGray(rc.pixel(128, 8)) > 165 && qGray(rc.pixel(0, 8)) < 3 && qGray(rc.pixel(255, 8)) > 252,
+              QStringLiteral("tone curve lifts mids (128 -> %1), keeps ends, stays monotone").arg(qGray(rc.pixel(128, 8))));
+        // Clarity: more local contrast on a soft edge.
+        QImage edgeImg(200, 200, QImage::Format_RGB32);
+        for (int y = 0; y < 200; ++y) for (int x = 0; x < 200; ++x) edgeImg.setPixel(x, y, x < 100 ? qRgb(100, 100, 100) : qRgb(150, 150, 150));
+        Adjust cl; cl.clarity = 100;
+        const QImage ec = applyAdjust(edgeImg, cl);
+        check(qGray(ec.pixel(104, 100)) - qGray(ec.pixel(95, 100)) > 55, QStringLiteral("clarity raises local contrast (edge step 50 -> %1)").arg(qGray(ec.pixel(104, 100)) - qGray(ec.pixel(95, 100))));
+        Adjust tx; tx.texture = -100;
+        QImage noise(200, 200, QImage::Format_RGB32);
+        for (int y = 0; y < 200; ++y) for (int x = 0; x < 200; ++x) { const int nv = 128 + (((x * 7 + y * 13) % 5) - 2) * 12; noise.setPixel(x, y, qRgb(nv, nv, nv)); }
+        auto spread = [](const QImage &im) { int mn = 255, mx = 0; for (int x = 50; x < 150; ++x) { mn = qMin(mn, qGray(im.pixel(x, 100))); mx = qMax(mx, qGray(im.pixel(x, 100))); } return mx - mn; };
+        check(spread(applyAdjust(noise, tx)) < spread(noise), "negative texture smooths fine detail");
+        // Geometry.
+        QImage frame(600, 400, QImage::Format_RGB32); frame.fill(Qt::white);
+        Adjust cr; cr.cropL = 10; cr.cropR = 10; cr.cropT = 25;
+        check(applyAdjust(frame, cr).size() == QSize(480, 300), "crop per side");
+        Adjust st; st.angle = 5;
+        const QImage so = applyAdjust(frame, st);
+        bool clean = qAbs(double(so.width()) / so.height() - 1.5) < 0.02;
+        for (const QPoint pt : {QPoint(0, 0), QPoint(so.width() - 1, 0), QPoint(0, so.height() - 1), QPoint(so.width() - 1, so.height() - 1)})
+            clean &= qGray(so.pixel(pt)) > 240;
+        check(clean, QStringLiteral("straighten auto-crops: no empty corners, aspect kept (%1x%2)").arg(so.width()).arg(so.height()));
+        // 16-bit working precision.
+        QImage deep(1024, 4, QImage::Format_RGBX64);
+        for (int x = 0; x < 1024; ++x) for (int y = 0; y < 4; ++y) deep.setPixelColor(x, y, QColor::fromRgba64(quint16(x * 16), quint16(x * 16), quint16(x * 16)));
+        Adjust ev; ev.exposure = 1.5; ev.contrast = 30;
+        const QImage dd = applyAdjust(deep, ev);
+        QSet<quint16> levels;
+        for (int x = 0; x < 1024; ++x) levels.insert(reinterpret_cast<const QRgba64 *>(dd.constScanLine(1))[x].red());
+        check(dd.format() == QImage::Format_RGBX64 && levels.size() > 500, QStringLiteral("16-bit develop keeps %1 distinct levels (8-bit max 256)").arg(levels.size()));
+        // Output sharpening.
+        const QImage sh = sharpenOutput(edgeImg, 100);
+        check(qGray(sh.pixel(100, 50)) > 150 && qGray(sh.pixel(99, 50)) < 100 && sharpenOutput(edgeImg, 0) == edgeImg, "output sharpening adds edge contrast; 0 = off");
+        {
+            QImage big(2048, 1365, QImage::Format_RGB32); big.fill(QColor(120, 90, 70));
+            Adjust all; all.exposure = 0.3; all.contrast = 20; all.curve[2] = 10; all.vibrance = 20; all.clarity = 30; all.texture = 20; all.angle = 1;
+            applyAdjust(big, all);
+            QElapsedTimer tt; tt.start();
+            const QImage o = applyAdjust(big, all);
+            const qint64 ms = tt.elapsed();
+            check(!o.isNull() && ms < 1500, QStringLiteral("live develop, all tools, 2048 px preview: %1 ms").arg(ms));
+        }
+        // File-name template.
+        Photo ph; ph.path = "/x/DSC_0042.NEF"; ph.rating = 4; ph.taken = 1767225600;   // 2026-01-01 UTC
+        ExportProfile ep; ep.name = "Web";
+        check(exportBaseName("{date}_{name}_{seq}_{profile}_r{rating}", ph, ep, 7) == "2026-01-01_DSC_0042_0007_web_r4", "export file-name template");
+        check(exportBaseName("../{name}:x", ph, ep, 1) == "_DSC_0042_x" && exportBaseName("", ph, ep, 1) == "DSC_0042", "template cannot escape the folder");
     }
     // Burst stacks: same camera, <= 2 s apart.
     {

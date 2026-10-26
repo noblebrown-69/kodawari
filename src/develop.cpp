@@ -6,17 +6,21 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QTransform>
+#include <vector>
 #include <algorithm>
 #include <array>
 #include <cmath>
 
 namespace {
 struct Field { const char *key; double Adjust::*member; };
-const std::array<Field, 10> kFields{{
+const std::array<Field, 17> kFields{{
     {"ev", &Adjust::exposure}, {"con", &Adjust::contrast}, {"hi", &Adjust::highlights},
     {"sh", &Adjust::shadows}, {"warm", &Adjust::warmth}, {"tint", &Adjust::tint},
     {"sat", &Adjust::saturation}, {"vib", &Adjust::vibrance}, {"skinsat", &Adjust::skinSat},
-    {"skinlum", &Adjust::skinLum}}};
+    {"skinlum", &Adjust::skinLum}, {"clar", &Adjust::clarity}, {"tex", &Adjust::texture},
+    {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB}}};
+const char *const kCurveKeys[5] = {"c0", "c25", "c50", "c75", "c100"};
 
 double toLinear(double x) { return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4); }
 double toGamma(double x) {
@@ -31,6 +35,8 @@ QString Adjust::serialize() const {
     QStringList parts;
     for (const Field &f : kFields)
         if (std::abs(this->*f.member) > 1e-6) parts << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 4);
+    for (int i = 0; i < 5; ++i)
+        if (std::abs(curve[i]) > 1e-6) parts << QString::fromLatin1(kCurveKeys[i]) + '=' + QString::number(curve[i], 'g', 4);
     return parts.join(';');
 }
 
@@ -41,48 +47,122 @@ Adjust Adjust::parse(const QString &s) {
         const double v = kv.section('=', 1).toDouble();
         for (const Field &f : kFields)
             if (k == QLatin1String(f.key)) a.*f.member = v;
+        for (int i = 0; i < 5; ++i)
+            if (k == QLatin1String(kCurveKeys[i])) a.curve[i] = v;
     }
     return a;
 }
 
+// Monotone cubic (Fritsch-Carlson) through 5 evenly spaced points.
+static double evalCurve(const double ys[5], double x) {
+    double d[4], m[5];
+    for (int i = 0; i < 4; ++i) d[i] = (ys[i + 1] - ys[i]) * 4;
+    m[0] = d[0]; m[4] = d[3];
+    for (int i = 1; i < 4; ++i) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+    for (int i = 0; i < 4; ++i) {
+        if (d[i] == 0) { m[i] = m[i + 1] = 0; continue; }
+        const double al = m[i] / d[i], be = m[i + 1] / d[i], t = al * al + be * be;
+        if (t > 9) { const double k = 3 / std::sqrt(t); m[i] = k * al * d[i]; m[i + 1] = k * be * d[i]; }
+    }
+    const int i = std::clamp(int(x * 4), 0, 3);
+    const double h = 0.25, t = (x - i * h) / h, t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * ys[i + 1] + (t3 - t2) * h * m[i + 1];
+}
+
+QImage applyGeometry(const QImage &src, const Adjust &a) {
+    QImage img = src;
+    if (std::abs(a.angle) > 1e-3) {
+        const double th = std::abs(a.angle) * M_PI / 180;
+        const double w = img.width(), h = img.height();
+        // Largest same-aspect rectangle inside the rotated frame.
+        const double scale = 1 / (std::cos(th) + std::sin(th) * std::max(w / h, h / w));
+        QImage rot = img.transformed(QTransform().rotate(a.angle), Qt::SmoothTransformation);
+        const int cw = int(w * scale), ch = int(h * scale);
+        img = rot.copy((rot.width() - cw) / 2, (rot.height() - ch) / 2, cw, ch);
+    }
+    if (a.cropL > 0 || a.cropT > 0 || a.cropR > 0 || a.cropB > 0) {
+        const double l = std::clamp(a.cropL, 0.0, 45.0) / 100, t = std::clamp(a.cropT, 0.0, 45.0) / 100;
+        const double r = std::clamp(a.cropR, 0.0, 45.0) / 100, b = std::clamp(a.cropB, 0.0, 45.0) / 100;
+        const QRect rc(int(img.width() * l), int(img.height() * t),
+                       qMax(1, int(img.width() * (1 - l - r))), qMax(1, int(img.height() * (1 - t - b))));
+        img = img.copy(rc);
+    }
+    return img;
+}
+
+namespace {
+constexpr int kLutBits = 14, kLutSize = 1 << kLutBits;
+inline double luma16(const QRgba64 &p) { return 0.2126 * p.red() + 0.7152 * p.green() + 0.0722 * p.blue(); }
+inline quint16 to16(double v) { return quint16(std::clamp(v, 0.0, 65535.0) + 0.5); }
+
+// Adds k * (pixel - blurred) in luma, blurred = down/up-scaled copy.
+void localContrast(QImage &img, double k, int divisor, bool midtones) {
+    const int w = img.width(), h = img.height();
+    const QImage blur = img.scaled(qMax(1, w / divisor), qMax(1, h / divisor), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                            .scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                            .convertToFormat(QImage::Format_RGBX64);
+    uchar *const base = img.bits();
+    const qsizetype stride = img.bytesPerLine();
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+        const auto *brow = reinterpret_cast<const QRgba64 *>(blur.constScanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const double l = luma16(row[x]), d = l - luma16(brow[x]);
+            const double wgt = midtones ? std::max(0.0, 4 * (l / 65535) * (1 - l / 65535)) : 1.0;
+            const double add = k * d * wgt;
+            row[x] = QRgba64::fromRgba64(to16(row[x].red() + add), to16(row[x].green() + add), to16(row[x].blue() + add), 65535);
+        }
+    }
+}
+}
+
 QImage applyAdjust(const QImage &src, const Adjust &a) {
     if (a.isIdentity() || src.isNull()) return src;
-    QImage img = src.convertToFormat(QImage::Format_RGB32);
+    const bool deep = src.depth() == 64;
+    QImage img = applyGeometry(src, a).convertToFormat(QImage::Format_RGBX64);
+    img.detach();
 
-    // Per-channel LUTs: linear exposure + white balance, then tone in gamma space.
+    // Per-channel LUTs (14-bit index, 16-bit output): linear exposure + white
+    // balance, then tone and the tone curve in gamma space.
     const double gain = std::pow(2.0, a.exposure);
     const double wb[3] = {1 + a.warmth * 0.0015 + a.tint * 0.0006, 1 - a.tint * 0.0012, 1 - a.warmth * 0.0015 + a.tint * 0.0006};
     const double c = a.contrast / 100, h = a.highlights / 100, s = a.shadows / 100;
-    std::array<std::array<uchar, 256>, 3> lut{};
+    double ys[5];
+    bool curve = false;
+    for (int i = 0; i < 5; ++i) { ys[i] = std::clamp(i / 4.0 + a.curve[i] / 100, 0.0, 1.0); curve |= std::abs(a.curve[i]) > 1e-6; }
+    std::vector<quint16> lut(3 * kLutSize);
     for (int ch = 0; ch < 3; ++ch)
-        for (int i = 0; i < 256; ++i) {
-            double x = toGamma(toLinear(i / 255.0) * gain * wb[ch]);
+        for (int i = 0; i < kLutSize; ++i) {
+            double x = toGamma(toLinear(i / double(kLutSize - 1)) * gain * wb[ch]);
             x += s * 0.6 * x * (1 - x) * (1 - x);          // lift / crush shadows
             x += h * 0.6 * x * x * (1 - x);                // recover / boost highlights
             const double sm = x * x * (3 - 2 * x);
             x += c * 0.6 * (sm - x);                       // S-curve around mid-grey
-            lut[ch][i] = uchar(std::lround(std::clamp(x, 0.0, 1.0) * 255));
+            if (curve) x = evalCurve(ys, std::clamp(x, 0.0, 1.0));
+            lut[size_t(ch * kLutSize + i)] = to16(x * 65535);
         }
 
     const double sat = a.saturation / 100, vib = a.vibrance / 100;
     const double skinSat = a.skinSat / 100, skinLum = a.skinLum / 100;
     const bool colour = sat != 0 || vib != 0 || skinSat != 0 || skinLum != 0;
     const int height = img.height(), width = img.width();
-    // convertToFormat() may return a shallow copy of src; detach once here so
-    // scanLine() inside the parallel loop never detaches concurrently (data race).
+    // Raw pointer + stride: no implicit detach inside the parallel loop.
     uchar *const base = img.bits();
     const qsizetype stride = img.bytesPerLine();
+    const quint16 *const L = lut.data();
 #pragma omp parallel for schedule(static)
     for (int y = 0; y < height; ++y) {
-        auto *row = reinterpret_cast<QRgb *>(base + y * stride);
+        auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
         for (int x = 0; x < width; ++x) {
-            double r = lut[0][qRed(row[x])], g = lut[1][qGreen(row[x])], b = lut[2][qBlue(row[x])];
+            double r = L[row[x].red() >> (16 - kLutBits)], g = L[kLutSize + (row[x].green() >> (16 - kLutBits))],
+                   b = L[2 * kLutSize + (row[x].blue() >> (16 - kLutBits))];
             if (colour) {
                 const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
                 const double chroma = mx > 0 ? (mx - mn) / mx : 0;
                 // Skin weight: orange hues (R > G > B), centred ~25 deg.
                 double skin = 0;
-                if (r >= g && g >= b && mx - mn > 1) {
+                if (r >= g && g >= b && mx - mn > 257) {
                     const double hue = 60 * (g - b) / (r - b);
                     skin = std::exp(-((hue - 25) / 13) * ((hue - 25) / 13)) * std::min(1.0, chroma * 4);
                 }
@@ -96,10 +176,42 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
                     r *= m; g *= m; b *= m;
                 }
             }
-            row[x] = qRgb(int(std::clamp(r, 0.0, 255.0)), int(std::clamp(g, 0.0, 255.0)), int(std::clamp(b, 0.0, 255.0)));
+            row[x] = QRgba64::fromRgba64(to16(r), to16(g), to16(b), 65535);
         }
     }
-    return img;
+    const int shortEdge = qMin(width, height);
+    if (std::abs(a.clarity) > 1e-6) localContrast(img, a.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true);
+    if (std::abs(a.texture) > 1e-6) localContrast(img, a.texture / 100 * 0.8, qMax(2, shortEdge / 300), false);
+    return deep ? img : img.convertToFormat(QImage::Format_RGB32);
+}
+
+QImage sharpenOutput(const QImage &src, double amount) {
+    if (amount <= 0 || src.isNull() || src.width() < 3 || src.height() < 3) return src;
+    const bool deep = src.depth() == 64;
+    const QImage in = src.convertToFormat(QImage::Format_RGBX64);
+    QImage out(in.size(), QImage::Format_RGBX64);
+    const double k = amount / 100 * 1.2;
+    const int w = in.width(), h = in.height();
+    uchar *const base = out.bits();
+    const qsizetype stride = out.bytesPerLine();
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const QRgba64 *rows[3];
+        for (int j = 0; j < 3; ++j) rows[j] = reinterpret_cast<const QRgba64 *>(in.constScanLine(std::clamp(y + j - 1, 0, h - 1)));
+        auto *o = reinterpret_cast<QRgba64 *>(base + y * stride);
+        for (int x = 0; x < w; ++x) {
+            double sum[3] = {0, 0, 0};
+            for (int j = 0; j < 3; ++j)
+                for (int i = -1; i <= 1; ++i) {
+                    const QRgba64 &p = rows[j][std::clamp(x + i, 0, w - 1)];
+                    sum[0] += p.red(); sum[1] += p.green(); sum[2] += p.blue();
+                }
+            const QRgba64 &p = rows[1][x];
+            o[x] = QRgba64::fromRgba64(to16(p.red() + k * (p.red() - sum[0] / 9)), to16(p.green() + k * (p.green() - sum[1] / 9)),
+                                       to16(p.blue() + k * (p.blue() - sum[2] / 9)), 65535);
+        }
+    }
+    return deep ? out : out.convertToFormat(QImage::Format_RGB32);
 }
 
 // --- Lightroom / Camera Raw presets ------------------------------------------

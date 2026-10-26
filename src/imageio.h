@@ -12,7 +12,8 @@ struct Preview {
 // half-size LibRaw decode when a RAW carries no usable preview.
 Preview loadPreview(const QString &path, int maxEdge);
 // Full-resolution LibRaw decode (camera white balance, sRGB, 8-bit).
-QImage decodeFull(const QString &path, bool halfSize = false);
+// bits16: 16 bits per channel (Format_RGBX64) for export precision.
+QImage decodeFull(const QString &path, bool halfSize = false, bool bits16 = false);
 QString librawVersion();
 // "Make Model" from the RAW header (empty for non-RAW or unreadable files).
 QString cameraModel(const QString &path);

@@ -20,6 +20,15 @@
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("kodawari"));
+    QApplication::setOrganizationName(QStringLiteral("kodawari"));
+    {
+        // 0.2 stored settings under "Unknown Organization"; carry them over once.
+        QSettings now;
+        if (now.allKeys().isEmpty()) {
+            QSettings old(QStringLiteral("Unknown Organization"), QStringLiteral("kodawari"));
+            for (const QString &k : old.allKeys()) now.setValue(k, old.value(k));
+        }
+    }
     QApplication::setApplicationDisplayName(QStringLiteral("こだわり Kodawari"));
     QApplication::setApplicationVersion(QStringLiteral(KODAWARI_VERSION));
     qRegisterMetaType<Photo>();
@@ -88,12 +97,12 @@ int main(int argc, char **argv) {
         if (cli.positionalArguments().isEmpty() || !cli.isSet(outOpt)) { std::fprintf(stderr, "kodawari: --export needs a folder and --out\n"); return 2; }
         ExportProfile prof;
         bool found = false;
-        for (const ExportProfile &p : builtinProfiles())
+        for (const ExportProfile &p : exportProfiles())
             if (p.name.compare(cli.value(exportOpt), Qt::CaseInsensitive) == 0) { prof = p; found = true; }
         if (!found) { std::fprintf(stderr, "kodawari: unknown profile\n"); return 2; }
         int n = 0, ok = 0;
         for (const Photo &p : catalog.importFolder(cli.positionalArguments().constFirst()))
-            if (p.flag == Flag::Pick) { ++n; ok += !exportPhoto(p, prof, cli.value(outOpt)).isEmpty(); }
+            if (p.flag == Flag::Pick) { ++n; ok += !exportPhoto(p, prof, cli.value(outOpt), nullptr, n).isEmpty(); }
         std::printf("exported %d of %d picks\n", ok, n);
         return ok == n ? 0 : 1;
     }

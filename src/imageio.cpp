@@ -31,6 +31,14 @@ static QImage fromProcessed(libraw_processed_image_t *t) {
         img = QImage(t->data, t->width, t->height, t->width * 3, QImage::Format_RGB888).copy();
     } else if (t->type == LIBRAW_IMAGE_BITMAP && t->bits == 8 && t->colors == 1) {
         img = QImage(t->data, t->width, t->height, t->width, QImage::Format_Grayscale8).copy();
+    } else if (t->type == LIBRAW_IMAGE_BITMAP && t->bits == 16 && t->colors == 3) {
+        img = QImage(t->width, t->height, QImage::Format_RGBX64);
+        const auto *src = reinterpret_cast<const quint16 *>(t->data);
+        for (int y = 0; y < t->height; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(img.scanLine(y));
+            const quint16 *s = src + qsizetype(y) * t->width * 3;
+            for (int x = 0; x < t->width; ++x) row[x] = QRgba64::fromRgba64(s[3 * x], s[3 * x + 1], s[3 * x + 2], 65535);
+        }
     }
     LibRaw::dcraw_clear_mem(t);
     return img;
@@ -41,12 +49,12 @@ static QImage scaled(const QImage &img, int maxEdge) {
     return img.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 }
 
-QImage decodeFull(const QString &path, bool halfSize) {
+QImage decodeFull(const QString &path, bool halfSize, bool bits16) {
     auto raw = std::make_unique<LibRaw>();   // LibRaw is large; keep it off the stack
     if (raw->open_file(QFile::encodeName(path).constData()) != LIBRAW_SUCCESS) return {};
     auto &p = raw->imgdata.params;
     p.use_camera_wb = 1;
-    p.output_bps = 8;
+    p.output_bps = bits16 ? 16 : 8;
     p.output_color = 1;   // sRGB
     p.half_size = halfSize ? 1 : 0;
     if (raw->unpack() != LIBRAW_SUCCESS) return {};
@@ -55,7 +63,9 @@ QImage decodeFull(const QString &path, bool halfSize) {
     p.user_qual = halfSize ? 0 : (raw->imgdata.idata.filters == 9 ? 2 : 3);
     if (raw->dcraw_process() != LIBRAW_SUCCESS) return {};
     int err = 0;
-    return fromProcessed(raw->dcraw_make_mem_image(&err));   // LibRaw applies the flip
+    libraw_processed_image_t *t = raw->dcraw_make_mem_image(&err);   // LibRaw applies the flip
+    raw.reset();   // free LibRaw's working buffers before converting (peak memory)
+    return fromProcessed(t);
 }
 
 Preview loadPreview(const QString &path, int maxEdge) {
