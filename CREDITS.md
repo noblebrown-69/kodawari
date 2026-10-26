@@ -8,6 +8,16 @@
 | [LightCraft](https://github.com/storytold/lightcraft) | design reference (catalog/XMP layout, roadmap ideas). No code copied yet | MIT or Apache-2.0 |
 | [darktable](https://www.darktable.org) | XMP sidecar conventions (`NAME.EXT.xmp`, `xmp:Rating=-1` reject). No code copied yet | GPL-3.0 |
 
+## Ideas borrowed (no code copied)
+| Idea | From | Where in Kodawari |
+|---|---|---|
+| Burst/similar grouping kept in sync with the grid; "Find Similar" (perceptual hash) is planned next | LightCraft v0.12–v0.14 ([releases](https://github.com/storytold/lightcraft/releases)) | `photomodel.cpp` stacks |
+| Fast keyword entry (Ctrl+K) and keywords in `dc:subject` | LightCraft keyword shortcuts | `MainWindow::editKeywords`, `xmp.cpp` |
+| Escaping/stripping XML-forbidden characters in XMP | LightCraft v0.14 fix | `xmp.cpp` escape helpers |
+| Smart albums (saved searches): roadmap | LightCraft | ROADMAP |
+| Prefetching the full-resolution image before zoom is requested | darktable 5.4 (pre-calculating a larger area on zoom) | `MainWindow::requestFull` dwell prefetch |
+| Workspaces and local AI masks (SAM-style, ONNX, CPU first): roadmap | darktable 5.4/5.6 ([5.6.0 notes](https://github.com/darktable-org/darktable/releases/tag/release-5.6.0)) | ROADMAP Phase 5 |
+
 Any file ported from LightCraft must keep its copyright notice and be listed here.
 Copying any darktable source makes Kodawari as a whole GPL-3.0; list such files here too.
 

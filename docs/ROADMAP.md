@@ -4,12 +4,16 @@
 Import in place, SQLite catalog, embedded previews + disk thumbnail cache, grid,
 loupe, compare, 100% zoom, Lightroom keys, filters, XMP sidecars for Lightroom and darktable, AppImage.
 
-Phase 1 polish:
-- A sidecar policy setting: beside the photo (default), mirrored into a separate folder, or off.
-- Survey view (N), stacked RAW+JPEG pairs, a folder tree, and keywords.
-- Watch folders for new files, and EXIF in the loupe (lens, shutter, ISO, focal length).
+Done in 0.2: sidecar policy (beside/mirror/off), survey view, burst stacks, keywords, search, multi-select, undo,
+EXIF info overlay, a multi-threaded full decode with dwell prefetch, basic develop, ACR preset import, and export profiles.
 
-## Phase 2: develop
+Still open (culling):
+- Similar-photo grouping beyond bursts (a dHash "Find Similar", as in LightCraft).
+- Face/eye-open and sharpness checks (a local model, CPU, nothing uploaded).
+- Collections and smart albums (saved searches), a folder tree, RAW+JPEG pairing, and watch folders.
+- Lens and focal length in the overlay (needs EXIF beyond what the catalog has now).
+
+## Phase 2: develop (basic sliders shipped in 0.2, in 8-bit on previews and export)
 Start by driving a proven engine instead of writing one:
 - **darktable-cli** with a generated XMP history (exposure, filmic/sigmoid, colour balance rgb,
   white balance). Rendered in the background into a preview cache.
@@ -26,7 +30,7 @@ Start by driving a proven engine instead of writing one:
   HSL, tone curve, Texture/Clarity/Dehaze and grain onto the Phase 2 engine. Report anything that can't be mapped.
 - A native preset format in TOML, with a preset browser and hover preview.
 
-## Phase 4: export
+## Phase 4: export (profiles, metadata stripping, text watermark and background export shipped in 0.2)
 - Export profiles: Web (long edge 2048, sRGB, q85), Client (full size, q95), Print (TIFF 16-bit, Adobe RGB), Instagram (1080×1350).
 - Renaming templates, metadata stripping (GPS off by default), and text or PNG watermarks with position, opacity and scale.
 - Background export queue with progress.

@@ -21,6 +21,29 @@ darktable read.
   existing sidecars in place without touching develop settings or darktable history.
   Rejects are `xmp:Rating="-1"`; picks are `kodawari:Pick` (Lightroom keeps picks catalog-only).
 
+## 0.2 additions
+- **Faster 100%.** Full RAW decodes run multi-threaded (OpenMP LibRaw, 1-pass X-Trans): 8.4 s to 0.7 s
+  on a 26 MP Fuji file. The loupe also prefetches the full decode after a 300 ms dwell, so zooming is instant.
+- **Survey (N).** Shows the current burst or the grid selection side by side. Arrows move within the set.
+- **Bursts.** Frames from one camera taken 2 s apart or less are stacked (an `n/N` badge). S collapses each stack to one frame.
+- **Selection edits and undo.** Shift/Ctrl-click in the grid, then the keys apply to every selected photo. Ctrl+Z undoes.
+- **Keywords and search.** Ctrl+K edits keywords (written to `dc:subject`). Ctrl+F searches name, keyword and camera.
+- **Info overlay (I).** Shows camera, exposure and burst position.
+- **Develop panel** beside the loupe has exposure, contrast, highlights, shadows, warmth, tint, vibrance, saturation, and
+  skin saturation/brightness. `\` toggles before/after, and Ctrl+Shift+C/V copies and pastes settings.
+  Develop settings are stored in the catalog and the XMP (`kodawari:Develop`).
+- **Presets.** Import Lightroom/Camera Raw `.xmp` presets. Mapped settings apply, and anything not yet supported is listed.
+  You can also save your own presets.
+- **Export (Ctrl+Shift+E).** Profiles are Web 2048/q85, Client full/q95, Instagram 1350/q90 and Proof 1600 with a watermark.
+  Output is an sRGB JPEG with metadata stripped (no GPS), and existing files are never overwritten.
+  From the command line: `kodawari SHOOT --export web --out DIR` exports the picks.
+- **Sidecar setting (Ctrl+,).** *Beside the photo* is the default, for Lightroom and darktable compatibility.
+  *Mirror folder* keeps sidecars out of your photo folders. *Off* keeps everything in the catalog only.
+  Per run: `--sidecars beside|off|mirror:DIR`.
+
+![survey](docs/screenshots/survey.png)
+![loupe](docs/screenshots/loupe.png)
+
 ## Build and run
 ```
 cmake -S . -B build -G Ninja && cmake --build build
@@ -29,7 +52,7 @@ build/kodawari --self-test             # headless checks (+ sample RAWs if prese
 tools/fetch_samples.sh                 # public CC0 RAWs into ~/kodawari-samples
 tools/build_appimage.sh                # dist/Kodawari-x86_64.AppImage
 ```
-Other flags: `--catalog FILE`, `--view grid|loupe|compare`, `--screenshot PNG`,
+Other flags: `--catalog FILE`, `--view grid|loupe|compare|survey`, `--sidecars MODE`, `--export PROFILE --out DIR`, `--screenshot PNG`,
 `--bench DIR…` (read-only timing that prints aggregate numbers only), `--render-icon PNG`.
 
 LibRaw 0.21.4 is vendored in `third_party/` and linked statically. See CREDITS.md.
