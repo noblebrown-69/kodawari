@@ -33,11 +33,14 @@ public:
     void setMask(const Adjust::Mask &m) { m_mask = m; update(); }
     // Pure helpers (self-tested): drag a crop handle (0-7 clockwise from top-left,
     // 8 = move) by a normalised delta, honouring an aspect ratio for an image of `px`.
+    // Tilt (degrees, clockwise +) of a drawn line from the nearest horizontal/vertical, in image pixels.
+    static double levelDeviation(QPointF a, QPointF b, QSizeF px);
     static QRectF dragCrop(QRectF r, int handle, QPointF delta, double aspect, QSizeF px);
 Q_SIGNALS:
     void editBegan();
     void cropEdited(const QRectF &r);
     void maskEdited(const Adjust::Mask &m);
+    void straightenLine(double deviationDeg);
     void fullResolutionWanted();
     void painted();
 protected:
@@ -55,6 +58,8 @@ private:
     QRectF m_crop{0, 0, 1, 1}, m_pressCrop;
     double m_aspect = 0;
     Adjust::Mask m_mask, m_pressMask;
+    bool m_leveling = false;
+    QPointF m_levelA, m_levelB;
     int m_handle = -1;
     QImage m_img;
     QSize m_full;

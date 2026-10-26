@@ -372,6 +372,19 @@ int runSelfTest(const QString &samplesDir) {
         auto rng = [](const QImage &im, int x0) { int mn = 255, mx = 0; for (int x = x0; x < x0 + 60; ++x) { mn = qMin(mn, qGray(im.pixel(x, 150))); mx = qMax(mx, qGray(im.pixel(x, 150))); } return mx - mn; };
         check(rng(so2, 200) < rng(skinImg, 200) * 0.7 && rng(so2, 800) == rng(skinImg, 800),
               QStringLiteral("skin smoothing: skin blotch range %1 -> %2, grey untouched").arg(rng(skinImg, 200)).arg(rng(so2, 200)));
+        // Straighten line tool: drawn tilt -> angle that levels the horizon.
+        {
+            const double dev = ImageView::levelDeviation({0.1, 0.4}, {0.9, 0.6}, QSizeF(400, 400));
+            const double vdev = ImageView::levelDeviation({0.5, 0.1}, {0.52, 0.9}, QSizeF(400, 400));
+            QImage hz(400, 400, QImage::Format_RGB32); hz.fill(Qt::white);
+            { QPainter hp(&hz); hp.setPen(QPen(Qt::black, 3)); hp.drawLine(QPointF(0, 100), QPointF(400, 200)); }
+            Adjust lv; lv.angle = -ImageView::levelDeviation({0, 0.25}, {1, 0.5}, QSizeF(400, 400));
+            const QImage lo = applyAdjust(hz, lv);
+            auto darkRow = [&](int x) { for (int y = 0; y < lo.height(); ++y) if (qGray(lo.pixel(x, y)) < 100) return y; return -1; };
+            const int y1 = darkRow(lo.width() / 4), y2 = darkRow(lo.width() * 3 / 4);
+            check(qAbs(dev - 14.04) < 0.1 && qAbs(vdev - (-1.43)) < 0.1 && y1 > 0 && qAbs(y1 - y2) <= 2,
+                  QStringLiteral("straighten line: tilt %1 deg, vertical %2 deg, levelled rows %3/%4").arg(dev, 0, 'f', 2).arg(vdev, 0, 'f', 2).arg(y1).arg(y2));
+        }
         // Auto WB neutralises a warm cast; auto tone lifts a dark frame.
         QImage cast(200, 200, QImage::Format_RGB32); cast.fill(QColor(150, 128, 108));
         Adjust wb; autoWhiteBalance(wb, cast);

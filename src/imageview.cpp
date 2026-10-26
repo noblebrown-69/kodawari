@@ -174,6 +174,10 @@ void ImageView::paintContent() {
         }
         p.setPen(QPen(theme::kCyan, 2));
         p.drawRect(cr);
+        if (m_leveling) {
+            p.setPen(QPen(theme::kAmber, 2, Qt::DashLine));
+            p.drawLine(toWidget(m_levelA), toWidget(m_levelB));
+        }
     }
     if (m_tool == Tool::Mask && !m_zoomed) {
         p.setRenderHint(QPainter::Antialiasing);
@@ -219,7 +223,21 @@ void ImageView::paintContent() {
     }
 }
 
+double ImageView::levelDeviation(QPointF a, QPointF b, QSizeF px) {
+    const double dx = (b.x() - a.x()) * px.width(), dy = (b.y() - a.y()) * px.height();
+    if (std::hypot(dx, dy) < 1e-9) return 0;
+    double deg = std::atan2(dy, dx) * 180 / M_PI;   // -180..180
+    while (deg > 45) deg -= 90;
+    while (deg <= -45) deg += 90;
+    return deg;
+}
+
 void ImageView::mousePressEvent(QMouseEvent *e) {
+    if (m_tool == Tool::Crop && !m_zoomed && e->button() == Qt::LeftButton && (e->modifiers() & Qt::ControlModifier)) {
+        m_leveling = true;
+        m_levelA = m_levelB = toNorm(e->position());
+        return;
+    }
     if (m_tool != Tool::None && !m_zoomed && e->button() == Qt::LeftButton) {
         const QVector<QPointF> hs = handles();
         m_handle = -1;
@@ -240,6 +258,7 @@ void ImageView::mousePressEvent(QMouseEvent *e) {
 }
 
 void ImageView::mouseMoveEvent(QMouseEvent *e) {
+    if (m_leveling) { m_levelB = toNorm(e->position()); update(); return; }
     if (m_tool != Tool::None && !m_zoomed) {
         if (!(e->buttons() & Qt::LeftButton) || m_handle < 0) return;
         const QRectF fr = fitRect();
@@ -274,6 +293,13 @@ void ImageView::mouseMoveEvent(QMouseEvent *e) {
 }
 
 void ImageView::mouseReleaseEvent(QMouseEvent *e) {
+    if (m_leveling) {
+        m_leveling = false;
+        const QSizeF px(m_img.size());
+        if (QLineF(m_levelA, m_levelB).length() > 0.02) Q_EMIT straightenLine(levelDeviation(m_levelA, m_levelB, px));
+        update();
+        return;
+    }
     if (m_tool != Tool::None && !m_zoomed) { m_handle = -1; return; }
     if (!m_dragged && e->button() == Qt::LeftButton) toggleZoom(e->position());
     else if (m_zoomed) setCursor(Qt::OpenHandCursor);

@@ -232,6 +232,10 @@ QWidget *MainWindow::buildLoupe() {
             a.cropR = (1 - r.right()) * 100; a.cropB = (1 - r.bottom()) * 100;
         }, false);
     });
+    connect(m_loupe, &ImageView::straightenLine, this, [this](double dev) {
+        editDevelop([dev](Adjust &a) { a.angle = std::clamp(std::round((a.angle - dev) * 10) / 10, -45.0, 45.0); }, true);
+        statusBar()->showMessage(QStringLiteral("Straightened by %1°").arg(-dev, 0, 'f', 1), 3000);
+    });
     connect(m_loupe, &ImageView::maskEdited, this, [this](const Adjust::Mask &m) {
         const int i = m_develop->currentMask();
         editDevelop([i, m](Adjust &a) { if (i >= 0 && i < a.masks.size()) a.masks[i] = m; }, false);
@@ -1116,7 +1120,7 @@ void MainWindow::setCropMode(bool on) {
     if (on) m_develop->selectMask(-1);
     refreshViews();
     syncOverlay();
-    statusBar()->showMessage(on ? QStringLiteral("Crop: drag the handles, R or Enter to finish") : QStringLiteral("Crop applied"), 2500);
+    statusBar()->showMessage(on ? QStringLiteral("Crop: drag the handles, Ctrl+drag along a horizon to straighten, R or Enter to finish") : QStringLiteral("Crop applied"), 2500);
 }
 
 void MainWindow::syncOverlay() {
