@@ -74,6 +74,7 @@ private:
     void sidecarsBeside();
     void buildSidebar();
     void refreshSidebar();
+    void highlightSidebar();
     void refreshFilterChoices();
     void setPhotos(const QVector<Photo> &photos);
     void rescanFolder();

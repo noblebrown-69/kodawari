@@ -383,6 +383,27 @@ void MainWindow::refreshSidebar() {
         it->setToolTip(c.smart.isEmpty() ? QStringLiteral("Collection") : QStringLiteral("Smart album: ") + c.smart);
         m_collectionList->addItem(it);
     }
+    highlightSidebar();
+}
+
+// Marks the open collection (or the open folder under RECENT) in the sidebar.
+void MainWindow::highlightSidebar() {
+    auto mark = [](QListWidget *list, const QVariant &key) {
+        QSignalBlocker block(list);
+        list->clearSelection();
+        list->setCurrentItem(nullptr);
+        for (int i = 0; i < list->count(); ++i) {
+            QListWidgetItem *it = list->item(i);
+            const bool on = key.isValid() && it->data(Qt::UserRole) == key;
+            QFont f = it->font();
+            f.setBold(on);
+            it->setFont(f);
+            it->setForeground(on ? QColor(0x00, 0xe5, 0xff) : QColor(0xd8, 0xd8, 0xe8));
+            if (on) list->setCurrentItem(it);
+        }
+    };
+    mark(m_collectionList, m_collection ? QVariant(m_collection) : QVariant());
+    mark(m_recentList, m_collection ? QVariant() : QVariant(m_folder));
 }
 
 void MainWindow::importFolder(const QString &dir) {
@@ -411,6 +432,7 @@ void MainWindow::importFolder(const QString &dir) {
 // Shows a photo set, keeping the current photo when it is still there.
 void MainWindow::setPhotos(const QVector<Photo> &photos) {
     const qint64 keep = currentProxyRow() >= 0 ? m_model->photo(sourceRow(currentProxyRow())).id : 0;
+    statusBar()->clearMessage();   // messages about the previous set no longer apply
     m_model->setPhotos(photos);
     m_filter->setSimilarTo(false);
     m_similar->setChecked(false);
@@ -458,6 +480,7 @@ void MainWindow::startAnalysis() {
             if (gen != m_analysisGen.load()) return;
             const Analysis a = analyze(ThumbCache::loadOrMake(cacheFile, p.path));
             const int left = --*remaining;
+            // (tasks of a superseded set return above without counting, so no stale "done" message)
             QMetaObject::invokeMethod(this, [this, gen, id = p.id, a, left, total] {
                 if (gen != m_analysisGen.load()) return;
                 m_catalog.setAnalysis(id, a.dhash, a.sharp, a.focusX, a.focusY);
@@ -472,7 +495,8 @@ void MainWindow::startAnalysis() {
                         m_filter->refilter();
                         if (m_sortBox->currentIndex() == 3) m_filter->setSortMode(3);
                     }
-                    statusBar()->showMessage(QStringLiteral("Analysed %1 photos (sharpness, focus point, similarity)").arg(total), 4000);
+                    statusBar()->showMessage(QStringLiteral("Analysed %1 new photo%2 in %3 (sharpness, focus point, similarity)")
+                                                 .arg(total).arg(total == 1 ? "" : "s").arg(windowTitle().section(QStringLiteral(" — "), 1)), 4000);
                 }
             }, Qt::QueuedConnection);
         });
@@ -508,6 +532,7 @@ void MainWindow::openCollection(qint64 id) {
         setPhotos(c.smart.isEmpty() ? m_catalog.collectionPhotos(id) : m_catalog.all());
         if (!c.smart.isEmpty()) applyFilterState(c.smart);
         setWindowTitle(QStringLiteral("こだわり Kodawari — ") + c.name);
+        highlightSidebar();
         return;
     }
 }
@@ -1177,5 +1202,8 @@ QString MainWindow::debugState() const {
         s += QStringLiteral(" pair=%1 sharp=%2 lens=[%3]").arg(QFileInfo(p.pairPath).fileName()).arg(int(p.sharp)).arg(p.lens);
     }
     s += QStringLiteral(" collections=%1 album=%2 filter=[%3]").arg(m_catalog.collections().size()).arg(m_collection).arg(filterState());
+    s += QStringLiteral(" hl=[%1|%2] status=[%3]")
+             .arg(m_collectionList->currentItem() ? m_collectionList->currentItem()->text() : QString(),
+                  m_recentList->currentItem() ? m_recentList->currentItem()->text() : QString(), statusBar()->currentMessage());
     return s;
 }
