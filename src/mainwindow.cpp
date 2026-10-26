@@ -1,4 +1,7 @@
 #include "mainwindow.h"
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <QSpinBox>
 #include "catalog.h"
 #include "exporter.h"
@@ -47,6 +50,26 @@
 
 static constexpr int kPreviewCache = 16;
 static constexpr int kFullCache = 4;
+// Memory budgets: the newest entry is always kept, older ones go first.
+static constexpr qint64 kPreviewBudget = 192LL << 20, kFullBudget = 256LL << 20;
+
+template <typename Map, typename Bytes>
+static void evict(Map &map, QList<qint64> &order, int maxCount, qint64 budget, Bytes bytes) {
+    qint64 total = 0;
+    for (qint64 id : order) total += bytes(map.value(id));
+    bool freed = false;
+    while (order.size() > 1 && (order.size() > maxCount || total > budget)) {
+        const qint64 id = order.takeFirst();
+        total -= bytes(map.value(id));
+        map.remove(id);
+        freed = true;
+    }
+#ifdef __GLIBC__
+    if (freed) malloc_trim(0);   // hand freed decode buffers back to the OS
+#else
+    Q_UNUSED(freed);
+#endif
+}
 
 // One writer thread keeps sidecar writes for the same photo in order.
 static QThreadPool &xmpPool() {
@@ -883,7 +906,7 @@ void MainWindow::requestPreview(qint64 id, const QString &path) {
             m_previews.insert(id, pv);
             m_previewOrder.removeAll(id);
             m_previewOrder << id;
-            while (m_previewOrder.size() > kPreviewCache) m_previews.remove(m_previewOrder.takeFirst());
+            evict(m_previews, m_previewOrder, kPreviewCache, kPreviewBudget, [](const imageio::Preview &x) { return qint64(x.image.sizeInBytes()); });
             refreshViews();
         }, Qt::QueuedConnection);
     });
@@ -905,7 +928,10 @@ void MainWindow::requestFull(ImageView *view, int proxyRow, bool prefetchOnly) {
     m_fullPending.insert(p.id, 1);
     const qint64 id = p.id;
     const QString path = p.path;
-    QThreadPool::globalInstance()->start([this, id, path] {
+    // Full RAW decodes are memory-heavy (LibRaw's buffers are ~3x the image);
+    // run them one at a time (LibRaw already uses all cores via OpenMP).
+    static QThreadPool *fullPool = [] { auto *pool = new QThreadPool; pool->setMaxThreadCount(1); return pool; }();
+    fullPool->start([this, id, path] {
         QImage full = isRawSuffix(QFileInfo(path).suffix()) ? imageio::decodeFull(path) : imageio::loadPreview(path, 0).image;
         QMetaObject::invokeMethod(this, [this, id, full] {
             m_fullPending.remove(id);
@@ -913,7 +939,7 @@ void MainWindow::requestFull(ImageView *view, int proxyRow, bool prefetchOnly) {
             m_full.insert(id, full);
             m_fullOrder.removeAll(id);
             m_fullOrder << id;
-            while (m_fullOrder.size() > kFullCache) m_full.remove(m_fullOrder.takeFirst());
+            evict(m_full, m_fullOrder, kFullCache, kFullBudget, [](const QImage &x) { return qint64(x.sizeInBytes()); });
             refreshViews();
         }, Qt::QueuedConnection);
     });
