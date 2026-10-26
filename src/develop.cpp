@@ -776,7 +776,7 @@ QVector<Preset> builtinPresets() {
     return {
         mk("Bright & airy", "ev=0.35;con=-15;hi=-40;sh=35;warm=2;vib=10;sat=-8;skinlum=8;c0=6"),
         mk("Warm skin", "warm=6;tint=3;vib=8;skinsat=-8;skinlum=6;sm=15"),
-        mk("Moody low-key", "ev=-0.25;con=20;hi=-30;sh=-10;warm=4;sat=-15;clar=10;c0=8;c100=-4;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0"),
+        mk("Moody low-key", "ev=-0.25;con=20;hi=-30;sh=-10;warm=4;sat=-15;clar=10;c0=8;c100=-4;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0,0,0,100,0,0,1"),
         mk("Clean beach", "ev=0.15;con=10;hi=-50;sh=20;warm=-2;vib=25;skinsat=-10;tex=10"),
         mk("Soft glow", "con=-20;hi=-20;sh=15;clar=-25;skinlum=5;sm=25"),
         mk("Golden hour", "warm=11;tint=2;vib=15;hi=-20;c0=5;skinsat=-5"),
@@ -784,6 +784,11 @@ QVector<Preset> builtinPresets() {
         mk("Pool blue", "warm=-5;vib=30;skinsat=-15;skinlum=5;hi=-25;con=8"),
         mk("Classic B&W", "sat=-100;con=25;clar=15;c0=-3"),
         mk("Skin retouch", "sm=45;tex=-10;skinsat=-6;skinlum=4"),
+        // 0.6 swim / intimate-portrait looks: gentle on skin (hue-protected, light smoothing, no plastic texture loss)
+        mk("Sun-kissed swim", "ev=0.2;con=8;hi=-45;sh=25;warm=5;tint=1;vib=18;skinsat=-6;skinlum=6;sm=12;c0=3"),
+        mk("Bright beach high-key", "ev=0.45;con=-8;hi=-60;sh=40;warm=1;vib=22;sat=-4;skinsat=-10;skinlum=8;c0=4;c100=-3"),
+        mk("Window-light glow", "ev=0.1;con=-18;hi=-35;sh=20;warm=4;clar=-20;skinlum=6;sm=22;c0=5;mask=1,0.5,0.45,0.5,0.55,80,1,-0.35,0,0,0,0,100,0,0,1"),
+        mk("Low-key portrait", "ev=-0.35;con=22;hi=-25;sh=-15;warm=6;sat=-20;skinsat=-4;skinlum=4;sm=18;clar=8;c0=10;c100=-6;mask=1,0.5,0.45,0.38,0.42,75,1,-0.8,0,0,0,0,100,0,0,1"),
     };
 }
 
