@@ -4,7 +4,7 @@
 Import in place, SQLite catalog, embedded previews + disk thumbnail cache, grid,
 loupe, compare, 100% zoom, Lightroom keys, filters, XMP sidecars for Lightroom and darktable, AppImage.
 
-Done in 0.2: sidecar policy (beside/mirror/off), survey view, burst stacks, keywords, search, multi-select, undo,
+Done in 0.2: sidecar policy (`.kodawari/` subfolder by default; beside/mirror/off; copy-beside on demand), survey view, burst stacks, keywords, search, multi-select, undo,
 EXIF info overlay, a multi-threaded full decode with dwell prefetch, basic develop, ACR preset import, and export profiles.
 
 Still open (culling):

@@ -12,10 +12,15 @@ static SidecarPolicy g_policy;
 void setSidecarPolicy(const SidecarPolicy &p) { QMutexLocker l(&g_policyLock); g_policy = p; }
 SidecarPolicy sidecarPolicy() { QMutexLocker l(&g_policyLock); return g_policy; }
 QString sidecarModeName(SidecarMode m) {
-    return m == SidecarMode::Mirror ? QStringLiteral("mirror") : m == SidecarMode::Off ? QStringLiteral("off") : QStringLiteral("beside");
+    switch (m) {
+    case SidecarMode::Beside: return QStringLiteral("beside");
+    case SidecarMode::Mirror: return QStringLiteral("mirror");
+    case SidecarMode::Off: return QStringLiteral("off");
+    default: return QStringLiteral("subfolder");
+    }
 }
 SidecarMode sidecarModeFromName(const QString &s) {
-    return s == "mirror" ? SidecarMode::Mirror : s == "off" ? SidecarMode::Off : SidecarMode::Beside;
+    return s == "beside" ? SidecarMode::Beside : s == "mirror" ? SidecarMode::Mirror : s == "off" ? SidecarMode::Off : SidecarMode::Subfolder;
 }
 
 static QStringList mirrored(const QString &root, const QStringList &paths) {
@@ -29,14 +34,21 @@ QStringList sidecarWritePaths(const QString &photoPath) {
     switch (p.mode) {
     case SidecarMode::Off: return {};
     case SidecarMode::Mirror: return p.mirrorRoot.isEmpty() ? QStringList() : mirrored(p.mirrorRoot, sidecarPaths(photoPath));
-    default: return sidecarPaths(photoPath);
+    case SidecarMode::Beside: return sidecarPaths(photoPath);
+    default: return {subfolderSidecarPath(photoPath)};
     }
+}
+
+QString subfolderSidecarPath(const QString &photoPath) {
+    const QFileInfo fi(photoPath);
+    return fi.absolutePath() + '/' + QLatin1String(kSidecarDir) + '/' + fi.fileName() + ".xmp";
 }
 
 QStringList sidecarReadPaths(const QString &photoPath) {
     const SidecarPolicy p = sidecarPolicy();
     QStringList out;
     if (p.mode == SidecarMode::Mirror && !p.mirrorRoot.isEmpty()) out = mirrored(p.mirrorRoot, sidecarPaths(photoPath));
+    out << subfolderSidecarPath(photoPath);
     return out + sidecarPaths(photoPath);
 }
 
@@ -147,16 +159,33 @@ QString applyXmp(QString xml, const XmpMeta &m) {
     return xml;
 }
 
-bool writeXmp(const QString &photoPath, const XmpMeta &m) {
+// Existing sidecar text to update: the target itself, else the first readable
+// sidecar (so Lightroom develop settings / darktable history carry over when a
+// subfolder or mirror sidecar is first created).
+static QString seedXml(const QString &target, const QString &photoPath) {
+    QStringList tries{target};
+    tries << sidecarReadPaths(photoPath);
+    for (const QString &s : tries)
+        if (QFile f(s); f.open(QIODevice::ReadOnly)) return QString::fromUtf8(f.readAll());
+    return {};
+}
+
+static bool writeTo(const QStringList &targets, const QString &photoPath, const XmpMeta &m) {
     bool ok = true;
-    for (const QString &s : sidecarWritePaths(photoPath)) {
+    for (const QString &s : targets) {
+        if (s.compare(photoPath, Qt::CaseInsensitive) == 0 || !s.endsWith(".xmp")) { ok = false; continue; }   // never an original
         QDir().mkpath(QFileInfo(s).absolutePath());
-        QString xml;
-        if (QFile f(s); f.open(QIODevice::ReadOnly)) xml = QString::fromUtf8(f.readAll());
+        const QString xml = seedXml(s, photoPath);
         QSaveFile out(s);
         if (!out.open(QIODevice::WriteOnly)) { ok = false; continue; }
         out.write(applyXmp(xml, m).toUtf8());
         ok = out.commit() && ok;
     }
     return ok;
+}
+
+bool writeXmp(const QString &photoPath, const XmpMeta &m) { return writeTo(sidecarWritePaths(photoPath), photoPath, m); }
+
+bool writeSidecarsBeside(const QString &photoPath, const XmpMeta &m) {
+    return writeTo(sidecarPaths(photoPath), photoPath, m);
 }

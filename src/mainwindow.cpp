@@ -211,6 +211,8 @@ void MainWindow::buildToolbar() {
     m_autoAdvance = tb->addAction(QStringLiteral("Auto-advance ⇪"));
     m_autoAdvance->setCheckable(true);
     connect(m_autoAdvance, &QAction::toggled, this, [this] { updateStatus(); });
+    tb->addAction(QStringLiteral("Sidecars → Lightroom"), this, &MainWindow::sidecarsBeside)
+        ->setToolTip(QStringLiteral("Copy XMP sidecars next to the selected photos (or all in view) for Lightroom/darktable"));
     tb->addAction(QStringLiteral("⚙"), this, &MainWindow::preferences)->setToolTip(QStringLiteral("Preferences (Ctrl+,)"));
 }
 
@@ -645,8 +647,9 @@ void MainWindow::preferences() {
     d.setWindowTitle(QStringLiteral("Preferences"));
     auto *form = new QFormLayout(&d);
     auto *mode = new QComboBox;
-    mode->addItems({QStringLiteral("Beside the photo (Lightroom & darktable compatible)"),
-                    QStringLiteral("In a separate mirror folder (originals' folders untouched)"),
+    mode->addItems({QStringLiteral("Sidecar subfolder: <photo folder>/.kodawari/ (default)"),
+                    QStringLiteral("Next to the photo (Lightroom & darktable compatible)"),
+                    QStringLiteral("Separate mirror folder"),
                     QStringLiteral("Off (catalog only)")});
     const SidecarPolicy pol = sidecarPolicy();
     mode->setCurrentIndex(int(pol.mode));
@@ -655,7 +658,8 @@ void MainWindow::preferences() {
     form->addRow(QStringLiteral("XMP sidecars"), mode);
     form->addRow(QStringLiteral("Mirror folder"), mirror);
     form->addRow(new QLabel(QStringLiteral("Ratings, labels, picks, keywords and develop settings always live in the catalog.\n"
-                                           "Sidecars let Lightroom and darktable see them too.")));
+                                           "Existing Lightroom/darktable sidecars next to photos are read, never changed.\n"
+                                           "Use “Sidecars → Lightroom” to copy sidecars next to the photos when you need them there.")));
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     form->addRow(bb);
     connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
@@ -666,6 +670,23 @@ void MainWindow::preferences() {
     QSettings s;
     s.setValue("sidecars/mode", sidecarModeName(np.mode));
     s.setValue("sidecars/mirror", np.mirrorRoot);
+}
+
+void MainWindow::sidecarsBeside() {
+    QVector<int> rows = targetRows();
+    if (rows.size() <= 1) { rows.clear(); for (int i = 0; i < visibleCount(); ++i) rows << sourceRow(i); }
+    if (rows.isEmpty()) return;
+    if (QMessageBox::question(this, QStringLiteral("Copy sidecars next to photos"),
+            QStringLiteral("Write NAME.xmp and NAME.EXT.xmp next to %1 photo%2 so Lightroom and darktable can read them?\n"
+                           "The photos themselves are not changed.").arg(rows.size()).arg(rows.size() == 1 ? "" : "s"))
+        != QMessageBox::Yes) return;
+    int ok = 0;
+    for (int r : rows) {
+        const Photo &p = m_model->photo(r);
+        XmpMeta x; x.rating = p.rating; x.label = p.label; x.flag = p.flag; x.keywords = p.keywords; x.develop = p.develop;
+        ok += writeSidecarsBeside(p.path, x);
+    }
+    statusBar()->showMessage(QStringLiteral("Wrote sidecars next to %1 of %2 photos").arg(ok).arg(rows.size()), 6000);
 }
 
 void MainWindow::updateStatus() {
@@ -685,7 +706,11 @@ void MainWindow::updateStatus() {
         if (!p.keywords.isEmpty()) s += QStringLiteral("   ·   ") + p.keywords.join(", ");
     }
     if (m_autoAdvance && m_autoAdvance->isChecked()) s += QStringLiteral("   ·   AUTO-ADVANCE");
-    if (sidecarPolicy().mode != SidecarMode::Beside)
-        s += sidecarPolicy().mode == SidecarMode::Off ? QStringLiteral("   ·   sidecars off") : QStringLiteral("   ·   sidecars mirrored");
+    switch (sidecarPolicy().mode) {
+    case SidecarMode::Off: s += QStringLiteral("   ·   sidecars off"); break;
+    case SidecarMode::Mirror: s += QStringLiteral("   ·   sidecars mirrored"); break;
+    case SidecarMode::Beside: s += QStringLiteral("   ·   sidecars next to photos"); break;
+    default: break;
+    }
     m_status->setText(s);
 }

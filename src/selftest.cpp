@@ -60,7 +60,8 @@ int runSelfTest(const QString &samplesDir) {
     // XMP round trip, both sidecar flavours.
     XmpMeta m; m.rating = 4; m.label = Green; m.flag = Flag::Pick;
     check(writeXmp(v[0].path, m), "write XMP");
-    for (const QString &s : sidecarPaths(v[0].path)) check(QFile::exists(s), "sidecar " + QFileInfo(s).fileName());
+    check(QFile::exists(photos + "/.kodawari/sample_01.jpg.xmp"), "default sidecar goes to the .kodawari subfolder");
+    for (const QString &s : sidecarPaths(v[0].path)) check(!QFile::exists(s), "nothing beside the photo: " + QFileInfo(s).fileName());
     XmpMeta r = readXmp(v[0].path);
     check(r.rating == 4 && r.label == Green && r.flag == Flag::Pick, "XMP reads back rating/label/pick");
     m.flag = Flag::Reject;
@@ -86,6 +87,32 @@ int runSelfTest(const QString &samplesDir) {
     check(parseXmp(lr).rating == 2 && parseXmp(lr).label == Blue, "Lightroom element-form XMP read");
     const QString lr2 = applyXmp(lr, m2);
     check(parseXmp(lr2).rating == 5 && lr2.contains("crs:Exposure2012>+0.50"), "Lightroom develop settings preserved");
+
+    // An existing Lightroom sidecar beside the photo is imported, never modified;
+    // its develop settings carry into the subfolder sidecar.
+    {
+        const QString lrFile = photos + "/sample_04.xmp";
+        QFile f(lrFile);
+        f.open(QIODevice::WriteOnly);
+        f.write(lr.toUtf8());
+        f.close();
+        const QByteArray before = lr.toUtf8();
+        check(readXmp(v[3].path).rating == 2, "Lightroom sidecar beside the photo is read");
+        XmpMeta m3; m3.rating = 4;
+        writeXmp(v[3].path, m3);
+        QFile g(lrFile); g.open(QIODevice::ReadOnly);
+        check(g.readAll() == before, "Lightroom sidecar left untouched");
+        QFile sub(subfolderSidecarPath(v[3].path)); sub.open(QIODevice::ReadOnly);
+        const QString subXml = QString::fromUtf8(sub.readAll());
+        check(subXml.contains("crs:Exposure2012>+0.50") && readXmp(v[3].path).rating == 4, "subfolder sidecar carries LR settings, wins on read");
+        QFile::remove(lrFile);
+        check(writeSidecarsBeside(v[3].path, m3) && QFile::exists(lrFile) && QFile::exists(v[3].path + ".xmp")
+                  && parseXmp([&] { QFile h(lrFile); h.open(QIODevice::ReadOnly); return QString::fromUtf8(h.readAll()); }()).rating == 4,
+              "copy sidecars next to photos on demand");
+        QFile::remove(lrFile);
+        QFile::remove(v[3].path + ".xmp");
+        QFile::remove(subfolderSidecarPath(v[3].path));
+    }
 
     // New files pick up existing sidecars on import.
     writeXmp(v[1].path, m2);

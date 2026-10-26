@@ -11,12 +11,17 @@ struct XmpMeta {
     bool found = false;
 };
 
-// Where sidecars live. Beside (default) is what Lightroom and darktable expect;
-// Mirror keeps originals untouched by writing <root>/<absolute photo dir>/...;
-// Off writes nothing (existing sidecars beside the photo are still read).
-enum class SidecarMode { Beside, Mirror, Off };
+// Where sidecars live.
+//   Subfolder (default): <photo folder>/.kodawari/NAME.EXT.xmp, so photo folders stay clean.
+//   Beside: NAME.xmp + NAME.EXT.xmp next to the photo (what Lightroom and darktable expect).
+//   Mirror: <root>/<absolute photo dir>/..., nothing written near the photos.
+//   Off: catalog only.
+// Reads always try the active location, then the subfolder, then sidecars beside
+// the photo (Lightroom/darktable files are imported, never modified unless mode is Beside).
+inline constexpr const char *kSidecarDir = ".kodawari";
+enum class SidecarMode { Subfolder, Beside, Mirror, Off };
 struct SidecarPolicy {
-    SidecarMode mode = SidecarMode::Beside;
+    SidecarMode mode = SidecarMode::Subfolder;
     QString mirrorRoot;
 };
 void setSidecarPolicy(const SidecarPolicy &p);
@@ -30,6 +35,10 @@ SidecarMode sidecarModeFromName(const QString &s);
 // Rejects are xmp:Rating="-1" (understood by both). Picks have no standard
 // XMP field, so they live in kodawari:Pick; Lightroom keeps picks catalog-only.
 QStringList sidecarPaths(const QString &photoPath);          // beside the photo
+QString subfolderSidecarPath(const QString &photoPath);      // <dir>/.kodawari/NAME.EXT.xmp
+// Copies the current metadata into NAME.xmp + NAME.EXT.xmp beside the photo
+// (Lightroom compatibility on demand). Never touches the photo itself.
+bool writeSidecarsBeside(const QString &photoPath, const XmpMeta &m);
 QStringList sidecarWritePaths(const QString &photoPath);     // per policy
 QStringList sidecarReadPaths(const QString &photoPath);      // policy first, then beside
 XmpMeta readXmp(const QString &photoPath);

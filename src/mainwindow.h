@@ -61,6 +61,7 @@ private:
     void savePreset();
     void exportDialog();
     void preferences();
+    void sidecarsBeside();
 
     Catalog &m_catalog;
     ThumbCache &m_thumbs;

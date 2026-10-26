@@ -17,7 +17,7 @@ darktable read.
 - **Lightroom keys.** P pick, X reject, U unflag, 0–5 stars, 6–9 red/yellow/green/blue
   (press again to clear), Shift+key or Caps Lock auto-advance, arrows, Home/End, Esc back to grid.
 - **Filters.** Flag, minimum rating, colour label.
-- **XMP.** Writes `NAME.xmp` (Lightroom/ACR) and `NAME.EXT.xmp` (darktable), updating
+- **XMP.** Can write `NAME.xmp` (Lightroom/ACR) and `NAME.EXT.xmp` (darktable), updating
   existing sidecars in place without touching develop settings or darktable history.
   Rejects are `xmp:Rating="-1"`; picks are `kodawari:Pick` (Lightroom keeps picks catalog-only).
 
@@ -37,9 +37,13 @@ darktable read.
 - **Export (Ctrl+Shift+E).** Profiles are Web 2048/q85, Client full/q95, Instagram 1350/q90 and Proof 1600 with a watermark.
   Output is an sRGB JPEG with metadata stripped (no GPS), and existing files are never overwritten.
   From the command line: `kodawari SHOOT --export web --out DIR` exports the picks.
-- **Sidecar setting (Ctrl+,).** *Beside the photo* is the default, for Lightroom and darktable compatibility.
-  *Mirror folder* keeps sidecars out of your photo folders. *Off* keeps everything in the catalog only.
-  Per run: `--sidecars beside|off|mirror:DIR`.
+- **Sidecars (Ctrl+,).** By default every folder Kodawari works in gets a hidden `.kodawari/`
+  subfolder holding `NAME.EXT.xmp` for each photo (ratings, labels, picks, keywords, develop settings),
+  so photo folders stay clean. Existing Lightroom/darktable `.xmp` files next to photos are read and
+  imported, never modified, and their develop settings carry into the subfolder sidecar.
+  Other modes: *next to the photo* (Lightroom compatible), *separate mirror folder*, *off* (catalog only).
+  **Sidecars → Lightroom** (toolbar) or `--sidecars-beside FOLDER` copies sidecars next to the photos on demand.
+  Per run: `--sidecars subfolder|beside|off|mirror:DIR`. Photos themselves are never written.
 
 ![survey](docs/screenshots/survey.png)
 ![loupe](docs/screenshots/loupe.png)

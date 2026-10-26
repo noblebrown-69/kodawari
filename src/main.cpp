@@ -35,10 +35,11 @@ int main(int argc, char **argv) {
     QCommandLineOption view("view", "Start in grid, loupe or compare.", "name", "grid");
     QCommandLineOption icon("render-icon", "Write the app icon to <png> and exit.", "png");
     QCommandLineOption bench("bench", "Read-only timing over the given folders; prints numbers only.");
-    QCommandLineOption sidecars("sidecars", "XMP sidecars: beside (default), off, or mirror:<dir>.", "mode");
+    QCommandLineOption sidecars("sidecars", "XMP sidecars: subfolder (default, <folder>/.kodawari/), beside, off, or mirror:<dir>.", "mode");
     QCommandLineOption exportOpt("export", "Export picks of <folder> with profile Web, Client, Instagram or Proof, then exit.", "profile");
+    QCommandLineOption besideOpt("sidecars-beside", "Copy sidecars of <folder> next to the photos (Lightroom), then exit.");
     QCommandLineOption outOpt("out", "Folder for --export.", "dir");
-    cli.addOptions({bench, selfTest, samples, makeSamplesOpt, catalogOpt, screenshot, view, icon, sidecars, exportOpt, outOpt});
+    cli.addOptions({bench, selfTest, samples, makeSamplesOpt, catalogOpt, screenshot, view, icon, sidecars, exportOpt, outOpt, besideOpt});
     cli.addPositionalArgument("folder", "Folder to import (files are never moved).");
     cli.process(app);
 
@@ -49,7 +50,7 @@ int main(int argc, char **argv) {
 
     {   // Sidecar policy: saved preference, overridable per run.
         QSettings st;
-        SidecarPolicy pol{sidecarModeFromName(st.value("sidecars/mode", "beside").toString()),
+        SidecarPolicy pol{sidecarModeFromName(st.value("sidecars/mode", "subfolder").toString()),
                           st.value("sidecars/mirror").toString()};
         if (cli.isSet(sidecars)) {
             const QString m = cli.value(sidecars);
@@ -69,6 +70,16 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "kodawari: cannot open catalog %s: %s\n", catFile.toUtf8().constData(),
                      catalog.error().toUtf8().constData());
         return 1;
+    }
+    if (cli.isSet(besideOpt)) {
+        if (cli.positionalArguments().isEmpty()) return 2;
+        int ok = 0, n = 0;
+        for (const Photo &p : catalog.importFolder(cli.positionalArguments().constFirst())) {
+            XmpMeta x; x.rating = p.rating; x.label = p.label; x.flag = p.flag; x.keywords = p.keywords; x.develop = p.develop;
+            ++n; ok += writeSidecarsBeside(p.path, x);
+        }
+        std::printf("wrote sidecars next to %d of %d photos\n", ok, n);
+        return ok == n ? 0 : 1;
     }
     if (cli.isSet(exportOpt)) {
         if (cli.positionalArguments().isEmpty() || !cli.isSet(outOpt)) { std::fprintf(stderr, "kodawari: --export needs a folder and --out\n"); return 2; }
