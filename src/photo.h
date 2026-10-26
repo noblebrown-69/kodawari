@@ -25,6 +25,8 @@ struct Photo {
     // Cheap image analysis from the thumbnail (see analysis.h); sharp < 0 = not yet.
     quint64 phash = 0;
     float sharp = -1, focusX = 0.5f, focusY = 0.5f;
+    // Eye check (suggestion only): -1 not checked, 0 no usable face, 1 eyes open, 2 blink.
+    int eyes = -1;
     // RAW+JPEG pairs are one frame: the RAW row carries its JPEG twin (not persisted).
     qint64 pairId = 0;
     QString pairPath;

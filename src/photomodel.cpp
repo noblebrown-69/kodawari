@@ -101,6 +101,18 @@ void PhotoModel::computeStacks() {
     }
 }
 
+bool PhotoModel::bestOfBurst(int row) const {
+    if (row < 0 || row >= m_stackSize.size() || m_stackSize[row] < 2) return false;
+    int best = -1;
+    float bestScore = -1e9f;
+    for (int k = m_stackStart[row]; k < m_stackStart[row] + m_stackSize[row]; ++k) {
+        const Photo &q = m_photos[k];
+        const float score = q.sharp - (q.eyes == 2 ? 1000.f : 0.f);
+        if (score > bestScore) { bestScore = score; best = k; }
+    }
+    return best == row && m_photos[row].sharp >= 0;
+}
+
 QVector<int> PhotoModel::stackRows(int row) const {
     QVector<int> out;
     if (row < 0 || row >= m_photos.size()) return out;
@@ -158,6 +170,11 @@ bool PhotoFilter::filterAcceptsRow(int row, const QModelIndex &parent) const {
     }
     if (!m_keyword.isEmpty() && !p.keywords.contains(m_keyword)) return false;
     if (!m_camera.isEmpty() && p.camera != m_camera) return false;
+    if (m_suggest) {
+        const auto *m = static_cast<const PhotoModel *>(sourceModel());
+        if (m_suggest == 1 && p.eyes != 2) return false;
+        if (m_suggest == 2 && m->stackSize(row) > 1 && !m->bestOfBurst(row)) return false;
+    }
     if (m_sharp > 0 && p.sharp < float(m_sharp)) return false;
     if (m_sharp < 0 && (p.sharp < 0 || p.sharp >= float(-m_sharp))) return false;
     if (m_similar && (!p.phash || hammingDistance(p.phash, m_hash) > kSimilarBits)) return false;
@@ -259,6 +276,8 @@ void PhotoDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QM
         };
         if (ph.pairId) badge(QStringLiteral("RAW+JPG"), theme::kText);
         if (ph.sharp >= 0 && ph.sharp < 40) badge(QStringLiteral("SOFT"), theme::kAmber);
+        if (ph.eyes == 2) badge(QStringLiteral("BLINK"), theme::kAmber);
+        if (pm && pm->bestOfBurst(srow)) badge(QStringLiteral("BEST"), theme::kCyan);   // suggestion only
     }
     if (!m_compact) {
         const QRect foot(cell.left() + 8, cell.bottom() - footer + 2, cell.width() - 16, footer - 4);

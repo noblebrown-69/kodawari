@@ -539,6 +539,21 @@ int runSelfTest(const QString &samplesDir) {
         sf.setCollapseStacks(false);
         sf.setSearch("3.jpg");
         check(sf.rowCount() == 1, "search by name");
+        sf.setSearch(QString());
+        {   // 0.6 best of burst: sharpest frame without a blink; suggestion only (ratings untouched)
+            const float sh[] = {50, 80, 70, 30, 20, 10};
+            const int ey[] = {1, 2, 1, -1, -1, -1};
+            for (int i = 0; i < 6; ++i) { Photo q = sm.photo(i); q.sharp = sh[i]; q.eyes = ey[i]; sm.setPhoto(i, q); }
+            sf.setSuggest(2);
+            const int bestRows = sf.rowCount();
+            sf.setSuggest(1);
+            const int blinkRows = sf.rowCount();
+            sf.setSuggest(0);
+            int ratings = 0;
+            for (int i = 0; i < 6; ++i) ratings += sm.photo(i).rating;
+            check(sm.bestOfBurst(2) && !sm.bestOfBurst(1) && sm.bestOfBurst(3) && !sm.bestOfBurst(5) && bestRows == 3 && blinkRows == 1 && ratings == 0,
+                  QStringLiteral("best of burst skips the blink (%1 shown, %2 blink, ratings unchanged)").arg(bestRows).arg(blinkRows));
+        }
     }
 
     // 0.3 culling: caption fitting, analysis, pairing, filters, sort, collections.
@@ -767,6 +782,17 @@ int runSelfTest(const QString &samplesDir) {
               QStringLiteral("WebP content with a .jpg name decodes (%1x%2)").arg(wv.fullSize.width()).arg(wv.fullSize.height()));
     }
 #endif
+    {   // 0.6 eye check: public-domain test portrait (NASA) and the same with painted-over eyes
+        const QString dir = qEnvironmentVariable("KODAWARI_FACE_SAMPLES", QStringLiteral("~/kodawari-test/faces"));
+        const QImage open(dir + QStringLiteral("/astronaut.png")), shut(dir + QStringLiteral("/closed_synth.png"));
+        if (aimask::available() && aimask::eyeModelsPresent() && !open.isNull() && !shut.isNull()) {
+            QElapsedTimer et; et.start();
+            const int eo = aimask::checkEyes(open);
+            const qint64 ems = et.elapsed();
+            const int ec = aimask::checkEyes(shut), none = aimask::checkEyes(QImage(400, 300, QImage::Format_RGB32));
+            check(eo == 1 && ec == 2 && none == 0, QStringLiteral("eye check: open %1, closed %2, no face %3 (%4 ms)").arg(eo).arg(ec).arg(none).arg(ems));
+        } else std::printf("note  eye check not checked (models or test portraits missing)\n");
+    }
     {   // 0.6: masks relative to the original image; migrating pre-0.6 masks keeps the look
         QImage flat(400, 200, QImage::Format_RGB32);
         flat.fill(QColor(100, 100, 100));

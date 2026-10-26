@@ -28,6 +28,8 @@ public:
     int stackIndex(int row) const { return m_stackIndex.value(row); }
     int stackSize(int row) const { return m_stackSize.value(row, 1); }
     QVector<int> stackRows(int row) const;
+    // Suggested keeper of a burst: sharpest frame without a blink (suggestion only; never rates).
+    bool bestOfBurst(int row) const;
 private:
     void computeStacks();
     QVector<int> m_stackIndex, m_stackSize, m_stackStart;
@@ -57,6 +59,8 @@ public:
     void setCamera(const QString &c) { m_camera = c; invalidateFilter(); }
     // Sharpness: 0 any, >0 minimum score, <0 only frames softer than -value.
     void setSharpness(int s) { m_sharp = s; invalidateFilter(); }
+    // Cull suggestions: 0 off, 1 only blinks, 2 only the best frame of each burst (singles pass).
+    void setSuggest(int s) { m_suggest = s; invalidateFilter(); }
     void setSimilarTo(bool on, quint64 hash = 0) { m_similar = on; m_hash = hash; invalidateFilter(); }
     bool similarActive() const { return m_similar; }
     enum SortMode { ByTime, ByName, ByRating, BySharpness };
@@ -68,7 +72,7 @@ protected:
     bool lessThan(const QModelIndex &a, const QModelIndex &b) const override;
 private:
     QString m_keyword, m_camera;
-    int m_sharp = 0, m_sort = ByTime;
+    int m_sharp = 0, m_sort = ByTime, m_suggest = 0;
     bool m_similar = false;
     quint64 m_hash = 0;
     int m_flag = AllFlags, m_minRating = 0, m_label = 0;

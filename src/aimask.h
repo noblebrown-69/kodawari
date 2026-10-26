@@ -18,4 +18,9 @@ void setModelReadyCallback(std::function<void(bool ok, const QString &message)> 
 // Runs a model directly (empty when unavailable or the model is missing). w*h, 0..1.
 // Kind 5 is click to select (MobileSAM): (px, py) is the 0..1 click point.
 std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px = .5, double py = .5);
+// Eye check for culling (suggestion only): YuNet face detector (MIT) + open/closed eye classifier
+// (Apache-2.0), both fetched on first use. Returns -1 models not ready (download started),
+// 0 no face large enough to judge, 1 eyes open, 2 blink (some face has both eyes closed).
+int checkEyes(const QImage &img);
+bool eyeModelsPresent();
 }

@@ -95,6 +95,7 @@ private:
     void rescanFolder();
     static QStringList photoFilesIn(const QString &dir);
     void startAnalysis();
+    void startEyeCheck();
     void findSimilar();
     void openCollection(qint64 id);
     QString filterState() const;
@@ -115,7 +116,7 @@ private:
     ImageView *m_compareB;
     SurveyView *m_survey;
     DevelopPanel *m_develop;
-    QComboBox *m_flagBox, *m_ratingBox, *m_labelBox, *m_keywordBox, *m_cameraBox, *m_sharpBox, *m_sortBox;
+    QComboBox *m_flagBox, *m_ratingBox, *m_labelBox, *m_keywordBox, *m_cameraBox, *m_sharpBox, *m_suggestBox = nullptr, *m_sortBox;
     QAction *m_similar = nullptr;
     QMenu *m_recentMenu = nullptr;
     QListWidget *m_recentList = nullptr, *m_collectionList = nullptr;
@@ -138,7 +139,7 @@ private:
     class QSlider *m_zoomSlider = nullptr;
     QStringList m_folderFiles;
     qint64 m_collection = 0;
-    std::atomic<int> m_analysisGen{0};
+    std::atomic<int> m_analysisGen{0}, m_eyeGen{0};
     QLineEdit *m_search;
     QAction *m_autoAdvance = nullptr;
     QAction *m_stacks = nullptr;

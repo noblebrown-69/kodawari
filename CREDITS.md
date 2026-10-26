@@ -8,6 +8,7 @@
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) 1.31.1 (CPU) | runs the AI mask models; fetched by `tools/fetch_onnxruntime.sh`, bundled in the AppImage, never committed | MIT |
 | [U²-Net](https://github.com/xuebinqin/U-2-Net) models `u2netp` (4.6 MB, subject/background) and `u2net_human_seg` (176 MB, person/skin) | downloaded on first use into `~/.cache/kodawari/models`, SHA-256 checked; not bundled | Apache-2.0 |
 | [MobileSAM](https://github.com/ChaoningZhang/MobileSAM) image encoder (28 MB) + [Segment Anything](https://github.com/facebookresearch/segment-anything) ViT-H prompt decoder, quantised (8.8 MB): click to select | downloaded on first use into `~/.cache/kodawari/models`, SHA-256 checked; not bundled | Apache-2.0 |
+| [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) face detector (0.2 MB) and OpenVINO [open-closed-eye-0001](https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/public/open-closed-eye-0001) (46 KB): blink hints | downloaded on first use, SHA-256 checked; not bundled | MIT / Apache-2.0 |
 | [rembg](https://github.com/danielgatis/rembg) | hosts the ONNX exports of the U²-Net models; its input normalisation (divide by max, ImageNet mean/std) is followed. No code copied | MIT |
 | [LightCraft](https://github.com/storytold/lightcraft) | design reference (catalog/XMP layout, roadmap ideas). No code copied yet | MIT or Apache-2.0 |
 | [darktable](https://www.darktable.org) | XMP sidecar conventions (`NAME.EXT.xmp`, `xmp:Rating=-1` reject). No code copied yet | GPL-3.0 |

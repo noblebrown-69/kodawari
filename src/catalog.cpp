@@ -72,6 +72,11 @@ bool Catalog::migrate() {
                 "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
                 "PRAGMA user_version = 3;"
                 "COMMIT;")) return false;
+    // v4 (0.6): eye check (blink suggestion).
+    if (v < 4 && !exec("BEGIN;"
+                "ALTER TABLE photos ADD COLUMN eyes INTEGER NOT NULL DEFAULT -1;"
+                "PRAGMA user_version = 4;"
+                "COMMIT;")) return false;
     return true;
 }
 
@@ -126,7 +131,7 @@ QVector<Photo> Catalog::all() const { return query("ORDER BY path", {}); }
 QVector<Photo> Catalog::query(const QString &where, const QString &arg) const {
     QVector<Photo> out;
     sqlite3_stmt *st = nullptr;
-    const QByteArray sql = ("SELECT id,path,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,lens,phash,sharp,focusx,focusy FROM photos " + where).toUtf8();
+    const QByteArray sql = ("SELECT id,path,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,lens,phash,sharp,focusx,focusy,eyes FROM photos " + where).toUtf8();
     if (sqlite3_prepare_v2(m_db, sql.constData(), -1, &st, nullptr) != SQLITE_OK) return out;
     const QByteArray a = arg.toUtf8();
     if (!arg.isEmpty()) sqlite3_bind_text(st, 1, a.constData(), -1, SQLITE_TRANSIENT);
@@ -150,6 +155,7 @@ QVector<Photo> Catalog::query(const QString &where, const QString &arg) const {
         p.sharp = float(sqlite3_column_double(st, 14));
         p.focusX = float(sqlite3_column_double(st, 15));
         p.focusY = float(sqlite3_column_double(st, 16));
+        p.eyes = sqlite3_column_int(st, 17);
         out.push_back(p);
     }
     sqlite3_finalize(st);
@@ -166,6 +172,16 @@ bool Catalog::update(const Photo &p) {
     sqlite3_bind_text(st, 4, kw.constData(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 5, dev.constData(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(st, 6, p.id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+bool Catalog::setEyes(qint64 id, int eyes) {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(m_db, "UPDATE photos SET eyes=? WHERE id=?", -1, &st, nullptr);
+    sqlite3_bind_int(st, 1, eyes);
+    sqlite3_bind_int64(st, 2, id);
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;

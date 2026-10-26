@@ -105,6 +105,7 @@ MainWindow::MainWindow(Catalog &catalog, ThumbCache &thumbs)
         statusBar()->showMessage(msg, 5000);
         refreshViews();
         syncOverlay();
+        if (m_suggestBox && m_suggestBox->currentIndex() && aimask::eyeModelsPresent()) startEyeCheck();
     });
     resize(1500, 950);
     m_exportDir = QSettings().value("export/dir", defaultExportDir()).toString();
@@ -386,6 +387,8 @@ void MainWindow::buildToolbar() {
     m_keywordBox = combo({"Any keyword"}, "Keyword");
     m_cameraBox = combo({"Any camera"}, "Camera");
     m_sharpBox = combo({"Any focus", "Sharp (60+)", "OK (40+)", "Soft (< 40)"}, "Sharpness score from the thumbnail (Laplacian variance)");
+    m_suggestBox = combo({"No cull hints", "Blinks (eyes closed)", "Best of each burst"},
+                         "Cull suggestions from local models (fetched on first use). Suggestions only: ratings are never changed");
     m_sortBox = combo({"Capture time", "File name", "Rating", "Sharpness"}, "Sort");
     auto refilter = [this] { setCurrentProxyRow(qMin(qMax(currentProxyRow(), 0), visibleCount() - 1)); updateStatus(); };
     connect(m_flagBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setFlagFilter(i); refilter(); });
@@ -397,6 +400,10 @@ void MainWindow::buildToolbar() {
         m_filter->setCamera(i > 0 ? m_cameraBox->itemText(i) : QString()); refilter(); });
     connect(m_sharpBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) {
         m_filter->setSharpness(i == 1 ? 60 : i == 2 ? 40 : i == 3 ? -40 : 0); refilter(); });
+    connect(m_suggestBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) {
+        m_filter->setSuggest(i); refilter();
+        if (i) startEyeCheck();
+    });
     connect(m_sortBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setSortMode(i); refilter(); });
     m_search = new QLineEdit;
     m_search->setPlaceholderText(QStringLiteral("Search name, keyword, camera, lens  (Ctrl+F)"));
@@ -588,6 +595,45 @@ void MainWindow::rescanFolder() {
 
 // Sharpness, focus point and perceptual hash for photos not yet analysed, in
 // the background from the disk thumbnail cache (which this also warms).
+// Eye check (blink hints) on the cached thumbnails, one background task; results only feed the
+// BLINK / BEST badges and the cull-hint filter, never ratings or flags.
+void MainWindow::startEyeCheck() {
+    if (!aimask::available()) { statusBar()->showMessage(QStringLiteral("Cull hints need ONNX Runtime (this build has none)"), 5000); return; }
+    if (!aimask::eyeModelsPresent()) {
+        aimask::checkEyes(QImage());   // starts the first-use download (about 0.3 MB)
+        statusBar()->showMessage(QStringLiteral("Downloading the eye-check models (first use)…"), 6000);
+        return;   // the ready callback re-runs this
+    }
+    const int gen = ++m_eyeGen;
+    QVector<QPair<qint64, QString>> todo;
+    for (const Photo &p : m_model->photos()) if (p.eyes < 0) todo << qMakePair(p.id, m_thumbs.cacheFile(p.path, p.mtime) + '\n' + p.path);
+    if (todo.isEmpty()) return;
+    QThreadPool::globalInstance()->start([this, gen, todo] {
+        QElapsedTimer t; t.start();
+        int done = 0, blinks = 0;
+        for (const auto &it : todo) {
+            if (gen != m_eyeGen.load()) return;
+            const int e = aimask::checkEyes(ThumbCache::loadOrMake(it.second.section('\n', 0, 0), it.second.section('\n', 1)));
+            if (e < 0) continue;
+            ++done; blinks += e == 2;
+            QMetaObject::invokeMethod(this, [this, gen, id = it.first, e] {
+                if (gen != m_eyeGen.load()) return;
+                m_catalog.setEyes(id, e);
+                const int row = m_model->rowOfId(id);
+                if (row >= 0) { Photo q = m_model->photo(row); q.eyes = e; m_model->setPhoto(row, q); }
+            }, Qt::QueuedConnection);
+        }
+        const qint64 ms = t.elapsed();
+        QMetaObject::invokeMethod(this, [this, gen, done, blinks, ms] {
+            if (gen != m_eyeGen.load()) return;
+            m_filter->refilter();
+            updateStatus();
+            statusBar()->showMessage(QStringLiteral("Eye check: %1 photos, %2 possible blinks (%3 ms each). Suggestions only")
+                                         .arg(done).arg(blinks).arg(done ? ms / done : 0), 6000);
+        }, Qt::QueuedConnection);
+    });
+}
+
 void MainWindow::startAnalysis() {
     const int gen = ++m_analysisGen;
     QVector<Photo> todo;
@@ -666,6 +712,7 @@ QString MainWindow::filterState() const {
     if (m_keywordBox->currentIndex()) s << "keyword=" + m_keywordBox->currentText();
     if (m_cameraBox->currentIndex()) s << "camera=" + m_cameraBox->currentText();
     if (m_sharpBox->currentIndex()) s << "sharp=" + QString::number(m_sharpBox->currentIndex());
+    if (m_suggestBox->currentIndex()) s << "suggest=" + QString::number(m_suggestBox->currentIndex());
     if (!m_search->text().isEmpty()) s << "search=" + m_search->text();
     return s.join(';');
 }
@@ -673,6 +720,7 @@ QString MainWindow::filterState() const {
 void MainWindow::applyFilterState(const QString &state) {
     m_flagBox->setCurrentIndex(0); m_ratingBox->setCurrentIndex(0); m_labelBox->setCurrentIndex(0);
     m_keywordBox->setCurrentIndex(0); m_cameraBox->setCurrentIndex(0); m_sharpBox->setCurrentIndex(0);
+    m_suggestBox->setCurrentIndex(0);
     m_search->clear();
     for (const QString &kv : state.split(';', Qt::SkipEmptyParts)) {
         const QString k = kv.section('=', 0, 0), v = kv.section('=', 1);
@@ -682,6 +730,7 @@ void MainWindow::applyFilterState(const QString &state) {
         else if (k == "keyword") m_keywordBox->setCurrentIndex(qMax(0, m_keywordBox->findText(v)));
         else if (k == "camera") m_cameraBox->setCurrentIndex(qMax(0, m_cameraBox->findText(v)));
         else if (k == "sharp") m_sharpBox->setCurrentIndex(v.toInt());
+        else if (k == "suggest") m_suggestBox->setCurrentIndex(v.toInt());
         else if (k == "search") m_search->setText(v);
     }
 }

@@ -18,6 +18,7 @@ public:
     QVector<Photo> importFolder(const QString &dir);
     QVector<Photo> all() const;
     bool update(const Photo &p);
+    bool setEyes(qint64 id, int eyes);
     bool setAnalysis(qint64 id, quint64 phash, float sharp, float fx, float fy);
     // Collections: static (photo ids) or smart (a saved filter string).
     struct Collection { qint64 id = 0; QString name; QString smart; };

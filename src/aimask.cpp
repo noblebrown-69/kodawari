@@ -32,6 +32,10 @@ const Model kSamEnc{"mobile_sam.encoder.onnx", "https://github.com/danielgatis/r
                     "413d0cde1c77c02405cd82a8e12c15f22fbf8e844c0fb3ef927cf04df9f586e5"};
 const Model kSamDec{"sam_vit_h_4b8939.decoder.quant.onnx", "https://github.com/danielgatis/rembg/releases/download/v0.0.0/sam_vit_h_4b8939.decoder.quant.onnx",
                     "c4781fd309ec4a9ca8613aa632e8886e3c6a80a9d1d1f2d9cccd85402423c6b9"};
+const Model kFace{"face_detection_yunet_2023mar.onnx", "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+                  "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"};
+const Model kEye{"open_closed_eye.onnx", "https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx",
+                 "4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593"};
 const Model &modelFor(int kind) { return kind == 5 ? kSamEnc : kind == 2 || kind == 3 ? kPerson : kSubject; }
 bool present(const Model &m) { return QFileInfo::exists(modelDir() + '/' + QString::fromLatin1(m.file)); }
 constexpr int kSide = 320;
@@ -203,6 +207,84 @@ std::vector<float> clickSelect(const QImage &ref, int w, int h, double px, doubl
         return o;
     } catch (const Ort::Exception &) { return {}; }
 }
+
+Ort::Value floatTensor(std::vector<float> &v, const std::vector<int64_t> &shape) {
+    static const Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    return Ort::Value::CreateTensor<float>(mem, v.data(), v.size(), shape.data(), shape.size());
+}
+
+// Probability that the eye centred at (cx, cy) with half-size e is open (32x32 RGB, (x-127)/255).
+float eyeOpen(const QImage &img, double cx, double cy, double e) {
+    Ort::Session *s = sessionFor(kEye);
+    if (!s) return -1;
+    const QImage p = img.copy(QRect(int(cx - e), int(cy - e), int(2 * e), int(2 * e))).scaled(32, 32, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                         .convertToFormat(QImage::Format_RGB888);
+    std::vector<float> in(3 * 32 * 32);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x)
+            for (int c = 0; c < 3; ++c) in[size_t(c) * 1024 + size_t(y) * 32 + size_t(x)] = (float(p.constScanLine(y)[x * 3 + c]) - 127.f) / 255.f;
+    try {
+        Ort::Value t = floatTensor(in, {1, 3, 32, 32});
+        const char *inN[] = {"input.1"}, *outN[] = {"19"};
+        std::vector<Ort::Value> r = s->Run(Ort::RunOptions{nullptr}, inN, &t, 1, outN, 1);
+        return r[0].GetTensorData<float>()[1];   // softmax: [closed, open]
+    } catch (const Ort::Exception &) { return -1; }
+}
+
+int eyesImpl(const QImage &src) {
+    Ort::Session *det = sessionFor(kFace);
+    if (!det || src.isNull()) return -1;
+    const QImage img = src.convertToFormat(QImage::Format_RGB888);
+    const double s = 640.0 / std::max(img.width(), img.height());
+    const QImage r = img.scaled(int(img.width() * s + .5), int(img.height() * s + .5), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    std::vector<float> in(size_t(3) * 640 * 640, 0.f);
+    for (int y = 0; y < r.height() && y < 640; ++y) {
+        const uchar *l = r.constScanLine(y);
+        for (int x = 0; x < r.width() && x < 640; ++x)
+            for (int c = 0; c < 3; ++c) in[size_t(2 - c) * 640 * 640 + size_t(y) * 640 + size_t(x)] = float(l[x * 3 + c]);   // BGR
+    }
+    struct Face { float score; double x, y, w, h, ex[2], ey[2]; };
+    std::vector<Face> faces;
+    try {
+        Ort::Value t = floatTensor(in, {1, 3, 640, 640});
+        const char *inN[] = {"input"};
+        const char *outN[] = {"cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32", "bbox_8", "bbox_16", "bbox_32", "kps_8", "kps_16", "kps_32"};
+        std::vector<Ort::Value> o = det->Run(Ort::RunOptions{nullptr}, inN, &t, 1, outN, 12);
+        const int strides[3] = {8, 16, 32};
+        for (int k = 0; k < 3; ++k) {
+            const int st = strides[k], n = 640 / st;
+            const float *cl = o[size_t(k)].GetTensorData<float>(), *ob = o[size_t(3 + k)].GetTensorData<float>();
+            const float *bb = o[size_t(6 + k)].GetTensorData<float>(), *kp = o[size_t(9 + k)].GetTensorData<float>();
+            for (int i = 0; i < n * n; ++i) {
+                const float sc = std::sqrt(std::clamp(cl[i], 0.f, 1.f) * std::clamp(ob[i], 0.f, 1.f));
+                if (sc < .6f) continue;
+                const double cx = i % n, cy = i / n;
+                const float *b = bb + size_t(i) * 4, *q = kp + size_t(i) * 10;
+                Face f{sc, 0, 0, std::exp(double(b[2])) * st / s, std::exp(double(b[3])) * st / s, {}, {}};
+                f.x = (cx + b[0]) * st / s - f.w / 2; f.y = (cy + b[1]) * st / s - f.h / 2;
+                for (int j = 0; j < 2; ++j) { f.ex[j] = (q[2 * j] + cx) * st / s; f.ey[j] = (q[2 * j + 1] + cy) * st / s; }
+                faces.push_back(f);
+            }
+        }
+    } catch (const Ort::Exception &) { return -1; }
+    std::sort(faces.begin(), faces.end(), [](const Face &a, const Face &b) { return a.score > b.score; });
+    std::vector<Face> keep;
+    for (const Face &f : faces) {
+        bool dup = false;
+        for (const Face &k : keep) dup |= std::abs(f.x - k.x) < k.w / 2 && std::abs(f.y - k.y) < k.h / 2;
+        if (!dup) keep.push_back(f);
+    }
+    int result = 0;
+    for (const Face &f : keep) {
+        if (f.w < 40) continue;   // eyes too small to judge reliably
+        const double e = std::max(4.0, f.w * .11);
+        const float a = eyeOpen(img, f.ex[0], f.ey[0], e), b = eyeOpen(img, f.ex[1], f.ey[1], e);
+        if (a < 0 || b < 0) return -1;
+        if (a < .5f && b < .5f) return 2;
+        result = 1;
+    }
+    return result;
+}
 #endif
 
 std::vector<float> resample(const std::vector<float> &src, int w, int h) {
@@ -237,6 +319,21 @@ QString modelDir() { return QStandardPaths::writableLocation(QStandardPaths::Gen
 bool modelPresent(int kind) { return present(modelFor(kind)) && (kind != 5 || present(kSamDec)); }
 void install() { setAiMaskProvider(&provider); }
 void setModelReadyCallback(std::function<void(bool, const QString &)> fn) { std::lock_guard<std::mutex> lk(g_mu); g_ready = std::move(fn); }
+
+bool eyeModelsPresent() { return present(kFace) && present(kEye); }
+
+int checkEyes(const QImage &img) {
+    if (!available()) return -1;
+    if (!present(kFace)) startDownload(kFace);
+    if (!present(kEye)) startDownload(kEye);
+    if (!eyeModelsPresent()) return -1;
+#ifdef KODAWARI_HAVE_ORT
+    return eyesImpl(img);
+#else
+    (void)img;
+    return -1;
+#endif
+}
 
 std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px, double py) {
     if (!available() || ref.isNull() || w <= 0 || h <= 0 || kind < 1 || kind > 5) return {};
