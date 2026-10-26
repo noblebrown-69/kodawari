@@ -1,4 +1,5 @@
 // こだわり Kodawari — cull, rate and label RAW shoots, Lightroom-style.
+#include "aimask.h"
 #include "catalog.h"
 #include "exporter.h"
 #include "xmp.h"
@@ -32,6 +33,7 @@ int main(int argc, char **argv) {
     QApplication::setApplicationDisplayName(QStringLiteral("こだわり Kodawari"));
     QApplication::setApplicationVersion(QStringLiteral(KODAWARI_VERSION));
     qRegisterMetaType<Photo>();
+    aimask::install();
 
     QCommandLineParser cli;
     cli.setApplicationDescription(QStringLiteral("Kodawari: cull, rate and label RAW shoots."));

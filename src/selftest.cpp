@@ -3,6 +3,7 @@
 #include "catalog.h"
 #include "analysis.h"
 #include "develop.h"
+#include "aimask.h"
 #include "exif.h"
 #include "imageview.h"
 #include "mainwindow.h"
@@ -701,6 +702,28 @@ int runSelfTest(const QString &samplesDir) {
         check(outA.spots.size() == 1 && outA.masks.size() == 1 && outA.masks[0].dabs.size() == 1 && outA.serialize() == in.serialize(),
               QStringLiteral("develop panel keeps %1 spot and %2 brush dab across slider edits").arg(outA.spots.size()).arg(outA.masks.isEmpty() ? 0 : outA.masks[0].dabs.size()));
     }
+    if (aimask::available() && aimask::modelPresent(1)) {   // AI subject mask on a synthetic subject
+        QImage img(480, 320, QImage::Format_RGB32);
+        img.fill(QColor(40, 90, 150));
+        {
+            QPainter pp(&img);
+            pp.setRenderHint(QPainter::Antialiasing);
+            pp.setBrush(QColor(230, 160, 60)); pp.setPen(Qt::NoPen);
+            pp.drawEllipse(QPointF(240, 170), 80, 110);
+        }
+        QElapsedTimer aiT; aiT.start();
+        const std::vector<float> subj = aimask::segment(1, img, 240, 160);
+        const qint64 ms = aiT.elapsed();
+        const std::vector<float> bg = aimask::segment(4, img, 240, 160);
+        const float in = subj.empty() ? 0 : subj[85 * 240 + 120], corner = subj.empty() ? 1 : subj[5 * 240 + 5];
+        check(subj.size() == 240 * 160 && in > 0.5f && corner < 0.2f && bg.size() == subj.size() && std::abs(bg[85 * 240 + 120] - (1 - in)) < 1e-4f,
+              QStringLiteral("AI subject mask: inside %1, corner %2, background inverts (%3 ms)").arg(in, 0, 'f', 2).arg(corner, 0, 'f', 2).arg(ms));
+        Adjust::Mask am; am.type = 4; am.ai = 1; am.exposure = 1;
+        Adjust ad; ad.masks << am;
+        const QImage dev = applyAdjust(img, ad);
+        check(qRed(dev.pixel(240, 170)) > 240 && std::abs(qBlue(dev.pixel(5, 5)) - 150) <= 6,
+              QStringLiteral("AI mask brightens only the subject (%1 vs corner blue %2)").arg(qRed(dev.pixel(240, 170))).arg(qBlue(dev.pixel(5, 5))));
+    } else std::printf("note  AI masks not checked (no ONNX Runtime or model not fetched yet)\n");
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;

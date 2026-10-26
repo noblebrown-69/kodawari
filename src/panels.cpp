@@ -15,7 +15,9 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QMenu>
 #include <QSlider>
+#include "aimask.h"
 #include <QVBoxLayout>
 #include <cmath>
 
@@ -366,7 +368,18 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
                 *addL = mkBtn(QStringLiteral("+ Linear"), QStringLiteral("Add a linear gradient")),
                 *addB = mkBtn(QStringLiteral("+ Brush"), QStringLiteral("Add a brush mask, then paint on the photo (Alt or right-drag erases)")),
                 *del = mkBtn(QStringLiteral("Delete"), QStringLiteral("Delete the selected mask"));
-    mrow->addWidget(addR); mrow->addWidget(addL); mrow->addWidget(addB); mrow->addWidget(del);
+    QPushButton *addAi = mkBtn(QStringLiteral("+ AI"), aimask::available()
+        ? QStringLiteral("Select subject, person, skin or background (local model, fetched on first use)")
+        : QStringLiteral("AI masks need ONNX Runtime (not in this build)"));
+    {
+        auto *menu = new QMenu(addAi);
+        const char *const names[] = {"Select subject", "Select person", "Select skin", "Select background"};
+        for (int k = 1; k <= 4; ++k)
+            menu->addAction(QString::fromLatin1(names[k - 1]), this, [this, k] { addAiMask(k); });
+        addAi->setMenu(menu);
+        addAi->setEnabled(aimask::available());
+    }
+    mrow->addWidget(addR); mrow->addWidget(addL); mrow->addWidget(addB); mrow->addWidget(addAi); mrow->addWidget(del);
     grid->addLayout(mrow, r++, 0, 1, 2);
     connect(m_maskBox, &QComboBox::activated, this, [this](int i) { selectMask(i - 1); });
     auto addMask = [this](int type) {

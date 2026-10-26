@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "aimask.h"
 #include <QGuiApplication>
 #include <QScreen>
 #include <QSlider>
@@ -85,6 +86,7 @@ static QThreadPool &fullPool() {
 // Background jobs post results back to the window; wait for them so none
 // lands on a destroyed window.
 MainWindow::~MainWindow() {
+    aimask::setModelReadyCallback({});
     QThreadPool::globalInstance()->waitForDone();
     fullPool().waitForDone();
 }
@@ -99,6 +101,11 @@ MainWindow::MainWindow(Catalog &catalog, ThumbCache &thumbs)
     : m_catalog(catalog), m_thumbs(thumbs) {
     setWindowTitle(QStringLiteral("こだわり Kodawari"));
     setWindowIcon(theme::appIcon());
+    aimask::setModelReadyCallback([this](bool, const QString &msg) {
+        statusBar()->showMessage(msg, 5000);
+        refreshViews();
+        syncOverlay();
+    });
     resize(1500, 950);
     m_exportDir = QSettings().value("export/dir", defaultExportDir()).toString();
 
@@ -233,7 +240,15 @@ QWidget *MainWindow::buildLoupe() {
     });
     connect(m_develop, &DevelopPanel::autoWhiteBalanceRequested, this, [this] { autoAdjust(true); });
     connect(m_develop, &DevelopPanel::autoToneRequested, this, [this] { autoAdjust(false); });
-    connect(m_develop, &DevelopPanel::maskSelected, this, [this](int) { syncOverlay(); });
+    connect(m_develop, &DevelopPanel::maskSelected, this, [this](int i) {
+        syncOverlay();
+        if (currentProxyRow() < 0 || i < 0) return;
+        const Adjust a = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
+        if (i < a.masks.size() && a.masks[i].type == 4) {
+            if (!aimask::available()) statusBar()->showMessage(QStringLiteral("AI masks need ONNX Runtime (this build has none)"), 5000);
+            else if (!aimask::modelPresent(a.masks[i].ai)) statusBar()->showMessage(QStringLiteral("Downloading the AI model (first use)…"), 8000);
+        }
+    });
     connect(m_loupe, &ImageView::editBegan, this, [this] {
         QVector<Photo> before;
         for (int r : targetRows()) before << m_model->photo(r);

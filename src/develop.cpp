@@ -750,3 +750,5 @@ Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
     if (g & SyncMasks) dst.masks = src.masks;   // spots are per photo and never synced
     return dst;
 }
+
+double skinWeight16(double r, double g, double b) { return skinWeight(r, g, b); }

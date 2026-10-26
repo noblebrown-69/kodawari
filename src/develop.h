@@ -63,6 +63,8 @@ std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &re
 // AI mask provider (set by the segmentation module; returns a w*h 0..1 map or empty).
 using AiMaskFn = std::vector<float> (*)(int kind, const QImage &ref, int w, int h);
 void setAiMaskProvider(AiMaskFn fn);
+// Skin-tone weight 0..1 for 16-bit RGB (orange hues).
+double skinWeight16(double r, double g, double b);
 // Spot heal/clone onto the original image (before straighten and crop).
 void applySpots(QImage &img, const QVector<Adjust::Spot> &spots);
 // Picks a heal source: the nearby patch whose surrounding ring best matches the spot's ring.
