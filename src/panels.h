@@ -86,7 +86,20 @@ public:
     double aspect() const;                // long:short, 0 = free
     bool cropTool() const;
     void setCropTool(bool on);
+    // Brush (applies to the selected brush mask) and spot heal settings.
+    struct BrushSettings { double size, feather, flow; bool erase; };
+    BrushSettings brush() const;
+    bool overlayShown() const;
+    void toggleOverlay();
+    bool healTool() const;
+    void setHealTool(bool on);
+    Adjust::Spot spotTemplate() const;    // size, feather, opacity, clone from the panel
+    void addAiMask(int kind);             // 1 subject, 2 person, 3 skin, 4 background
 Q_SIGNALS:
+    void healToolToggled(bool on);
+    void overlayToggled(bool on);
+    void deleteSpotRequested();
+    void clearSpotsRequested();
     void cropToolToggled(bool on);
     void aspectChanged(double ratio);
     void autoWhiteBalanceRequested();
@@ -108,7 +121,10 @@ private:
     CurveEditor *m_curve;
     QComboBox *m_maskBox, *m_aspectBox;
     class QPushButton *m_cropBtn;
-    class QCheckBox *m_invert;
+    class QCheckBox *m_invert, *m_erase, *m_autoMask, *m_overlay;
+    class QPushButton *m_healBtn;
+    QComboBox *m_healMode;
+    QSlider *m_brushSize, *m_brushFeather, *m_brushFlow, *m_healSize, *m_healFeather, *m_healOpacity;
     QVector<Row> m_maskRows;
     int m_maskIndex = -1;
     QComboBox *m_presets;

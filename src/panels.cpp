@@ -364,23 +364,26 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     auto *mrow = new QHBoxLayout;
     QPushButton *addR = mkBtn(QStringLiteral("+ Radial"), QStringLiteral("Add a radial gradient")),
                 *addL = mkBtn(QStringLiteral("+ Linear"), QStringLiteral("Add a linear gradient")),
+                *addB = mkBtn(QStringLiteral("+ Brush"), QStringLiteral("Add a brush mask, then paint on the photo (Alt or right-drag erases)")),
                 *del = mkBtn(QStringLiteral("Delete"), QStringLiteral("Delete the selected mask"));
-    mrow->addWidget(addR); mrow->addWidget(addL); mrow->addWidget(del);
+    mrow->addWidget(addR); mrow->addWidget(addL); mrow->addWidget(addB); mrow->addWidget(del);
     grid->addLayout(mrow, r++, 0, 1, 2);
     connect(m_maskBox, &QComboBox::activated, this, [this](int i) { selectMask(i - 1); });
     auto addMask = [this](int type) {
-        if (m_extra.masks.size() >= 8) return;
+        if (m_extra.masks.size() >= 16) return;
         Q_EMIT editStarted();
         Adjust::Mask m;
         m.type = type;
         if (type == 2) { m.a = .5; m.b = 0; m.c = .5; m.d = .45; }
         m.exposure = type == 2 ? -0.5 : 0.3;
+        if (type == 3) m.autoMask = m_autoMask->isChecked();
         m_extra.masks << m;
         selectMask(int(m_extra.masks.size()) - 1);
         emitChange();
     };
     connect(addR, &QPushButton::clicked, this, [addMask] { addMask(1); });
     connect(addL, &QPushButton::clicked, this, [addMask] { addMask(2); });
+    connect(addB, &QPushButton::clicked, this, [addMask] { addMask(3); });
     connect(del, &QPushButton::clicked, this, [this] {
         if (m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size()) return;
         Q_EMIT editStarted();
@@ -391,7 +394,8 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     struct MaskDef { const char *label; double Adjust::Mask::*member; double scale; int lo, hi; };
     static const MaskDef kMaskDefs[] = {{"Mask exposure", &Adjust::Mask::exposure, 100, -300, 300},
         {"Mask shadows", &Adjust::Mask::shadows, 1, -100, 100}, {"Mask clarity", &Adjust::Mask::clarity, 1, -100, 100},
-        {"Feather (radial)", &Adjust::Mask::feather, 1, 0, 100}};
+        {"Mask warmth", &Adjust::Mask::warmth, 1, -100, 100}, {"Mask saturation", &Adjust::Mask::saturation, 1, -100, 100},
+        {"Density (brush/AI)", &Adjust::Mask::density, 1, 0, 100}, {"Feather (radial)", &Adjust::Mask::feather, 1, 0, 100}};
     for (const MaskDef &d : kMaskDefs) {
         auto *name = new QLabel(QString::fromUtf8(d.label));
         auto *val = new QLabel(QStringLiteral("0"));
@@ -415,7 +419,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
             emitChange();
         });
     }
-    m_invert = new QCheckBox(QStringLiteral("Invert (radial: affect the outside)"));
+    m_invert = new QCheckBox(QStringLiteral("Invert (affect everything outside the mask)"));
     m_invert->setFocusPolicy(Qt::NoFocus);
     grid->addWidget(m_invert, r++, 0, 1, 2);
     connect(m_invert, &QCheckBox::toggled, this, [this](bool on) {
@@ -424,6 +428,59 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         m_extra.masks[m_maskIndex].invert = on;
         emitChange();
     });
+    auto mkSlider = [&](const QString &label, int lo, int hi, int val, const QString &suffix) {
+        auto *name = new QLabel(label);
+        auto *v2 = new QLabel;
+        v2->setAlignment(Qt::AlignRight);
+        auto *sl = new QSlider(Qt::Horizontal);
+        sl->setFocusPolicy(Qt::NoFocus);
+        sl->setRange(lo, hi);
+        connect(sl, &QSlider::valueChanged, v2, [v2, suffix](int x) { v2->setText(suffix == QLatin1String("%/10") ? QString::number(x / 10.0, 'f', 1) + '%' : QString::number(x) + suffix); });
+        sl->setValue(val);
+        v2->setText(suffix == QLatin1String("%/10") ? QString::number(val / 10.0, 'f', 1) + '%' : QString::number(val) + suffix);
+        grid->addWidget(name, r, 0);
+        grid->addWidget(v2, r, 1);
+        grid->addWidget(sl, r + 1, 0, 1, 2);
+        r += 2;
+        return sl;
+    };
+    section("BRUSH (paint on the photo; Alt or right-drag erases)");
+    m_brushSize = mkSlider(QStringLiteral("Brush size"), 5, 250, 40, QStringLiteral("%/10"));
+    m_brushFeather = mkSlider(QStringLiteral("Brush feather"), 0, 100, 60, QString());
+    m_brushFlow = mkSlider(QStringLiteral("Flow"), 1, 100, 60, QString());
+    m_erase = new QCheckBox(QStringLiteral("Erase"));
+    m_autoMask = new QCheckBox(QStringLiteral("Auto mask (edge-aware)"));
+    m_overlay = new QCheckBox(QStringLiteral("Show mask overlay (O)"));
+    m_overlay->setChecked(true);
+    for (QCheckBox *cb : {m_erase, m_autoMask, m_overlay}) { cb->setFocusPolicy(Qt::NoFocus); grid->addWidget(cb, r++, 0, 1, 2); }
+    connect(m_overlay, &QCheckBox::toggled, this, &DevelopPanel::overlayToggled);
+    connect(m_autoMask, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_quiet || m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size() || m_extra.masks[m_maskIndex].type != 3) return;
+        Q_EMIT editStarted();
+        m_extra.masks[m_maskIndex].autoMask = on;
+        emitChange();
+    });
+
+    section("SPOT HEAL (click a blemish; drag to pick the source)");
+    m_healBtn = mkBtn(QStringLiteral("Spot heal  H"), QStringLiteral("Click to heal with an automatic source, or drag from the spot to a source"));
+    m_healBtn->setCheckable(true);
+    m_healMode = new QComboBox;
+    m_healMode->setFocusPolicy(Qt::NoFocus);
+    m_healMode->addItems({QStringLiteral("Heal"), QStringLiteral("Clone")});
+    auto *hrow = new QHBoxLayout;
+    hrow->addWidget(m_healBtn); hrow->addWidget(m_healMode);
+    grid->addLayout(hrow, r++, 0, 1, 2);
+    connect(m_healBtn, &QPushButton::toggled, this, &DevelopPanel::healToolToggled);
+    m_healSize = mkSlider(QStringLiteral("Spot size"), 3, 150, 20, QStringLiteral("%/10"));
+    m_healFeather = mkSlider(QStringLiteral("Spot feather"), 0, 100, 50, QString());
+    m_healOpacity = mkSlider(QStringLiteral("Spot opacity"), 1, 100, 100, QString());
+    auto *srow = new QHBoxLayout;
+    QPushButton *delSpot = mkBtn(QStringLiteral("Delete spot"), QStringLiteral("Delete the selected spot (Delete)")),
+                *clrSpots = mkBtn(QStringLiteral("Clear spots"), QStringLiteral("Remove every spot on this photo"));
+    srow->addWidget(delSpot); srow->addWidget(clrSpots);
+    grid->addLayout(srow, r++, 0, 1, 2);
+    connect(delSpot, &QPushButton::clicked, this, &DevelopPanel::deleteSpotRequested);
+    connect(clrSpots, &QPushButton::clicked, this, &DevelopPanel::clearSpotsRequested);
     refreshMasks();
     scroll->setWidget(inner);
     v->addWidget(scroll, 1);
@@ -473,18 +530,29 @@ void DevelopPanel::refreshMasks() {
     m_maskBox->clear();
     m_maskBox->addItem(m_extra.masks.isEmpty() ? QStringLiteral("No masks") : QStringLiteral("— no mask selected —"));
     for (int i = 0; i < m_extra.masks.size(); ++i)
-        m_maskBox->addItem(QStringLiteral("%1 %2").arg(m_extra.masks[i].type == 2 ? QStringLiteral("Linear") : QStringLiteral("Radial")).arg(i + 1));
+    {
+        static const char *const kAi[] = {"AI", "Subject", "Person", "Skin", "Background"};
+        const Adjust::Mask &mi = m_extra.masks[i];
+        const QString kind = mi.type == 2 ? QStringLiteral("Linear") : mi.type == 3 ? QStringLiteral("Brush")
+                           : mi.type == 4 ? QString::fromLatin1(kAi[std::clamp(mi.ai, 0, 4)]) : QStringLiteral("Radial");
+        m_maskBox->addItem(QStringLiteral("%1 %2").arg(kind).arg(i + 1));
+    }
     if (m_maskIndex >= m_extra.masks.size()) m_maskIndex = -1;
     m_maskBox->setCurrentIndex(m_maskIndex + 1);
     const bool on = m_maskIndex >= 0;
     const Adjust::Mask m = on ? m_extra.masks[m_maskIndex] : Adjust::Mask{};
-    const double vals[] = {m.exposure, m.shadows, m.clarity, m.feather};
+    const double vals[] = {m.exposure, m.shadows, m.clarity, m.warmth, m.saturation, m.density, m.feather};
     for (int k = 0; k < m_maskRows.size(); ++k) {
         m_maskRows[k].slider->setEnabled(on);
         m_maskRows[k].slider->setValue(int(std::lround(vals[k] * m_maskRows[k].scale)));
     }
-    m_invert->setEnabled(on && m.type == 1);
+    m_invert->setEnabled(on && m.type != 2);
     m_invert->setChecked(m.invert);
+    if (m_maskRows.size() >= 7) {
+        m_maskRows[5].slider->setEnabled(on && m.type >= 3);
+        m_maskRows[6].slider->setEnabled(on && m.type == 1);
+    }
+    if (on && m.type == 3) m_autoMask->setChecked(m.autoMask);
     m_quiet = was;
 }
 
@@ -502,6 +570,7 @@ void DevelopPanel::setAdjust(const Adjust &a) {
         m_rows[i].slider->setValue(int(std::lround(kSliders[i].ref(copy) * m_rows[i].scale)));
     m_extra.points = a.points;
     m_extra.masks = a.masks;
+    m_extra.spots = a.spots;
     m_curve->setPoints(a.points);
     refreshMasks();
     m_quiet = false;
@@ -512,5 +581,28 @@ Adjust DevelopPanel::adjust() const {
     for (int i = 0; i < m_rows.size(); ++i) kSliders[i].ref(a) = m_rows[i].slider->value() / m_rows[i].scale;
     a.points = m_extra.points;
     a.masks = m_extra.masks;
+    a.spots = m_extra.spots;
     return a;
+}
+
+DevelopPanel::BrushSettings DevelopPanel::brush() const {
+    return {m_brushSize->value() / 1000.0, double(m_brushFeather->value()), double(m_brushFlow->value()), m_erase->isChecked()};
+}
+bool DevelopPanel::overlayShown() const { return m_overlay->isChecked(); }
+void DevelopPanel::toggleOverlay() { m_overlay->setChecked(!m_overlay->isChecked()); }
+bool DevelopPanel::healTool() const { return m_healBtn->isChecked(); }
+void DevelopPanel::setHealTool(bool on) { m_healBtn->setChecked(on); }
+Adjust::Spot DevelopPanel::spotTemplate() const {
+    Adjust::Spot sp{0, 0, m_healSize->value() / 1000.0, 0, 0};
+    sp.feather = m_healFeather->value(); sp.opacity = m_healOpacity->value(); sp.clone = m_healMode->currentIndex() == 1;
+    return sp;
+}
+void DevelopPanel::addAiMask(int kind) {
+    if (m_extra.masks.size() >= 16) return;
+    Q_EMIT editStarted();
+    Adjust::Mask m;
+    m.type = 4; m.ai = std::clamp(kind, 1, 4); m.exposure = kind == 4 ? -0.3 : 0.2;
+    m_extra.masks << m;
+    selectMask(int(m_extra.masks.size()) - 1);
+    emitChange();
 }

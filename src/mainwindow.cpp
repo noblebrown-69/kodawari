@@ -76,6 +76,19 @@ static void evict(Map &map, QList<qint64> &order, int maxCount, qint64 budget, B
 }
 
 // One writer thread keeps sidecar writes for the same photo in order.
+// Full RAW decodes are memory-heavy; one at a time.
+static QThreadPool &fullPool() {
+    static QThreadPool *pool = [] { auto *p = new QThreadPool; p->setMaxThreadCount(1); return p; }();
+    return *pool;
+}
+
+// Background jobs post results back to the window; wait for them so none
+// lands on a destroyed window.
+MainWindow::~MainWindow() {
+    QThreadPool::globalInstance()->waitForDone();
+    fullPool().waitForDone();
+}
+
 static QThreadPool &xmpPool() {
     static QThreadPool pool;
     pool.setMaxThreadCount(1);
@@ -240,6 +253,41 @@ QWidget *MainWindow::buildLoupe() {
         const int i = m_develop->currentMask();
         editDevelop([i, m](Adjust &a) { if (i >= 0 && i < a.masks.size()) a.masks[i] = m; }, false);
     });
+    connect(m_loupe, &ImageView::brushDab, this, [this](QPointF n, bool erase) {
+        const int i = m_develop->currentMask();
+        const DevelopPanel::BrushSettings b = m_develop->brush();
+        editDevelop([&](Adjust &a) {
+            if (i < 0 || i >= a.masks.size() || a.masks[i].type != 3 || a.masks[i].dabs.size() >= 20000) return;
+            a.masks[i].dabs << Adjust::Dab{n.x(), n.y(), b.size, b.flow, b.feather, erase || b.erase};
+        }, false);
+        syncOverlay();
+    });
+    connect(m_loupe, &ImageView::spotPlaced, this, [this](QPointF c, QPointF src, bool manual) {
+        Adjust::Spot sp = m_develop->spotTemplate();
+        sp.x = c.x(); sp.y = c.y();
+        if (!manual) src = autoSpotSource(currentBase(), c, sp.r);
+        sp.sx = src.x(); sp.sy = src.y();
+        editDevelop([&](Adjust &a) { if (a.spots.size() < 500) { a.spots << sp; m_spotSel = int(a.spots.size()) - 1; } }, true);
+        syncOverlay();
+    });
+    connect(m_loupe, &ImageView::spotSelected, this, [this](int i) { m_spotSel = i; syncOverlay(); });
+    connect(m_loupe, &ImageView::spotSourceMoved, this, [this](int i, QPointF src) {
+        editDevelop([&](Adjust &a) { if (i >= 0 && i < a.spots.size()) { a.spots[i].sx = src.x(); a.spots[i].sy = src.y(); } }, false);
+        syncOverlay();
+    });
+    connect(m_develop, &DevelopPanel::deleteSpotRequested, this, [this] {
+        const int i = m_spotSel;
+        editDevelop([i](Adjust &a) { if (i >= 0 && i < a.spots.size()) a.spots.remove(i); }, true);
+        m_spotSel = -1;
+        syncOverlay();
+    });
+    connect(m_develop, &DevelopPanel::clearSpotsRequested, this, [this] {
+        editDevelop([](Adjust &a) { a.spots.clear(); }, true);
+        m_spotSel = -1;
+        syncOverlay();
+    });
+    connect(m_develop, &DevelopPanel::healToolToggled, this, [this](bool on) { if (on != m_healMode) setHealMode(on); });
+    connect(m_develop, &DevelopPanel::overlayToggled, this, [this](bool) { syncOverlay(); });
     connect(m_develop, &DevelopPanel::importPresetRequested, this, &MainWindow::importPreset);
     connect(m_develop, &DevelopPanel::savePresetRequested, this, &MainWindow::savePreset);
     return w;
@@ -925,6 +973,7 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_F11: setCullMode(!m_cull); return true;
     case Qt::Key_Escape:
         if (m_cropMode) { setCropMode(false); return true; }
+        if (m_healMode) { setHealMode(false); return true; }
         if (m_develop->currentMask() >= 0) { m_develop->selectMask(-1); return true; }
         if (m_cull) { setCullMode(false); return true; }
         if (m_filter->similarActive()) { findSimilar(); return true; }
@@ -933,7 +982,12 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_G: showView(Grid); return true;
     case Qt::Key_F: findSimilar(); return true;
     case Qt::Key_Tab: m_sidebar->setVisible(!m_sidebar->isVisible()); return true;
-    case Qt::Key_R: setCropMode(!m_cropMode); return true;
+    case Qt::Key_R: if (m_healMode) setHealMode(false); setCropMode(!m_cropMode); return true;
+    case Qt::Key_H: if (m_view != Grid) { setHealMode(!m_healMode); return true; } return false;
+    case Qt::Key_O:
+        if (m_view != Loupe) return false;
+        m_develop->toggleOverlay();
+        return true;
     case Qt::Key_E: case Qt::Key_Return: case Qt::Key_Enter:
         if (m_cropMode) { setCropMode(false); return true; }
         showView(Loupe);
@@ -1011,6 +1065,7 @@ QImage MainWindow::developed(const Photo &p, const QImage &img) const {
     if (m_before || p.develop.isEmpty() || img.isNull()) return img;
     Adjust a = Adjust::parse(p.develop);
     if (m_cropMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.masks.clear(); }   // show the whole frame
+    if (m_healMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; a.masks.clear(); }   // spots live in original-image coordinates
     return applyAdjust(img, a);
 }
 
@@ -1114,8 +1169,21 @@ void MainWindow::autoAdjust(bool whiteBalance) {
     statusBar()->showMessage(whiteBalance ? QStringLiteral("Auto white balance") : QStringLiteral("Auto tone"), 2000);
 }
 
+void MainWindow::setHealMode(bool on) {
+    if (on && m_view != Loupe) showView(Loupe);
+    if (on && m_cropMode) setCropMode(false);
+    m_healMode = on;
+    m_develop->setHealTool(on);
+    if (on) m_develop->selectMask(-1);
+    m_spotSel = -1;
+    refreshViews();
+    syncOverlay();
+    statusBar()->showMessage(on ? QStringLiteral("Spot heal: click a blemish, or drag from it to a source. H or Esc to finish") : QStringLiteral("Spot heal off"), 2500);
+}
+
 void MainWindow::setCropMode(bool on) {
     if (on && m_view != Loupe) showView(Loupe);
+    if (on && m_healMode) setHealMode(false);
     m_cropMode = on;
     m_develop->setCropTool(on);
     if (on) m_develop->selectMask(-1);
@@ -1134,7 +1202,38 @@ void MainWindow::syncOverlay() {
         if (m_loupe->tool() != ImageView::Tool::Crop) m_loupe->setTool(ImageView::Tool::Crop);
         return;
     }
+    if (m_healMode) {
+        QVector<ImageView::SpotView> views;
+        for (const Adjust::Spot &sp : a.spots) views << ImageView::SpotView{QPointF(sp.x, sp.y), QPointF(sp.sx, sp.sy), sp.r};
+        if (m_spotSel >= views.size()) m_spotSel = -1;
+        m_loupe->setBrushRadius(m_develop->spotTemplate().r);
+        if (m_loupe->tool() != ImageView::Tool::Heal) m_loupe->setTool(ImageView::Tool::Heal);
+        m_loupe->setSpots(views, m_spotSel);
+        return;
+    }
     const int mi = m_develop->currentMask();
+    if (mi >= 0 && mi < a.masks.size() && a.masks[mi].type >= 3) {
+        if (m_loupe->tool() != ImageView::Tool::Brush) m_loupe->setTool(ImageView::Tool::Brush);
+        m_loupe->setBrushRadius(m_develop->brush().size);
+        QImage overlay;
+        if (m_develop->overlayShown()) {
+            const QImage base = currentBase();
+            if (!base.isNull()) {
+                Adjust g = a;
+                g.masks.clear();
+                const QImage ref = applyGeometry(base.scaled(384, 384, Qt::KeepAspectRatio, Qt::FastTransformation), g);
+                const std::vector<float> map = maskMap(a.masks[mi], ref.width(), ref.height(), ref);
+                overlay = QImage(ref.size(), QImage::Format_Alpha8);
+                for (int y = 0; y < ref.height(); ++y) {
+                    uchar *line = overlay.scanLine(y);
+                    for (int x = 0; x < ref.width(); ++x)
+                        line[x] = uchar(std::clamp(map[size_t(y) * size_t(ref.width()) + size_t(x)], 0.f, 1.f) * 255.f + .5f);
+                }
+            }
+        }
+        m_loupe->setOverlay(overlay);
+        return;
+    }
     if (mi >= 0 && mi < a.masks.size()) {
         m_loupe->setMask(a.masks[mi]);
         if (m_loupe->tool() != ImageView::Tool::Mask) m_loupe->setTool(ImageView::Tool::Mask);
@@ -1233,8 +1332,7 @@ void MainWindow::requestFull(ImageView *view, int proxyRow, bool prefetchOnly) {
     const QString path = p.path;
     // Full RAW decodes are memory-heavy (LibRaw's buffers are ~3x the image);
     // run them one at a time (LibRaw already uses all cores via OpenMP).
-    static QThreadPool *fullPool = [] { auto *pool = new QThreadPool; pool->setMaxThreadCount(1); return pool; }();
-    fullPool->start([this, id, path] {
+    fullPool().start([this, id, path] {
         QImage full = isRawSuffix(QFileInfo(path).suffix()) ? imageio::decodeFull(path) : imageio::loadPreview(path, 0).image;
         QMetaObject::invokeMethod(this, [this, id, full] {
             m_fullPending.remove(id);

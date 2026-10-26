@@ -35,6 +35,7 @@ class MainWindow : public QMainWindow {
 public:
     enum View { Grid, Loupe, Compare, Survey };
     MainWindow(Catalog &catalog, ThumbCache &thumbs);
+    ~MainWindow() override;
     void importFolder(const QString &dir);
     void showView(View v);
     int visibleCount() const;
@@ -146,6 +147,9 @@ private:
     QTimer *m_dwell;
     View m_view = Grid;
     bool m_cropMode = false;          // R: on-image crop
+    bool m_healMode = false;          // H: spot heal (shows the whole original frame)
+    int m_spotSel = -1;
+    void setHealMode(bool on);
     bool m_before = false;            // "\" before/after
     bool m_info = true;               // "I" info overlay
     QVector<int> m_surveyRows;        // source rows shown in survey

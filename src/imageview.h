@@ -25,12 +25,20 @@ public:
 
     // On-image editing. Crop: the shown image is the uncropped (straightened) frame
     // and `rect` is the crop in 0..1. Mask: handles for one local adjustment.
-    enum class Tool { None, Crop, Mask };
+    enum class Tool { None, Crop, Mask, Brush, Heal };
     void setTool(Tool t);
     Tool tool() const { return m_tool; }
     void setCropRect(const QRectF &r) { m_crop = r; update(); }
     void setAspect(double longToShort) { m_aspect = longToShort; }
     void setMask(const Adjust::Mask &m) { m_mask = m; update(); }
+    // Brush: cursor radius as a fraction of the short edge; overlay = 0..255 alpha map of the mask.
+    void setBrushRadius(double r) { m_brushR = r; update(); }
+    void setOverlay(const QImage &alpha) { m_overlay = alpha; update(); }
+    // Heal: spots in 0..1 frame coordinates (centre, source, radius fraction), one selected.
+    struct SpotView { QPointF c, s; double r; };
+    void setSpots(const QVector<SpotView> &spots, int selected) { m_spots = spots; m_spotSel = selected; update(); }
+    // Points along a stroke from a to b at most `spacing` apart (excludes a, includes b). Self-tested.
+    static QVector<QPointF> strokePoints(QPointF a, QPointF b, double spacing);
     // Pure helpers (self-tested): drag a crop handle (0-7 clockwise from top-left,
     // 8 = move) by a normalised delta, honouring an aspect ratio for an image of `px`.
     // Tilt (degrees, clockwise +) of a drawn line from the nearest horizontal/vertical, in image pixels.
@@ -41,6 +49,10 @@ Q_SIGNALS:
     void cropEdited(const QRectF &r);
     void maskEdited(const Adjust::Mask &m);
     void straightenLine(double deviationDeg);
+    void brushDab(QPointF norm, bool erase);
+    void spotPlaced(QPointF centre, QPointF source, bool manualSource);
+    void spotSelected(int index);
+    void spotSourceMoved(int index, QPointF source);
     void fullResolutionWanted();
     void painted();
 protected:
@@ -49,6 +61,7 @@ protected:
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
+    void leaveEvent(QEvent *) override;
 private:
     QRectF fitRect() const;
     QPointF toNorm(QPointF widgetPt) const;
@@ -59,6 +72,12 @@ private:
     double m_aspect = 0;
     Adjust::Mask m_mask, m_pressMask;
     bool m_leveling = false;
+    double m_brushR = 0.04;
+    QImage m_overlay;
+    QVector<SpotView> m_spots;
+    int m_spotSel = -1, m_spotDrag = -1;
+    bool m_painting = false, m_erasing = false, m_placing = false;
+    QPointF m_lastDab, m_hover{-1, -1}, m_spotStart;
     QPointF m_levelA, m_levelB;
     int m_handle = -1;
     QImage m_img;

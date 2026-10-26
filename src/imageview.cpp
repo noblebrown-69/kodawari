@@ -69,7 +69,9 @@ void ImageView::zoomToNormalized(QPointF c) {
 void ImageView::setTool(Tool t) {
     m_tool = t;
     if (t != Tool::None && m_zoomed) toggleZoom();
-    setCursor(t == Tool::None ? Qt::CrossCursor : Qt::ArrowCursor);
+    setMouseTracking(t == Tool::Brush || t == Tool::Heal);
+    if (t != Tool::Brush) m_overlay = QImage();
+    setCursor(t == Tool::None ? Qt::CrossCursor : t == Tool::Brush || t == Tool::Heal ? Qt::BlankCursor : Qt::ArrowCursor);
     update();
 }
 
@@ -82,6 +84,17 @@ QPointF ImageView::toWidget(QPointF n) const {
     const QRectF r = fitRect();
     return {r.left() + n.x() * r.width(), r.top() + n.y() * r.height()};
 }
+
+QVector<QPointF> ImageView::strokePoints(QPointF a, QPointF b, double spacing) {
+    QVector<QPointF> out;
+    const double len = QLineF(a, b).length();
+    if (spacing <= 0 || len < 1e-12) return out;
+    const int n = std::max(1, int(std::ceil(len / spacing)));
+    for (int i = 1; i <= n; ++i) out << a + (b - a) * (double(i) / n);
+    return out;
+}
+
+void ImageView::leaveEvent(QEvent *) { m_hover = {-1, -1}; update(); }
 
 QVector<QPointF> ImageView::handles() const {
     if (m_tool == Tool::Crop) {
@@ -202,7 +215,56 @@ void ImageView::paintContent() {
             p.drawEllipse(c, rx * inner, ry * inner);
         }
     }
-    if (m_tool != Tool::None && !m_zoomed) {
+    if (m_tool == Tool::Brush && !m_zoomed) {
+        const QRectF fr = fitRect();
+        if (!m_overlay.isNull()) {
+            QImage tint(m_overlay.size(), QImage::Format_ARGB32_Premultiplied);
+            tint.fill(QColor(255, 40, 120));
+            QPainter tp(&tint);
+            tp.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+            tp.drawImage(0, 0, m_overlay);
+            tp.end();
+            p.setOpacity(0.45);
+            p.drawImage(fr, tint);
+            p.setOpacity(1);
+        }
+        if (m_hover.x() >= 0) {
+            p.setRenderHint(QPainter::Antialiasing);
+            const double rp = m_brushR * std::min(fr.width(), fr.height());
+            p.setPen(QPen(Qt::black, 3)); p.setBrush(Qt::NoBrush); p.drawEllipse(m_hover, rp, rp);
+            p.setPen(QPen(m_erasing ? theme::kAmber : Qt::white, 1.5)); p.drawEllipse(m_hover, rp, rp);
+        }
+    }
+    if (m_tool == Tool::Heal && !m_zoomed) {
+        const QRectF fr = fitRect();
+        const double se = std::min(fr.width(), fr.height());
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setBrush(Qt::NoBrush);
+        for (int i = 0; i < m_spots.size(); ++i) {
+            const SpotView &sv = m_spots[i];
+            const QPointF c = toWidget(sv.c), sc = toWidget(sv.s);
+            const double rp = sv.r * se;
+            const bool sel = i == m_spotSel;
+            p.setPen(QPen(sel ? theme::kCyan : QColor(255, 255, 255, 170), sel ? 2 : 1));
+            p.drawEllipse(c, rp, rp);
+            if (sel) {
+                p.setPen(QPen(theme::kCyan, 1, Qt::DashLine));
+                p.drawEllipse(sc, rp, rp);
+                p.drawLine(c, sc);
+            }
+        }
+        if (m_placing && m_hover.x() >= 0) {
+            p.setPen(QPen(theme::kAmber, 1, Qt::DashLine));
+            p.drawLine(m_spotStart, m_hover);
+        }
+        if (m_hover.x() >= 0) {
+            const double rp = m_brushR * se;
+            p.setPen(QPen(Qt::black, 3)); p.drawEllipse(m_placing ? m_spotStart : m_hover, rp, rp);
+            p.setPen(QPen(Qt::white, 1.5)); p.drawEllipse(m_placing ? m_spotStart : m_hover, rp, rp);
+            if (m_placing) { p.setPen(QPen(theme::kAmber, 1.5)); p.drawEllipse(m_hover, rp, rp); }
+        }
+    }
+    if ((m_tool == Tool::Crop || m_tool == Tool::Mask) && !m_zoomed) {
         p.setRenderHint(QPainter::Antialiasing);
         p.setPen(QPen(Qt::black, 1));
         p.setBrush(Qt::white);
@@ -238,7 +300,36 @@ void ImageView::mousePressEvent(QMouseEvent *e) {
         m_levelA = m_levelB = toNorm(e->position());
         return;
     }
-    if (m_tool != Tool::None && !m_zoomed && e->button() == Qt::LeftButton) {
+    if (m_tool == Tool::Brush && !m_zoomed && (e->button() == Qt::LeftButton || e->button() == Qt::RightButton)) {
+        m_painting = true;
+        m_erasing = e->button() == Qt::RightButton || (e->modifiers() & Qt::AltModifier);
+        Q_EMIT editBegan();
+        m_lastDab = toNorm(e->position());
+        Q_EMIT brushDab(m_lastDab, m_erasing);
+        return;
+    }
+    if (m_tool == Tool::Heal && !m_zoomed && e->button() == Qt::LeftButton) {
+        const QRectF fr = fitRect();
+        const double se = std::min(fr.width(), fr.height());
+        // Selected spot's source circle drags; any spot circle selects.
+        if (m_spotSel >= 0 && m_spotSel < m_spots.size()
+            && QLineF(toWidget(m_spots[m_spotSel].s), e->position()).length() < m_spots[m_spotSel].r * se) {
+            m_spotDrag = m_spotSel;
+            Q_EMIT editBegan();
+            return;
+        }
+        for (int i = int(m_spots.size()) - 1; i >= 0; --i)
+            if (QLineF(toWidget(m_spots[i].c), e->position()).length() < m_spots[i].r * se) {
+                m_spotSel = i;
+                Q_EMIT spotSelected(i);
+                update();
+                return;
+            }
+        m_placing = true;
+        m_spotStart = e->position();
+        return;
+    }
+    if ((m_tool == Tool::Crop || m_tool == Tool::Mask) && !m_zoomed && e->button() == Qt::LeftButton) {
         const QVector<QPointF> hs = handles();
         m_handle = -1;
         for (int i = 0; i < hs.size(); ++i)
@@ -259,6 +350,24 @@ void ImageView::mousePressEvent(QMouseEvent *e) {
 
 void ImageView::mouseMoveEvent(QMouseEvent *e) {
     if (m_leveling) { m_levelB = toNorm(e->position()); update(); return; }
+    if ((m_tool == Tool::Brush || m_tool == Tool::Heal) && !m_zoomed) {
+        m_hover = e->position();
+        if (m_painting) {
+            const QRectF fr = fitRect();
+            const QPointF n = toNorm(e->position());
+            // Dabs every quarter radius (in normalised units of the short edge).
+            const double se = std::min(fr.width(), fr.height());
+            const QPointF a(m_lastDab.x() * fr.width() / se, m_lastDab.y() * fr.height() / se), b(n.x() * fr.width() / se, n.y() * fr.height() / se);
+            const QVector<QPointF> pts = strokePoints(a, b, std::max(1e-4, m_brushR * 0.25));
+            if (!pts.isEmpty()) {
+                for (const QPointF &q : pts) Q_EMIT brushDab(QPointF(q.x() * se / fr.width(), q.y() * se / fr.height()), m_erasing);
+                m_lastDab = n;
+            }
+        }
+        if (m_spotDrag >= 0) Q_EMIT spotSourceMoved(m_spotDrag, toNorm(e->position()));
+        update();
+        return;
+    }
     if (m_tool != Tool::None && !m_zoomed) {
         if (!(e->buttons() & Qt::LeftButton) || m_handle < 0) return;
         const QRectF fr = fitRect();
@@ -297,6 +406,15 @@ void ImageView::mouseReleaseEvent(QMouseEvent *e) {
         m_leveling = false;
         const QSizeF px(m_img.size());
         if (QLineF(m_levelA, m_levelB).length() > 0.02) Q_EMIT straightenLine(levelDeviation(m_levelA, m_levelB, px));
+        update();
+        return;
+    }
+    if (m_painting) { m_painting = false; m_erasing = false; update(); return; }
+    if (m_spotDrag >= 0) { m_spotDrag = -1; return; }
+    if (m_placing) {
+        m_placing = false;
+        const bool manual = QLineF(m_spotStart, e->position()).length() > 6;
+        Q_EMIT spotPlaced(toNorm(m_spotStart), toNorm(e->position()), manual);
         update();
         return;
     }

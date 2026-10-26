@@ -684,6 +684,23 @@ int runSelfTest(const QString &samplesDir) {
         for (const Photo &ph : cc.all()) { picks += ph.flag == Flag::Pick; rejects += ph.flag == Flag::Reject; }
         check(picks == 3 && rejects == 1, QStringLiteral("cull flags saved to catalog (%1 picks, %2 reject)").arg(picks).arg(rejects));
     }
+    {   // brush stroke spacing and the develop panel keeping spots and brush masks
+        const QVector<QPointF> pts = ImageView::strokePoints(QPointF(0, 0), QPointF(1, 0), 0.3);
+        bool even = pts.size() == 4 && std::abs(pts.last().x() - 1) < 1e-9;
+        for (int i = 1; i < pts.size(); ++i) even = even && QLineF(pts[i - 1], pts[i]).length() <= 0.3 + 1e-9;
+        check(even && ImageView::strokePoints(QPointF(.2, .2), QPointF(.2, .2), .1).isEmpty(),
+              QStringLiteral("brush stroke: %1 dabs every <=0.3 along a 1.0 drag").arg(pts.size()));
+        DevelopPanel dp;
+        Adjust in;
+        in.exposure = 0.5;
+        Adjust::Mask bm; bm.type = 3; bm.dabs << Adjust::Dab{.5, .5, .05, 60, 50, false};
+        in.masks << bm;
+        Adjust::Spot sp{.3, .3, .02, .4, .3}; in.spots << sp;
+        dp.setAdjust(in);
+        const Adjust outA = dp.adjust();
+        check(outA.spots.size() == 1 && outA.masks.size() == 1 && outA.masks[0].dabs.size() == 1 && outA.serialize() == in.serialize(),
+              QStringLiteral("develop panel keeps %1 spot and %2 brush dab across slider edits").arg(outA.spots.size()).arg(outA.masks.isEmpty() ? 0 : outA.masks[0].dabs.size()));
+    }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
