@@ -373,8 +373,8 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         : QStringLiteral("AI masks need ONNX Runtime (not in this build)"));
     {
         auto *menu = new QMenu(addAi);
-        const char *const names[] = {"Select subject", "Select person", "Select skin", "Select background"};
-        for (int k = 1; k <= 4; ++k)
+        const char *const names[] = {"Select subject", "Select person", "Select skin", "Select background", "Click to select (click the photo)"};
+        for (int k = 1; k <= 5; ++k)
             menu->addAction(QString::fromLatin1(names[k - 1]), this, [this, k] { addAiMask(k); });
         addAi->setMenu(menu);
         addAi->setEnabled(aimask::available());
@@ -544,10 +544,10 @@ void DevelopPanel::refreshMasks() {
     m_maskBox->addItem(m_extra.masks.isEmpty() ? QStringLiteral("No masks") : QStringLiteral("— no mask selected —"));
     for (int i = 0; i < m_extra.masks.size(); ++i)
     {
-        static const char *const kAi[] = {"AI", "Subject", "Person", "Skin", "Background"};
+        static const char *const kAi[] = {"AI", "Subject", "Person", "Skin", "Background", "Click select"};
         const Adjust::Mask &mi = m_extra.masks[i];
         const QString kind = mi.type == 2 ? QStringLiteral("Linear") : mi.type == 3 ? QStringLiteral("Brush")
-                           : mi.type == 4 ? QString::fromLatin1(kAi[std::clamp(mi.ai, 0, 4)]) : QStringLiteral("Radial");
+                           : mi.type == 4 ? QString::fromLatin1(kAi[std::clamp(mi.ai, 0, 5)]) : QStringLiteral("Radial");
         m_maskBox->addItem(QStringLiteral("%1 %2").arg(kind).arg(i + 1));
     }
     if (m_maskIndex >= m_extra.masks.size()) m_maskIndex = -1;
@@ -614,7 +614,8 @@ void DevelopPanel::addAiMask(int kind) {
     if (m_extra.masks.size() >= 16) return;
     Q_EMIT editStarted();
     Adjust::Mask m;
-    m.type = 4; m.ai = std::clamp(kind, 1, 4); m.exposure = kind == 4 ? -0.3 : 0.2;
+    m.type = 4; m.ai = std::clamp(kind, 1, 5); m.exposure = kind == 4 ? -0.3 : 0.2;
+    if (kind == 5) { m.a = .5; m.b = .5; }   // click point; click the photo to move it
     m_extra.masks << m;
     selectMask(int(m_extra.masks.size()) - 1);
     emitChange();

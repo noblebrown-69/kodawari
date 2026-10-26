@@ -16,5 +16,6 @@ void install();
 // Called on the GUI thread when a model finishes downloading (ok) or fails.
 void setModelReadyCallback(std::function<void(bool ok, const QString &message)> fn);
 // Runs a model directly (empty when unavailable or the model is missing). w*h, 0..1.
-std::vector<float> segment(int kind, const QImage &ref, int w, int h);
+// Kind 5 is click to select (MobileSAM): (px, py) is the 0..1 click point.
+std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px = .5, double py = .5);
 }

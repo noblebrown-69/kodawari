@@ -273,6 +273,7 @@ QWidget *MainWindow::buildLoupe() {
         const int i = m_develop->currentMask();
         const DevelopPanel::BrushSettings b = m_develop->brush();
         editDevelop([&](Adjust &a) {
+            if (i >= 0 && i < a.masks.size() && a.masks[i].type == 4 && a.masks[i].ai == 5) { a.masks[i].a = n.x(); a.masks[i].b = n.y(); return; }
             if (i < 0 || i >= a.masks.size() || a.masks[i].type != 3 || a.masks[i].dabs.size() >= 20000) return;
             a.masks[i].dabs << Adjust::Dab{n.x(), n.y(), b.size, b.flow, b.feather, erase || b.erase};
         }, false);

@@ -724,6 +724,30 @@ int runSelfTest(const QString &samplesDir) {
         check(qRed(dev.pixel(240, 170)) > 240 && std::abs(qBlue(dev.pixel(5, 5)) - 150) <= 6,
               QStringLiteral("AI mask brightens only the subject (%1 vs corner blue %2)").arg(qRed(dev.pixel(240, 170))).arg(qBlue(dev.pixel(5, 5))));
     } else std::printf("note  AI masks not checked (no ONNX Runtime or model not fetched yet)\n");
+    if (aimask::available() && aimask::modelPresent(5)) {   // click to select (MobileSAM) on two synthetic objects
+        QImage img(900, 600, QImage::Format_RGB32);
+        img.fill(QColor(200, 200, 190));
+        {
+            QPainter pp(&img);
+            pp.setRenderHint(QPainter::Antialiasing); pp.setPen(Qt::NoPen);
+            pp.setBrush(QColor(200, 40, 40)); pp.drawEllipse(QPointF(250, 300), 120, 120);
+            pp.setBrush(QColor(40, 60, 200)); pp.drawRect(560, 180, 220, 240);
+        }
+        const int w = 450, h = 300;
+        QElapsedTimer ct; ct.start();
+        const std::vector<float> cs1 = aimask::segment(5, img, w, h, 250.0 / 900, .5);
+        const qint64 first = ct.elapsed();
+        ct.restart();
+        const std::vector<float> cs2 = aimask::segment(5, img, w, h, 670.0 / 900, .5);
+        const qint64 click = ct.elapsed();
+        auto at = [&](const std::vector<float> &mm, int x, int y) { return mm.empty() ? -1.f : mm[size_t(y) * w + size_t(x)]; };
+        check(at(cs1, 125, 150) > .5f && at(cs1, 335, 150) < .5f && at(cs2, 335, 150) > .5f && at(cs2, 125, 150) < .5f && at(cs1, 10, 10) < .5f && click < 1500,
+              QStringLiteral("click to select picks the clicked object (encode+first click %1 ms, next click %2 ms; in %3/%4, out %5/%6)").arg(first).arg(click).arg(at(cs1, 125, 150)).arg(at(cs2, 335, 150)).arg(at(cs1, 335, 150)).arg(at(cs2, 125, 150)));
+        const Adjust clickA = Adjust::parse(QStringLiteral("mask=4,0.2778,0.5,0,0,0,0,-2,0,0,0,0,100,0,5,1"));
+        const QImage cdev = applyAdjust(img, clickA);
+        check(qRed(cdev.pixel(250, 300)) < 120 && std::abs(qBlue(cdev.pixel(670, 300)) - 200) <= 8,
+              QStringLiteral("click-select mask darkens only the clicked object (red %1, other blue %2)").arg(qRed(cdev.pixel(250, 300))).arg(qBlue(cdev.pixel(670, 300))));
+    } else std::printf("note  click to select not checked (model not fetched yet)\n");
     {   // 0.6: masks relative to the original image; migrating pre-0.6 masks keeps the look
         QImage flat(400, 200, QImage::Format_RGB32);
         flat.fill(QColor(100, 100, 100));

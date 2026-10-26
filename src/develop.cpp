@@ -97,7 +97,7 @@ Adjust Adjust::parse(const QString &s) {
                 if (f.size() >= 15) {
                     m.warmth = f[10].toDouble(); m.saturation = f[11].toDouble();
                     m.density = std::clamp(f[12].toDouble(), 0.0, 100.0); m.autoMask = f[13].toInt() != 0;
-                    m.ai = std::clamp(f[14].toInt(), 0, 4);
+                    m.ai = std::clamp(f[14].toInt(), 0, 5);
                 }
                 if (m.type == 3)
                     for (const QString &ds : body.section('|', 1).split('/', Qt::SkipEmptyParts)) {
@@ -345,7 +345,7 @@ std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &re
     }
     if (m.type == 4) {
         if (g_ai) {
-            std::vector<float> ai = g_ai(m.ai, ref, w, h);
+            std::vector<float> ai = g_ai(m.ai, ref, w, h, m.a, m.b);
             if (ai.size() == map.size()) map = std::move(ai);
         }
     } else {

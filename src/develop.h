@@ -63,7 +63,8 @@ double maskWeight(const Adjust::Mask &m, double u, double v);
 // image the mask is drawn on, used by the brush auto-mask and AI masks.
 std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &ref);
 // AI mask provider (set by the segmentation module; returns a w*h 0..1 map or empty).
-using AiMaskFn = std::vector<float> (*)(int kind, const QImage &ref, int w, int h);
+// (px, py) is the 0..1 click point for kind 5 (click to select).
+using AiMaskFn = std::vector<float> (*)(int kind, const QImage &ref, int w, int h, double px, double py);
 void setAiMaskProvider(AiMaskFn fn);
 // Skin-tone weight 0..1 for 16-bit RGB (orange hues).
 double skinWeight16(double r, double g, double b);
