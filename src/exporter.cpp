@@ -6,7 +6,6 @@
 #include <QFile>
 #include <vector>
 #include <QFileInfo>
-#include <QImageReader>
 #include <QPainter>
 #include <QSettings>
 #include <QStandardPaths>
@@ -144,9 +143,7 @@ QString exportPhoto(const Photo &p, const ExportProfile &profile, const QString 
     if (isRawSuffix(QFileInfo(p.path).suffix())) {
         img = imageio::decodeFull(p.path, false, true);
     } else {
-        QImageReader r(p.path);
-        r.setAutoTransform(true);
-        img = r.read();
+        img = imageio::loadPreview(p.path, 0).image;   // full size; also WebP by content
     }
     if (img.isNull()) return fail(QStringLiteral("cannot decode"));
     // Straighten/crop at full resolution, resize, then develop the smaller

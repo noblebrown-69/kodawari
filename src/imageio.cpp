@@ -6,6 +6,9 @@
 #include <QTransform>
 #include <libraw/libraw.h>
 #include <memory>
+#ifdef KODAWARI_HAVE_WEBP
+#include <webp/decode.h>
+#endif
 
 namespace imageio {
 
@@ -68,6 +71,26 @@ QImage decodeFull(const QString &path, bool halfSize, bool bits16) {
     return fromProcessed(t);
 }
 
+// WebP by content (Qt here has no WebP plugin; some downloads are WebP saved as .jpg).
+static QImage decodeWebp(const QString &path) {
+#ifdef KODAWARI_HAVE_WEBP
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QByteArray head = f.peek(12);
+    if (head.size() < 12 || !head.startsWith("RIFF") || head.mid(8, 4) != "WEBP") return {};
+    const QByteArray data = f.readAll();
+    int w = 0, h = 0;
+    uint8_t *px = WebPDecodeRGBA(reinterpret_cast<const uint8_t *>(data.constData()), size_t(data.size()), &w, &h);
+    if (!px) return {};
+    QImage img = QImage(px, w, h, w * 4, QImage::Format_RGBA8888).convertToFormat(QImage::Format_RGB32);
+    WebPFree(px);
+    return img;
+#else
+    (void)path;
+    return {};
+#endif
+}
+
 Preview loadPreview(const QString &path, int maxEdge) {
     Preview out;
     if (!isRawSuffix(QFileInfo(path).suffix())) {
@@ -78,6 +101,11 @@ Preview loadPreview(const QString &path, int maxEdge) {
             r.setScaledSize(out.fullSize.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio));
         out.image = r.read();
         if (r.transformation() & QImageIOHandler::TransformationRotate90) out.fullSize.transpose();
+        if (out.image.isNull()) {
+            out.image = decodeWebp(path);
+            out.fullSize = out.image.size();
+            out.image = scaled(out.image, maxEdge);
+        }
         return out;
     }
     auto raw = std::make_unique<LibRaw>();

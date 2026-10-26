@@ -24,6 +24,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
+#ifdef KODAWARI_HAVE_WEBP
+#include <webp/encode.h>
+#endif
 #include <QPainter>
 #include <QTemporaryDir>
 #include <QMap>
@@ -748,6 +751,22 @@ int runSelfTest(const QString &samplesDir) {
         check(qRed(cdev.pixel(250, 300)) < 120 && std::abs(qBlue(cdev.pixel(670, 300)) - 200) <= 8,
               QStringLiteral("click-select mask darkens only the clicked object (red %1, other blue %2)").arg(qRed(cdev.pixel(250, 300))).arg(qBlue(cdev.pixel(670, 300))));
     } else std::printf("note  click to select not checked (model not fetched yet)\n");
+#ifdef KODAWARI_HAVE_WEBP
+    {   // a WebP saved with a .jpg name (the last undecodable file in the bench)
+        QImage px(64, 48, QImage::Format_RGB888);
+        px.fill(QColor(30, 160, 90));
+        uint8_t *enc = nullptr;
+        const size_t n = WebPEncodeRGB(px.constBits(), 64, 48, int(px.bytesPerLine()), 90, &enc);
+        const QString wp = QDir::tempPath() + QStringLiteral("/kodawari-selftest-webp.jpg");
+        QFile wf(wp);
+        if (n && wf.open(QIODevice::WriteOnly)) { wf.write(reinterpret_cast<const char *>(enc), qint64(n)); wf.close(); }
+        WebPFree(enc);
+        const imageio::Preview wv = imageio::loadPreview(wp, 32);
+        QFile::remove(wp);
+        check(!wv.image.isNull() && wv.fullSize == QSize(64, 48) && std::abs(qGreen(wv.image.pixel(5, 5)) - 160) < 10,
+              QStringLiteral("WebP content with a .jpg name decodes (%1x%2)").arg(wv.fullSize.width()).arg(wv.fullSize.height()));
+    }
+#endif
     {   // 0.6: masks relative to the original image; migrating pre-0.6 masks keeps the look
         QImage flat(400, 200, QImage::Format_RGB32);
         flat.fill(QColor(100, 100, 100));
