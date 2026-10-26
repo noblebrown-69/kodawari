@@ -1,5 +1,7 @@
 #include "selftest.h"
 #include "catalog.h"
+#include "develop.h"
+#include "exporter.h"
 #include "imageio.h"
 #include "photomodel.h"
 #include "thumbcache.h"
@@ -9,6 +11,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QPainter>
 #include <QTemporaryDir>
 #include <QMap>
@@ -122,6 +125,82 @@ int runSelfTest(const QString &samplesDir) {
     check(f.rowCount() == 1, "filter rating >= 3");
     f.setMinRating(0);
     check(f.rowCount() == 4, "filters clear");
+
+    // Keywords + develop settings round-trip through XMP and the catalog.
+    {
+        XmpMeta km;
+        km.rating = 3;
+        km.keywords = {"beach", "a&b <c>"};
+        km.develop = "ev=0.5;skinsat=-10";
+        check(writeXmp(v[2].path, km), "write keywords XMP");
+        const XmpMeta kb = readXmp(v[2].path);
+        check(kb.keywords == km.keywords && kb.develop == km.develop, "keywords + develop read back (escaped)");
+    }
+    // Sidecar policy: mirror writes elsewhere, off writes nothing.
+    {
+        const QString mirror = tmp.filePath("mirror");
+        setSidecarPolicy({SidecarMode::Mirror, mirror});
+        XmpMeta mm; mm.rating = 2;
+        const QString beside = QFileInfo(v[3].path).path() + "/" + QFileInfo(v[3].path).completeBaseName() + ".xmp";
+        QFile::remove(beside);
+        check(writeXmp(v[3].path, mm) && !QFile::exists(beside), "mirror mode leaves the photo folder untouched");
+        check(QFile::exists(mirror + QFileInfo(v[3].path).absolutePath() + "/" + QFileInfo(v[3].path).completeBaseName() + ".xmp"), "mirror sidecar written under mirror root");
+        check(readXmp(v[3].path).rating == 2, "mirror sidecar reads back");
+        setSidecarPolicy({SidecarMode::Off, {}});
+        writeXmp(v[3].path, mm);
+        check(!QFile::exists(beside), "off mode writes no sidecar");
+        setSidecarPolicy({});
+    }
+    // EXIF capture time from JPEG (synthetic samples carry none -> invalid, no crash).
+    {
+        const qint64 when = cat.all().first().taken;
+        check(when == 0 || when > 631152000, "EXIF capture time parsed or absent");
+    }
+    // Develop.
+    {
+        Adjust a; a.exposure = 1.0; a.saturation = -100;
+        check(Adjust::parse(a.serialize()) == a, "Adjust serialize round-trip");
+        QImage g(64, 64, QImage::Format_RGB32); g.fill(QColor(100, 60, 40));
+        const QImage o = applyAdjust(g, a);
+        const QColor c = o.pixelColor(10, 10);
+        check(c.lightness() > QColor(100, 60, 40).lightness() && qAbs(c.red() - c.blue()) < 6, "exposure brightens, sat -100 greys");
+        check(applyAdjust(g, Adjust{}) == g, "identity adjust leaves pixels");
+        const Preset pr = parseAcrPreset(QStringLiteral(
+            "<x:xmpmeta><rdf:RDF><rdf:Description crs:Exposure2012=\"+0.70\" crs:Contrast2012=\"+15\" "
+            "crs:SaturationAdjustmentOrange=\"-12\" crs:IncrementalTemperature=\"+8\" crs:Clarity2012=\"+20\">"
+            "<crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">Warm Skin</rdf:li></rdf:Alt></crs:Name>"
+            "</rdf:Description></rdf:RDF></x:xmpmeta>"), "fallback");
+        check(pr.name == "Warm Skin" && qAbs(pr.adjust.exposure - 0.7) < 1e-6 && pr.adjust.contrast == 15
+                  && pr.adjust.skinSat == -12 && pr.adjust.warmth > 0, "ACR preset mapped");
+        check(pr.unmapped.join(",").contains("Clarity"), "unsupported ACR settings listed");
+    }
+    // Export.
+    {
+        Photo ep = cat.all().first();
+        ep.develop = "ev=0.3";
+        ExportProfile prof{"Test", 800, 85, "PROOF"};
+        const QString ex1 = exportPhoto(ep, prof, tmp.filePath("export"));
+        QImageReader rd(ex1);
+        check(!ex1.isEmpty() && qMax(rd.size().width(), rd.size().height()) == 800, "export resized JPEG");
+        const QString ex2 = exportPhoto(ep, prof, tmp.filePath("export"));
+        check(!ex2.isEmpty() && ex2 != ex1, "export never overwrites");
+    }
+    // Burst stacks: same camera, <= 2 s apart.
+    {
+        QVector<Photo> sv;
+        const QDateTime base(QDate(2026, 10, 24), QTime(10, 0), Qt::UTC);
+        const int secs[] = {0, 1, 2, 10, 11, 60};
+        for (int i = 0; i < 6; ++i) { Photo q; q.id = 100 + i; q.path = QString("/x/%1.jpg").arg(i); q.camera = "Cam"; q.taken = base.addSecs(secs[i]).toSecsSinceEpoch(); sv << q; }
+        PhotoModel sm(&tc);
+        sm.setPhotos(sv);
+        check(sm.stackSize(0) == 3 && sm.stackSize(3) == 2 && sm.stackSize(5) == 1 && sm.stackIndex(2) == 2, "bursts stacked");
+        PhotoFilter sf; sf.setSourceModel(&sm);
+        sf.setCollapseStacks(true);
+        check(sf.rowCount() == 3, "collapsed stacks show one per burst");
+        sf.setCollapseStacks(false);
+        sf.setSearch("3.jpg");
+        check(sf.rowCount() == 1, "search by name");
+    }
 
     // Real RAW files, when samples are present.
     int raws = 0;
