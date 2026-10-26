@@ -345,8 +345,9 @@ int runBench(const QStringList &dirs) {
     int total = 0, okAll = 0;
     QMap<QString, int> cameras, formats;
     for (int d = 0; d < dirs.size(); ++d) {
-        QVector<qint64> thumbMs, previewMs;
-        int n = 0, ok = 0;
+        QVector<qint64> thumbMs, previewMs, anaUs;
+        QVector<quint64> hashes;
+        int n = 0, ok = 0, soft = 0;
         QDirIterator it(dirs[d], QDir::Files, QDirIterator::Subdirectories);
         while (it.hasNext()) {
             const QString path = it.next();
@@ -358,6 +359,13 @@ int runBench(const QStringList &dirs) {
             QElapsedTimer t; t.start();
             const imageio::Preview th = imageio::loadPreview(path, ThumbCache::kEdge);
             thumbMs << t.elapsed();
+            if (!th.image.isNull()) {
+                QElapsedTimer ta; ta.start();
+                const Analysis an = analyze(th.image);
+                anaUs << ta.nsecsElapsed() / 1000;
+                hashes << an.dhash;
+                if (an.sharp < 40) ++soft;
+            }
             t.restart();
             const imageio::Preview pv = imageio::loadPreview(path, 0);
             previewMs << t.elapsed();
@@ -367,6 +375,11 @@ int runBench(const QStringList &dirs) {
                     "loupe preview median %.0f ms p95 %.0f ms\n",
                     d + 1, n, ok, n ? 100.0 * ok / n : 0.0, pct(thumbMs, .5), pct(thumbMs, .95),
                     pct(previewMs, .5), pct(previewMs, .95));
+        int similarPairs = 0;
+        for (int i = 1; i < hashes.size(); ++i)
+            if (hammingDistance(hashes[i - 1], hashes[i]) <= kSimilarBits) ++similarPairs;
+        std::printf("folder %d: analysis median %.1f ms p95 %.1f ms, soft %d, similar-to-previous %d\n",
+                    d + 1, pct(anaUs, .5) / 1000.0, pct(anaUs, .95) / 1000.0, soft, similarPairs);
         total += n;
         okAll += ok;
     }
