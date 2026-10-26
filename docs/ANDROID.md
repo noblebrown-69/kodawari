@@ -62,7 +62,7 @@ r27 (Qt's NDK) add `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`
    - Work on a screen-size proxy (~2048 px long edge, about 4 MP) so slider previews stay interactive.
      The desktop does a full edit on a preview in about 53–78 ms on x86; ARM64 speed is *(unverified)*, so measure on the S25.
    - Tools in order: preset strip with thumbnails; exposure, warmth/tint, contrast and shadows sliders; crop and straighten;
-     spot heal/clone; skin smoothing; brush mask.
+     blemish heal/clone (v1). Brush mask later; no skin smoothing.
 3. **Export / share.**
    - Render at full resolution from the original (not the proxy), at the chosen IG/X preset (see Export presets),
      JPEG q≈90, sRGB. Then hand it to the Android share sheet with `ACTION_SEND` and a FileProvider URI
@@ -201,19 +201,39 @@ Posting is his explicit act through the share sheet.
 | 1 | Split `kodawari-core` out of src/ | 1–2 days |
 | 2 | Minimal app: open latest, Photo Picker, share target; presets, exposure/warmth/contrast; crop with IG/X aspect presets; share-sheet export (sRGB, GPS stripped, size caps) | 4–6 days |
 | 3 | Play Console setup (Noble pays the $25 and verifies his ID) + internal testing track, so updates arrive wirelessly | 0.5 day plus Google review time |
-| 4 | Spot heal/clone, brush mask, skin smoothing, gestures and undo, S Pen | 4–6 days |
+| 4 | Blemish heal/clone, gestures and undo, S Pen (brush masks later; no skin smoothing) | 3–4 days |
 | 5 | HEIC, Ultra HDR → SDR, the P3 → sRGB colour check on a real phone | 2–3 days |
 | 6 (optional) | AI masks (ONNX CPU, small model) | 3–4 days |
 | 7 (optional) | Sync back to Aegis and edit packs | 2–3 days |
 | 8 (optional, late) | Expert RAW DNG | 3–5 days |
-Stages 0–4 give a usable field app on his phone via Play in about 2.5–3 weeks.
+Stages 0–4 give a usable field app in about 2–2.5 weeks.
 
 ## Toolchain on Aegis (checked 2026-10-26)
 Present: `~/Android/Sdk` (cmdline-tools, platform-tools, build-tools, platforms) and JDK 17 (which Qt 6.10 requires).
 Missing: the NDK and Qt for Android. They can be installed with `sdkmanager "ndk;27.2.12479018"` and Qt's installer or `aqt`. Disk: 382 GB free.
 
+## Decisions (Noble, 2026-10-26)
+- **No watermark** on Instagram/X exports.
+- **v1 retouching = blemish healing only** (spot heal/clone). **No skin smoothing** in v1; brush masks come later.
+- Play Console account: Noble signs up himself, later (US$25, ID check). Until then, sideload/adb.
+- Approved and done: emulator and Android 17 image on Aegis (below).
+
+## Stage 0 status (2026-10-26)
+Installed under `~/Android/Sdk` with sdkmanager (standard Google SDK licenses only):
+| Package | Disk |
+|---|---|
+| `emulator` 37.2.12 | 863 MB |
+| `system-images;android-37.2;google_apis_playstore_ps16k;x86_64` | 8.2 GB unpacked (~2.46 GB download) |
+| `ndk;27.2.12479018` (r27c, Qt's NDK) | 2.0 GB |
+| `platforms;android-37.2` | 167 MB |
+AVD **`s25-sim`** (`~/.android/avd`, 1.1 GB): 1440×3120 at 480 dpi, `hw.ramSize=12288`, KVM.
+Headless boot (`-no-window -no-audio -no-snapshot -gpu swiftshader_indirect`) took under 30 s. adb results:
+`sys.boot_completed=1`, `ro.build.version.sdk=37` (Android 17), `getconf PAGE_SIZE=16384` (16 KB pages), MemTotal ≈ 11.7 GiB.
+Harmless swiftshader log noise ("Failed to find ColorBuffer"); `wm size` is only ready a few seconds after boot_completed.
+Shut down cleanly (`adb emu kill`). No images were pushed.
+Still to do in Stage 0: install the Qt for Android kit and build the hello-world APK (not started, by decision).
+Launch: `~/Android/Sdk/emulator/emulator -avd s25-sim -no-window -no-audio -no-snapshot -gpu swiftshader_indirect`.
+
 ## Open questions
 1. OK to create a Play Console account in his name ($25, ID verification)? Only he can do the sign-up and payment.
 2. OK to download the ~2.46 GB Android 17 emulator image (plus the emulator package) onto Aegis?
-3. Is skin smoothing needed in v1, or is heal alone enough?
-4. Does he want a watermark on IG/X exports?
