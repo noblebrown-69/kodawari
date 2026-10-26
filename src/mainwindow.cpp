@@ -1300,11 +1300,12 @@ void MainWindow::exportDialog() {
     const Photo sample = m_model->rowCount() ? m_model->photo(currentProxyRow() >= 0 ? sourceRow(currentProxyRow()) : 0) : Photo{};
     auto updatePreview = [&] {
         ExportProfile pp = profiles[profile->currentIndex()];
-        preview->setText(QStringLiteral("e.g. ") + exportBaseName(tmpl->text(), sample, pp, 1) + QStringLiteral(".jpg"));
+        preview->setText(QStringLiteral("e.g. ") + exportBaseName(tmpl->text(), sample, pp, 1) + (pp.format == QLatin1String("tiff16") ? QStringLiteral(".tif") : QStringLiteral(".jpg")));
     };
     connect(tmpl, &QLineEdit::textChanged, &d, updatePreview);
     auto *which = new QComboBox;
-    which->addItems({QStringLiteral("Selected photos"), QStringLiteral("Picks in view"), QStringLiteral("All photos in view")});
+    which->addItems({QStringLiteral("Selected photos"), QStringLiteral("Picks in view"), QStringLiteral("All photos in view"),
+                     QStringLiteral("All picks (ignore filters)")});
     if (targetRows().size() <= 1) which->setCurrentIndex(1);
     auto *dir = new QLineEdit(m_exportDir);
     auto *browse = new QPushButton(QStringLiteral("…"));
@@ -1317,16 +1318,48 @@ void MainWindow::exportDialog() {
     });
     auto *wm = new QLineEdit;
     wm->setPlaceholderText(QStringLiteral("Watermark text (optional)"));
+    auto *format = new QComboBox;
+    format->addItems({QStringLiteral("JPEG (8-bit)"), QStringLiteral("TIFF (16-bit, uncompressed)")});
+    auto *colour = new QComboBox;
+    colour->addItems({QStringLiteral("sRGB"), QStringLiteral("Adobe RGB (1998)")});
+    auto *wmImg = new QLineEdit;
+    wmImg->setPlaceholderText(QStringLiteral("Logo PNG (optional, transparency kept)"));
+    auto *wmBrowse = new QPushButton(QStringLiteral("…"));
+    auto *wmRow = new QHBoxLayout;
+    wmRow->addWidget(wmImg, 1);
+    wmRow->addWidget(wmBrowse);
+    connect(wmBrowse, &QPushButton::clicked, &d, [&] {
+        const QString x = QFileDialog::getOpenFileName(&d, QStringLiteral("Watermark PNG"), wmImg->text(), QStringLiteral("PNG (*.png)"));
+        if (!x.isEmpty()) wmImg->setText(x);
+    });
+    auto *wmPos = new QComboBox;
+    wmPos->addItems({QStringLiteral("Top left"), QStringLiteral("Top centre"), QStringLiteral("Top right"), QStringLiteral("Middle left"),
+                     QStringLiteral("Centre"), QStringLiteral("Middle right"), QStringLiteral("Bottom left"), QStringLiteral("Bottom centre"),
+                     QStringLiteral("Bottom right")});
+    auto *wmSize = new QSpinBox;
+    wmSize->setRange(2, 80); wmSize->setSuffix(QStringLiteral(" % of long edge"));
+    auto *wmOpacity = new QSpinBox;
+    wmOpacity->setRange(0, 100); wmOpacity->setSuffix(QStringLiteral(" % opacity"));
+    auto *wmPlace = new QHBoxLayout;
+    wmPlace->addWidget(wmPos); wmPlace->addWidget(wmSize); wmPlace->addWidget(wmOpacity);
+    auto syncFormat = [&] { quality->setEnabled(format->currentIndex() == 0); };
+    connect(format, &QComboBox::currentIndexChanged, &d, syncFormat);
     auto loadProfile = [&](int i) {
         const ExportProfile &p = profiles[i];
         wm->setText(p.watermark); edge->setValue(p.longEdge); quality->setValue(p.quality);
         sharpen->setValue(p.sharpen); tmpl->setText(p.nameTemplate);
+        format->setCurrentIndex(p.format == QLatin1String("tiff16") ? 1 : 0);
+        colour->setCurrentIndex(p.colour == QLatin1String("adobergb") ? 1 : 0);
+        wmImg->setText(p.wmImage); wmPos->setCurrentIndex(p.wmPos); wmSize->setValue(p.wmSize); wmOpacity->setValue(p.wmOpacity);
+        syncFormat();
         updatePreview();
     };
     connect(profile, &QComboBox::currentIndexChanged, &d, loadProfile);
     loadProfile(0);
     form->addRow(QStringLiteral("Profile"), profile);
     form->addRow(QStringLiteral("Long edge"), edge);
+    form->addRow(QStringLiteral("Format"), format);
+    form->addRow(QStringLiteral("Colour space"), colour);
     form->addRow(QStringLiteral("JPEG quality"), quality);
     form->addRow(QStringLiteral("Output sharpening"), sharpen);
     form->addRow(QStringLiteral("File name"), tmpl);
@@ -1334,7 +1367,9 @@ void MainWindow::exportDialog() {
     form->addRow(QStringLiteral("Photos"), which);
     form->addRow(QStringLiteral("Folder"), dirRow);
     form->addRow(QStringLiteral("Watermark"), wm);
-    form->addRow(new QLabel(QStringLiteral("sRGB JPEG, metadata stripped (no GPS). Existing files are never overwritten.")));
+    form->addRow(QStringLiteral("Logo"), wmRow);
+    form->addRow(QString(), wmPlace);
+    form->addRow(new QLabel(QStringLiteral("Camera metadata stripped (no GPS); colour profile embedded. Existing files are never overwritten.")));
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     bb->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Export"));
     form->addRow(bb);
@@ -1345,6 +1380,9 @@ void MainWindow::exportDialog() {
     QVector<Photo> photos;
     if (which->currentIndex() == 0) {
         for (int r : targetRows()) photos << m_model->photo(r);
+    } else if (which->currentIndex() == 3) {
+        for (int r = 0; r < m_model->rowCount(); ++r)
+            if (m_model->photo(r).flag == Flag::Pick) photos << m_model->photo(r);
     } else {
         for (int i = 0; i < visibleCount(); ++i) {
             const Photo &p = m_model->photo(sourceRow(i));
@@ -1358,6 +1396,9 @@ void MainWindow::exportDialog() {
     prof.watermark = wm->text();
     prof.longEdge = edge->value(); prof.quality = quality->value(); prof.sharpen = sharpen->value();
     prof.nameTemplate = tmpl->text();
+    prof.format = format->currentIndex() == 1 ? QStringLiteral("tiff16") : QStringLiteral("jpeg");
+    prof.colour = colour->currentIndex() == 1 ? QStringLiteral("adobergb") : QStringLiteral("srgb");
+    prof.wmImage = wmImg->text().trimmed(); prof.wmPos = wmPos->currentIndex(); prof.wmSize = wmSize->value(); prof.wmOpacity = wmOpacity->value();
     saveExportProfile(prof);   // remembered per profile
     auto done = std::make_shared<int>(0);
     const int total = int(photos.size());

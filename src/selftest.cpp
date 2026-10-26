@@ -1,3 +1,4 @@
+#include <QColorSpace>
 #include "selftest.h"
 #include "catalog.h"
 #include "analysis.h"
@@ -218,12 +219,55 @@ int runSelfTest(const QString &samplesDir) {
     {
         Photo ep = cat.all().first();
         ep.develop = "ev=0.3";
-        ExportProfile prof{"Test", 800, 85, "PROOF"};
+        ExportProfile prof; prof.name = QStringLiteral("Test"); prof.longEdge = 800; prof.quality = 85; prof.watermark = QStringLiteral("PROOF");
         const QString ex1 = exportPhoto(ep, prof, tmp.filePath("export"));
         QImageReader rd(ex1);
         check(!ex1.isEmpty() && qMax(rd.size().width(), rd.size().height()) == 800, "export resized JPEG");
         const QString ex2 = exportPhoto(ep, prof, tmp.filePath("export"));
         check(!ex2.isEmpty() && ex2 != ex1, "export never overwrites");
+        // PNG watermark: bottom-right placement, size and opacity.
+        {
+            QImage base(1000, 500, QImage::Format_RGB32); base.fill(qRgb(0, 0, 0));
+            QImage mark(100, 50, QImage::Format_ARGB32); mark.fill(qRgba(255, 255, 255, 255));
+            drawImageWatermark(base, mark, 8, 20, 50);
+            int minX = 1000, maxX = -1, val = 0;
+            for (int x = 0; x < 1000; ++x) if (qRed(base.pixel(x, 450)) > 20) { minX = qMin(minX, x); maxX = qMax(maxX, x); val = qRed(base.pixel(x, 450)); }
+            const int w = maxX - minX + 1;
+            check(w >= 195 && w <= 205 && maxX > 950 && val > 115 && val < 140 && qRed(base.pixel(10, 10)) == 0,
+                  QStringLiteral("PNG watermark bottom-right, 20% width (%1 px), 50% opacity (%2)").arg(w).arg(val));
+            QImage tl(1000, 500, QImage::Format_RGB32); tl.fill(qRgb(0, 0, 0));
+            drawImageWatermark(tl, mark, 0, 10, 100);
+            check(qRed(tl.pixel(60, 30)) > 250 && qRed(tl.pixel(900, 450)) == 0, "PNG watermark top-left at full opacity");
+        }
+        // 16-bit TIFF with Adobe RGB print profile.
+        {
+            ExportProfile pr;
+            for (const ExportProfile &b : builtinProfiles()) if (b.name == QLatin1String("Print")) pr = b;
+            check(pr.format == QLatin1String("tiff16") && pr.colour == QLatin1String("adobergb") && pr.longEdge == 0, "Print profile is full-size 16-bit TIFF, Adobe RGB");
+            pr.longEdge = 640;
+            const QString tifPath = exportPhoto(ep, pr, tmp.filePath("print"));
+            QFile tf(tifPath);
+            bool ok = tifPath.endsWith(QLatin1String(".tif")) && tf.open(QIODevice::ReadOnly);
+            const QByteArray b = ok ? tf.readAll() : QByteArray();
+            ok = ok && b.startsWith("II*");
+            auto u16 = [&](qsizetype o) { return quint32(quint8(b[o])) | (quint32(quint8(b[o + 1])) << 8); };
+            auto u32 = [&](qsizetype o) { return u16(o) | (u16(o + 2) << 16); };
+            quint32 W = 0, H = 0, bps = 0, iccOff = 0, iccLen = 0;
+            if (ok) {
+                const qsizetype ifd = qsizetype(u32(4));
+                const quint32 n = u16(ifd);
+                for (quint32 i = 0; i < n; ++i) {
+                    const qsizetype e = ifd + 2 + qsizetype(i) * 12;
+                    const quint32 tag = u16(e), cnt = u32(e + 4), val32 = u32(e + 8);
+                    if (tag == 256) W = val32; else if (tag == 257) H = val32;
+                    else if (tag == 258) bps = cnt > 2 ? u16(qsizetype(val32)) : u16(e + 8);
+                    else if (tag == 34675) { iccOff = val32; iccLen = cnt; }
+                }
+            }
+            const QColorSpace cs = iccLen ? QColorSpace::fromIccProfile(b.mid(qsizetype(iccOff), qsizetype(iccLen))) : QColorSpace();
+            check(ok && qMax(W, H) == 640 && bps == 16 && cs.isValid() && cs.primaries() == QColorSpace::Primaries::AdobeRgb,
+                  QStringLiteral("16-bit TIFF %1x%2, %3 bps, ICC Adobe RGB, %4 bytes").arg(W).arg(H).arg(bps).arg(b.size()));
+        }
     }
     // 0.3 develop: tone curve, clarity/texture, crop/straighten, 16-bit, sharpening, file names.
     {
