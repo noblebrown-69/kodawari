@@ -194,6 +194,14 @@ int runSelfTest(const QString &samplesDir) {
         const QImage o = applyAdjust(g, a);
         const QColor c = o.pixelColor(10, 10);
         check(c.lightness() > QColor(100, 60, 40).lightness() && qAbs(c.red() - c.blue()) < 6, "exposure brightens, sat -100 greys");
+        check(g.pixelColor(10, 10) == QColor(100, 60, 40), "develop leaves the source image untouched");
+        bool stable = true;
+        QImage big(1024, 1024, QImage::Format_RGB32); big.fill(QColor(100, 60, 40));
+        for (int i = 0; i < 20 && stable; ++i) {
+            const QImage ob = applyAdjust(big, a);
+            stable = ob.pixel(0, 0) == ob.pixel(1023, 1023) && ob.pixel(512, 512) == ob.pixel(0, 0) && big.pixel(5, 5) == qRgb(100, 60, 40);
+        }
+        check(stable, "parallel develop is deterministic (20 runs)");
         check(applyAdjust(g, Adjust{}) == g, "identity adjust leaves pixels");
         const Preset pr = parseAcrPreset(QStringLiteral(
             "<x:xmpmeta><rdf:RDF><rdf:Description crs:Exposure2012=\"+0.70\" crs:Contrast2012=\"+15\" "

@@ -68,9 +68,13 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
     const double skinSat = a.skinSat / 100, skinLum = a.skinLum / 100;
     const bool colour = sat != 0 || vib != 0 || skinSat != 0 || skinLum != 0;
     const int height = img.height(), width = img.width();
+    // convertToFormat() may return a shallow copy of src; detach once here so
+    // scanLine() inside the parallel loop never detaches concurrently (data race).
+    uchar *const base = img.bits();
+    const qsizetype stride = img.bytesPerLine();
 #pragma omp parallel for schedule(static)
     for (int y = 0; y < height; ++y) {
-        auto *row = reinterpret_cast<QRgb *>(img.scanLine(y));
+        auto *row = reinterpret_cast<QRgb *>(base + y * stride);
         for (int x = 0; x < width; ++x) {
             double r = lut[0][qRed(row[x])], g = lut[1][qGreen(row[x])], b = lut[2][qBlue(row[x])];
             if (colour) {
