@@ -268,7 +268,7 @@ void MainWindow::buildToolbar() {
     m_similar->setCheckable(true);
     m_similar->setToolTip(QStringLiteral("Show near-duplicates of the current photo (perceptual hash)"));
     connect(m_similar, &QAction::triggered, this, [this] { findSimilar(); });
-    fb->addAction(QStringLiteral("Save as smart album…"), this, &MainWindow::saveSmartAlbum);
+    fb->addAction(QStringLiteral("Save as smart album…"), this, [this] { saveSmartAlbum(); });
 }
 
 void MainWindow::refreshFilterChoices() {
@@ -368,6 +368,7 @@ void MainWindow::importFolder(const QString &dir) {
     QElapsedTimer t;
     t.start();
     m_undo.clear();
+    applyFilterState({});   // filters from the previous folder would hide this one
     setPhotos(m_catalog.importFolder(canon));
     m_folder = canon;
     m_folderFiles = photoFilesIn(canon);
@@ -480,6 +481,7 @@ void MainWindow::openCollection(qint64 id) {
         if (c.id != id) continue;
         m_collection = id;
         m_undo.clear();
+        applyFilterState({});   // a new source starts unfiltered (smart albums set their own)
         setPhotos(c.smart.isEmpty() ? m_catalog.collectionPhotos(id) : m_catalog.all());
         if (!c.smart.isEmpty()) applyFilterState(c.smart);
         setWindowTitle(QStringLiteral("こだわり Kodawari — ") + c.name);
@@ -515,28 +517,33 @@ void MainWindow::applyFilterState(const QString &state) {
     }
 }
 
-void MainWindow::saveSmartAlbum() {
+void MainWindow::saveSmartAlbum(QString name) {
     const QString state = filterState();
     if (state.isEmpty()) { statusBar()->showMessage(QStringLiteral("Set a filter first; a smart album saves it"), 4000); return; }
-    bool ok = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("Smart album"),
-        QStringLiteral("Name for this filter (across the whole catalog):"), QLineEdit::Normal, {}, &ok);
-    if (!ok || name.trimmed().isEmpty()) return;
+    if (name.isEmpty()) {
+        bool ok = false;
+        name = QInputDialog::getText(this, QStringLiteral("Smart album"),
+            QStringLiteral("Name for this filter (across the whole catalog):"), QLineEdit::Normal, {}, &ok);
+        if (!ok) return;
+    }
+    if (name.trimmed().isEmpty()) return;
     m_catalog.addCollection(name.trimmed(), state);
     refreshSidebar();
 }
 
-void MainWindow::addToCollection(qint64 cid) {
+void MainWindow::addToCollection(qint64 cid, QString name) {
     QVector<qint64> ids;
     for (int r : targetRows()) {
         ids << m_model->photo(r).id;
         if (m_model->photo(r).pairId) ids << m_model->photo(r).pairId;
     }
     if (cid == 0) {
-        bool ok = false;
-        const QString name = QInputDialog::getText(this, QStringLiteral("New collection"), QStringLiteral("Name:"),
-                                                   QLineEdit::Normal, {}, &ok);
-        if (!ok || name.trimmed().isEmpty()) return;
+        if (name.isEmpty()) {
+            bool ok = false;
+            name = QInputDialog::getText(this, QStringLiteral("New collection"), QStringLiteral("Name:"), QLineEdit::Normal, {}, &ok);
+            if (!ok) return;
+        }
+        if (name.trimmed().isEmpty()) return;
         cid = m_catalog.addCollection(name.trimmed());
     }
     m_catalog.addToCollection(cid, ids);
@@ -1119,6 +1126,19 @@ void MainWindow::updateStatus() {
     m_status->setText(s);
 }
 
+bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
+    if (verb == "collect") { addToCollection(0, arg); return true; }
+    if (verb == "smart") { saveSmartAlbum(arg); return true; }
+    if (verb == "filter") { applyFilterState(arg); return true; }
+    if (verb == "folder") { importFolder(arg); return true; }
+    if (verb == "open") {
+        for (const Catalog::Collection &c : m_catalog.collections())
+            if (c.name == arg) { openCollection(c.id); return true; }
+        return false;
+    }
+    return false;
+}
+
 QString MainWindow::debugState() const {
     const int row = currentProxyRow();
     QString s = QStringLiteral("view=%1 row=%2 visible=%3 selected=%4 undo=%5")
@@ -1128,6 +1148,8 @@ QString MainWindow::debugState() const {
         s += QStringLiteral(" file=%1 rating=%2 flag=%3 label=%4 kw=[%5] dev=[%6] zoom=%7 fullcached=%8")
                  .arg(QFileInfo(p.path).fileName()).arg(p.rating).arg(int(p.flag)).arg(p.label)
                  .arg(p.keywords.join(',')).arg(p.develop).arg(m_loupe->zoomed()).arg(m_full.contains(p.id));
+        s += QStringLiteral(" pair=%1 sharp=%2 lens=[%3]").arg(QFileInfo(p.pairPath).fileName()).arg(int(p.sharp)).arg(p.lens);
     }
+    s += QStringLiteral(" collections=%1 album=%2 filter=[%3]").arg(m_catalog.collections().size()).arg(m_collection).arg(filterState());
     return s;
 }

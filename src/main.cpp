@@ -124,6 +124,11 @@ int main(int argc, char **argv) {
             if (t.startsWith("shot:")) { w.grab().save(t.mid(5)); return; }
             if (t == "dump") { std::printf("%s\n", w.debugState().toUtf8().constData()); std::fflush(stdout); return; }
             if (t == "quit") { QApplication::quit(); return; }
+            if (t.contains(':') && t.section(':', 0, 0).size() > 2) {
+                if (!w.scriptCommand(t.section(':', 0, 0), t.section(':', 1).replace("%20", " ")))
+                    std::printf("bad step %s\n", t.toUtf8().constData());
+                return;
+            }
             const QKeySequence ks(t == "Space" ? QStringLiteral("Space") : t);
             if (ks.isEmpty()) { std::printf("bad step %s\n", t.toUtf8().constData()); return; }
             const QKeyCombination kc = ks[0];

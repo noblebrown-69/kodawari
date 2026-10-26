@@ -38,6 +38,8 @@ public:
     void showView(View v);
     int visibleCount() const;
     QString debugState() const;   // for --script checks
+    // --script verbs: collect:NAME, smart:NAME, open:NAME, folder:PATH, filter:STATE, rate:N
+    bool scriptCommand(const QString &verb, const QString &arg);
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
@@ -81,8 +83,8 @@ private:
     void openCollection(qint64 id);
     QString filterState() const;
     void applyFilterState(const QString &state);
-    void saveSmartAlbum();
-    void addToCollection(qint64 cid);
+    void saveSmartAlbum(QString name = {});
+    void addToCollection(qint64 cid, QString name = {});
     void contextMenu(const QPoint &globalPos);
 
     Catalog &m_catalog;
