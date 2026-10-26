@@ -2,6 +2,7 @@
 #include "develop.h"
 #include "photo.h"
 #include <QImage>
+#include <QDialog>
 #include <QWidget>
 
 class QComboBox;
@@ -54,6 +55,24 @@ private:
     int m_drag = -1;
 };
 
+// Preset browser: built-in and saved presets with thumbnails; hovering one
+// previews it on the current photo. Double-click or Apply applies it.
+class PresetBrowser : public QDialog {
+    Q_OBJECT
+public:
+    PresetBrowser(const QImage &base, const Adjust &current, QWidget *parent = nullptr);
+    void hoverIndex(int i);
+    void selectIndex(int i);              // scripts
+Q_SIGNALS:
+    void applied(const Preset &p);
+private:
+    QImage m_base;
+    Adjust m_current;
+    QVector<Preset> m_list;
+    class QListWidget *m_listWidget;
+    QLabel *m_preview, *m_name;
+};
+
 // Basic develop sliders + presets, shown beside the loupe.
 class DevelopPanel : public QWidget {
     Q_OBJECT
@@ -77,6 +96,8 @@ Q_SIGNALS:
     void adjustChanged(const Adjust &a);
     void presetChosen(const Preset &p);
     void importPresetRequested();
+    void browsePresetsRequested();
+    void syncRequested();
     void savePresetRequested();
 private:
     struct Row { QSlider *slider; QLabel *value; double scale; };

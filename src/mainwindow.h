@@ -66,6 +66,10 @@ private:
     void syncOverlay();
     void editDevelop(const std::function<void(Adjust &)> &fn, bool newUndoStep);
     void autoAdjust(bool whiteBalance);
+    void applyPreset(const Preset &p);
+    void browsePresets(int hoverForShot = -1, const QString &shot = {});
+    void syncSettings(int groups = -1);   // -1: ask
+    QImage currentBase() const;
     void showIn(ImageView *view, int proxyRow);
     QImage developed(const Photo &p, const QImage &img) const;
     void requestPreview(qint64 id, const QString &path);

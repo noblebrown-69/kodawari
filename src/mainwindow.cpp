@@ -18,6 +18,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QDialog>
 #include <QDockWidget>
 #include <QElapsedTimer>
@@ -204,10 +205,9 @@ QWidget *MainWindow::buildLoupe() {
         const QString s = a.serialize();
         edit([s](Photo &p) { p.develop = s; }, false, false);
     });
-    connect(m_develop, &DevelopPanel::presetChosen, this, [this](const Preset &p) {
-        const QString s = p.adjust.serialize();
-        edit([s](Photo &ph) { ph.develop = s; }, false);
-    });
+    connect(m_develop, &DevelopPanel::presetChosen, this, &MainWindow::applyPreset);
+    connect(m_develop, &DevelopPanel::browsePresetsRequested, this, [this] { browsePresets(); });
+    connect(m_develop, &DevelopPanel::syncRequested, this, [this] { syncSettings(); });
     connect(m_develop, &DevelopPanel::cropToolToggled, this, [this](bool on) { if (on != m_cropMode) setCropMode(on); });
     connect(m_develop, &DevelopPanel::aspectChanged, this, [this](double ratio) {
         m_loupe->setAspect(ratio);
@@ -867,6 +867,7 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
         case Qt::Key_Equal: case Qt::Key_Plus: m_zoomSlider->setValue(m_zoomSlider->value() + 40); return true;
         case Qt::Key_Minus: m_zoomSlider->setValue(m_zoomSlider->value() - 40); return true;
         case Qt::Key_K: editKeywords(); return true;
+        case Qt::Key_S: if (shift) { syncSettings(); return true; } return false;
         case Qt::Key_F: m_search->setFocus(); m_search->selectAll(); return true;
         case Qt::Key_Comma: preferences(); return true;
         case Qt::Key_E: if (shift) { exportDialog(); return true; } return false;
@@ -1017,6 +1018,82 @@ void MainWindow::editDevelop(const std::function<void(Adjust &)> &fn, bool newUn
     const QString s = a.serialize();
     edit([s](Photo &p) { p.develop = s; }, false, newUndoStep);
     m_develop->setAdjust(a);
+}
+
+QImage MainWindow::currentBase() const {
+    const int row = currentProxyRow();
+    if (row < 0 || row >= visibleCount()) return {};
+    const Photo &p = m_model->photo(sourceRow(row));
+    if (auto it = m_previews.constFind(p.id); it != m_previews.constEnd()) return it->image;
+    return m_model->thumb(sourceRow(row)).toImage();
+}
+
+// A preset replaces the look but keeps each photo's own crop and straighten.
+void MainWindow::applyPreset(const Preset &pr) {
+    const Adjust look = pr.adjust;
+    edit([look](Photo &ph) { ph.develop = syncAdjust(Adjust::parse(ph.develop), look, SyncAll & ~SyncCrop).serialize(); }, false);
+    if (currentProxyRow() >= 0) m_develop->setAdjust(Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop));
+    statusBar()->showMessage(QStringLiteral("Preset: %1 (%2 photo%3)").arg(pr.name).arg(targetRows().size()).arg(targetRows().size() == 1 ? "" : "s"), 2500);
+}
+
+void MainWindow::browsePresets(int hoverForShot, const QString &shot) {
+    if (currentProxyRow() < 0) return;
+    PresetBrowser dlg(currentBase(), Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop), this);
+    connect(&dlg, &PresetBrowser::applied, this, &MainWindow::applyPreset);
+    if (!shot.isEmpty()) {   // scripted screenshot (public samples only)
+        dlg.show();
+        QApplication::processEvents();
+        dlg.selectIndex(hoverForShot);
+        QApplication::processEvents();
+        dlg.grab().save(shot);
+        return;
+    }
+    dlg.exec();
+}
+
+void MainWindow::syncSettings(int groups) {
+    // Sync works from the grid or the filmstrip selection, in any view.
+    const int row = currentProxyRow();
+    QVector<int> rows;
+    for (const QModelIndex &i : m_grid->selectionModel()->selectedIndexes()) rows << m_filter->mapToSource(i).row();
+    if (row < 0) return;
+    if (rows.size() < 2) { statusBar()->showMessage(QStringLiteral("Select the photos to sync to first (Ctrl/Shift-click)"), 3000); return; }
+    if (groups < 0) {
+        QDialog dlg(this);
+        dlg.setWindowTitle(QStringLiteral("Sync settings to %1 photos").arg(rows.size() - 1));
+        auto *v = new QVBoxLayout(&dlg);
+        const std::pair<int, const char *> kGroups[] = {{SyncLight, "Light (exposure, contrast, highlights, shadows)"},
+            {SyncCurve, "Tone curve and point curve"}, {SyncColour, "Colour and skin"}, {SyncPresence, "Clarity, texture, skin smoothing"},
+            {SyncCrop, "Crop and straighten"}, {SyncMasks, "Local adjustments"}};
+        QVector<QPair<QCheckBox *, int>> boxes;
+        QSettings st;
+        const int last = st.value("sync/groups", SyncAll & ~SyncCrop & ~SyncMasks).toInt();
+        for (const auto &g : kGroups) {
+            auto *cb = new QCheckBox(QString::fromUtf8(g.second));
+            cb->setChecked(last & g.first);
+            v->addWidget(cb);
+            boxes.push_back({cb, g.first});
+        }
+        auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        v->addWidget(bb);
+        connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() != QDialog::Accepted) return;
+        groups = 0;
+        for (const auto &b : boxes) if (b.first->isChecked()) groups |= b.second;
+        st.setValue("sync/groups", groups);
+    }
+    const Adjust src = Adjust::parse(m_model->photo(sourceRow(row)).develop);
+    QVector<Photo> before;
+    for (int r : rows) {
+        Photo ph = m_model->photo(r);
+        before << ph;
+        ph.develop = syncAdjust(Adjust::parse(ph.develop), src, groups).serialize();
+        commit(r, ph);
+    }
+    m_undo << before;
+    refreshViews();
+    statusBar()->showMessage(QStringLiteral("Synced settings to %1 photos").arg(rows.size() - 1), 2500);
 }
 
 void MainWindow::autoAdjust(bool whiteBalance) {
@@ -1375,6 +1452,12 @@ void MainWindow::updateStatus() {
 
 bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
     if (verb == "dev") { editDevelop([arg](Adjust &a) { a = Adjust::parse(arg); }, true); return true; }
+    if (verb == "preset") {
+        for (const Preset &p : builtinPresets() + loadPresets()) if (p.name == arg) { applyPreset(p); return true; }
+        return false;
+    }
+    if (verb == "sync") { syncSettings(arg.toInt()); return true; }
+    if (verb == "presetshot") { browsePresets(arg.section(',', 0, 0).toInt(), arg.section(',', 1)); return true; }
     if (verb == "mask") { m_develop->selectMask(arg.toInt()); return true; }
     if (verb == "auto") { autoAdjust(arg == "wb"); return true; }
     if (verb == "collect") { addToCollection(0, arg); return true; }

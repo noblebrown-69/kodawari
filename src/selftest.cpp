@@ -376,6 +376,28 @@ int runSelfTest(const QString &samplesDir) {
         CurveEditor::movePoint(pts, 0, {0.5, 0.1});
         check(sorted && pts[0].x < pts[1].x && qAbs(pts[0].y - 0.1) < 1e-9, "curve editor: dragged points keep their order");
     }
+    // Presets and sync.
+    {
+        const QVector<Preset> bi = builtinPresets();
+        QStringList names;
+        bool distinct = true;
+        QSet<QString> looks;
+        for (const Preset &bp : bi) { names << bp.name; distinct &= !bp.adjust.isIdentity() && !looks.contains(bp.adjust.serialize()); looks.insert(bp.adjust.serialize()); }
+        check(bi.size() >= 8 && distinct && names.contains("Bright & airy") && names.contains("Warm skin") && names.contains("Moody low-key")
+                  && names.contains("Clean beach"), QStringLiteral("%1 built-in presets, all distinct").arg(bi.size()));
+        QImage sw(64, 64, QImage::Format_RGB32); sw.fill(QColor(190, 140, 110));
+        bool allRender = true;
+        for (const Preset &bp : bi) allRender &= applyAdjust(sw, bp.adjust) != sw;
+        check(allRender, "every built-in preset changes the image");
+        Adjust src; src.exposure = 0.5; src.warmth = 20; src.cropL = 10; src.clarity = 30; src.masks << Adjust::Mask{};
+        Adjust dst; dst.exposure = -1; dst.cropT = 5; dst.texture = 40;
+        const Adjust light = syncAdjust(dst, src, SyncLight);
+        check(light.exposure == 0.5 && light.warmth == 0 && light.cropT == 5 && light.texture == 40 && light.masks.isEmpty(), "sync light only");
+        const Adjust most = syncAdjust(dst, src, SyncAll & ~SyncCrop);
+        check(most.warmth == 20 && most.clarity == 30 && most.texture == 0 && most.cropT == 5 && most.cropL == 0 && most.masks.size() == 1,
+              "sync everything but crop keeps the target's crop");
+        check(syncAdjust(dst, src, SyncAll) == src, "sync all copies everything");
+    }
     // Burst stacks: same camera, <= 2 s apart.
     {
         QVector<Photo> sv;

@@ -9,6 +9,8 @@
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QLabel>
+#include <QListWidget>
+#include <QDialogButtonBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -171,6 +173,81 @@ void CurveEditor::mouseDoubleClickEvent(QMouseEvent *e) {
     m_drag = -1;
     update();
     Q_EMIT changed();
+}
+
+// --- Preset browser -----------------------------------------------------------
+
+namespace {
+// Presets keep the photo's own crop/straighten.
+Adjust withPreset(const Adjust &current, const Adjust &preset) {
+    return syncAdjust(current, preset, SyncAll & ~SyncCrop);
+}
+}
+
+PresetBrowser::PresetBrowser(const QImage &base, const Adjust &current, QWidget *parent)
+    : QDialog(parent), m_current(current) {
+    setWindowTitle(QStringLiteral("Presets"));
+    m_base = base.isNull() ? base : base.scaled(720, 720, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    auto *h = new QHBoxLayout(this);
+    m_listWidget = new QListWidget;
+    m_listWidget->setMouseTracking(true);
+    m_listWidget->setIconSize(QSize(72, 72));
+    m_listWidget->setFixedWidth(260);
+    h->addWidget(m_listWidget);
+    auto *right = new QVBoxLayout;
+    m_name = new QLabel;
+    m_name->setStyleSheet(QStringLiteral("color:#ff2bd6; font-weight:600;"));
+    m_preview = new QLabel;
+    m_preview->setFixedSize(720, 540);
+    m_preview->setAlignment(Qt::AlignCenter);
+    right->addWidget(m_name);
+    right->addWidget(m_preview, 1);
+    auto *bb = new QDialogButtonBox;
+    QPushButton *apply = bb->addButton(QStringLiteral("Apply"), QDialogButtonBox::AcceptRole);
+    bb->addButton(QDialogButtonBox::Close);
+    right->addWidget(bb);
+    h->addLayout(right);
+
+    const QImage thumbSrc = m_base.isNull() ? m_base : m_base.scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    auto addSection = [this](const QString &t) {
+        auto *it = new QListWidgetItem(t);
+        it->setFlags(Qt::NoItemFlags);
+        it->setForeground(QColor(0x8a, 0x8c, 0xff));
+        m_listWidget->addItem(it);
+        m_list.push_back({});   // keeps list rows and presets aligned
+    };
+    auto addPreset = [this, &thumbSrc](const Preset &p) {
+        auto *it = new QListWidgetItem(p.name);
+        if (!thumbSrc.isNull()) it->setIcon(QPixmap::fromImage(applyAdjust(thumbSrc, withPreset(m_current, p.adjust))));
+        m_listWidget->addItem(it);
+        m_list.push_back(p);
+    };
+    addSection(QStringLiteral("BUILT IN"));
+    for (const Preset &p : builtinPresets()) addPreset(p);
+    const QVector<Preset> mine = loadPresets();
+    if (!mine.isEmpty()) addSection(QStringLiteral("YOURS"));
+    for (const Preset &p : mine) addPreset(p);
+
+    connect(m_listWidget, &QListWidget::itemEntered, this, [this](QListWidgetItem *it) { hoverIndex(m_listWidget->row(it)); });
+    connect(m_listWidget, &QListWidget::currentRowChanged, this, &PresetBrowser::hoverIndex);
+    auto applyCurrent = [this] {
+        const int r = m_listWidget->currentRow();
+        if (r >= 0 && r < m_list.size() && !m_list[r].name.isEmpty()) Q_EMIT applied(m_list[r]);
+    };
+    connect(m_listWidget, &QListWidget::itemDoubleClicked, this, applyCurrent);
+    connect(apply, &QPushButton::clicked, this, applyCurrent);
+    connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    hoverIndex(-1);
+}
+
+void PresetBrowser::selectIndex(int i) { m_listWidget->setCurrentRow(i); hoverIndex(i); }
+
+void PresetBrowser::hoverIndex(int i) {
+    const bool valid = i >= 0 && i < m_list.size() && !m_list[i].name.isEmpty();
+    m_name->setText(valid ? m_list[i].name : QStringLiteral("Current settings (hover a preset to preview)"));
+    if (m_base.isNull()) { m_preview->setText(QStringLiteral("No preview")); return; }
+    const QImage img = applyAdjust(m_base, valid ? withPreset(m_current, m_list[i].adjust) : m_current);
+    m_preview->setPixmap(QPixmap::fromImage(img).scaled(m_preview->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
 
 // --- Develop panel ------------------------------------------------------------
@@ -357,7 +434,14 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
                 *save = button(QStringLiteral("Save preset…"));
     buttons->addWidget(reset, 0, 0);
     buttons->addWidget(save, 0, 1);
-    buttons->addWidget(imp, 1, 0, 1, 2);
+    QPushButton *browse = button(QStringLiteral("Presets…")), *sync = button(QStringLiteral("Sync…"));
+    browse->setToolTip(QStringLiteral("Browse presets with live previews"));
+    sync->setToolTip(QStringLiteral("Copy chosen settings from this photo to the selection (Ctrl+Shift+S)"));
+    buttons->addWidget(browse, 1, 0);
+    buttons->addWidget(sync, 1, 1);
+    buttons->addWidget(imp, 2, 0, 1, 2);
+    connect(browse, &QPushButton::clicked, this, &DevelopPanel::browsePresetsRequested);
+    connect(sync, &QPushButton::clicked, this, &DevelopPanel::syncRequested);
     v->addLayout(buttons);
     auto *hint = new QLabel(QStringLiteral("\\ before/after   Ctrl+Shift+C/V copy/paste\nCtrl+Z undo   Ctrl+Shift+E export"));
     hint->setStyleSheet(QStringLiteral("color:#6e708c; font-size:8pt;"));
@@ -405,9 +489,9 @@ void DevelopPanel::refreshMasks() {
 }
 
 void DevelopPanel::reloadPresets() {
-    m_presetList = loadPresets();
+    m_presetList = builtinPresets() + loadPresets();
     m_presets->clear();
-    m_presets->addItem(m_presetList.isEmpty() ? QStringLiteral("No presets yet") : QStringLiteral("Apply preset…"));
+    m_presets->addItem(QStringLiteral("Apply preset…"));
     for (const Preset &p : m_presetList) m_presets->addItem(p.name);
 }
 

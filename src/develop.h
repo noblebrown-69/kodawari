@@ -65,5 +65,10 @@ struct Preset {
 Preset importAcrPreset(const QString &xmpPath);
 Preset parseAcrPreset(const QString &xml, const QString &fallbackName);
 QString presetDir();
+// Starter looks for swim and intimate portrait work (built in, never written to disk).
+QVector<Preset> builtinPresets();
+// Sync: copies the chosen groups of `src` onto `dst`; other settings stay.
+enum SyncGroup { SyncLight = 1, SyncCurve = 2, SyncColour = 4, SyncPresence = 8, SyncCrop = 16, SyncMasks = 32, SyncAll = 63 };
+Adjust syncAdjust(Adjust dst, const Adjust &src, int groups);
 QVector<Preset> loadPresets();
 bool savePreset(const Preset &p);
