@@ -49,12 +49,14 @@ Brush masks (paint/erase, size, feather, flow, density, edge-aware auto mask, ov
 automatic or dragged source, mask warmth and saturation, up to 16 masks, and AI masks (subject, person, skin,
 background) from local U²-Net ONNX models on ONNX Runtime (CPU), fetched on first use.
 
+## Done in 0.6
+Click-to-select masks (MobileSAM), masks stored in original-image coordinates, WebP by content, blink and
+best-of-burst suggestions (never auto-rating), four portrait/beach presets, brush speed self-test.
+
 ## Still open
-- Eye-open / blink detection: skipped; no cheap method without a large face model.
-- An on-image curve editor (0.4's point curve lives in the develop panel).
-- Brush and gradient masks live in the cropped frame, so changing the crop afterwards shifts them (spots don't move).
+- An on-image curve editor (0.4's point curve lives in the develop panel); not cheap, deferred.
+- Blink hints work on thumbnails, so small faces in group shots are skipped.
 - AI masks run on the CPU; the RTX GPU is unused (the CUDA ONNX Runtime build is 245–450 MB).
-- A click-to-select SAM-style mask (MobileSAM, Apache-2.0, 28 MB encoder) would allow selecting any object.
 - Spot and brush edits on a multi-photo selection apply to every selected photo, as the sliders do.
 - A native TOML preset file format (built-in presets live in code; user presets are ACR `.xmp`).
 - TIFF compression (0.4 writes uncompressed baseline TIFF, about 6 bytes per pixel).

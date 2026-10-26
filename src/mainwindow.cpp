@@ -1667,6 +1667,7 @@ void MainWindow::updateStatus() {
 }
 
 bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
+    if (verb == "sidebar") { m_sidebar->setVisible(arg != "0"); return true; }
     if (verb == "dev") { editDevelop([arg](Adjust &a) { a = Adjust::parse(arg); }, true); return true; }
     if (verb == "preset") {
         for (const Preset &p : builtinPresets() + loadPresets()) if (p.name == arg) { applyPreset(p); return true; }

@@ -114,6 +114,21 @@ darktable read.
 ![ai-mask](docs/screenshots/ai-mask.png)
 ![heal](docs/screenshots/heal.png)
 
+## 0.6 additions
+- **Click to select** (+ AI → Click to select): click any object and a local MobileSAM encoder plus SAM decoder
+  turns it into a mask (first click on a photo ~0.3 s, later clicks 12–16 ms). Click again to move the point.
+- **Masks follow the photo**: brush and gradient masks are stored in original-image coordinates, so changing the
+  crop or straighten afterwards no longer shifts them (old catalogs are migrated).
+- **WebP read by content**: a WebP file saved with a `.jpg` name now opens (libwebp, optional at build time).
+- **Cull hints (suggestions only, never ratings)**: the Suggest box shows *Blinks (eyes closed)* or *Best of each
+  burst*. Blinks uses a small face detector (YuNet, MIT, 0.2 MB) and an open/closed-eye classifier (Apache-2.0,
+  46 KB) on the cached thumbnails, so faces narrower than ~40 px in the thumbnail are skipped. Best of burst picks
+  the sharpest frame with no blink. BLINK and BEST badges appear on the grid; nothing is rated or flagged for you.
+- New presets: Sun-kissed swim, Bright beach high-key, Window-light glow, Low-key portrait.
+- Self-test now checks brush speed: a 2,000-dab stroke at 2048 px takes ~0.12 s.
+
+![click-select](docs/screenshots/click-select.png)
+
 ## Performance (0.4.0, Aegis: 24 threads, release build)
 | Run | Files | Decoded | Thumbnail median / p95 | Loupe preview median / p95 | Peak RSS |
 |---|---|---|---|---|---|
