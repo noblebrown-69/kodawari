@@ -49,8 +49,7 @@ bool Catalog::migrate() {
     sqlite3_step(st);
     const int v = sqlite3_column_int(st, 0);
     sqlite3_finalize(st);
-    if (v >= 2) return true;
-    return exec("BEGIN;"
+    if (v < 2 && !exec("BEGIN;"
                 "ALTER TABLE photos ADD COLUMN taken INTEGER NOT NULL DEFAULT 0;"
                 "ALTER TABLE photos ADD COLUMN subsec INTEGER NOT NULL DEFAULT 0;"
                 "ALTER TABLE photos ADD COLUMN camera TEXT NOT NULL DEFAULT '';"
@@ -59,7 +58,21 @@ bool Catalog::migrate() {
                 "ALTER TABLE photos ADD COLUMN develop TEXT NOT NULL DEFAULT '';"
                 "ALTER TABLE photos ADD COLUMN exif_done INTEGER NOT NULL DEFAULT 0;"
                 "PRAGMA user_version = 2;"
-                "COMMIT;");
+                "COMMIT;")) return false;
+    // v3 (0.3): image analysis, lens, collections, settings. exif_done is reset so lens gets read.
+    if (v < 3 && !exec("BEGIN;"
+                "ALTER TABLE photos ADD COLUMN phash INTEGER NOT NULL DEFAULT 0;"
+                "ALTER TABLE photos ADD COLUMN sharp REAL NOT NULL DEFAULT -1;"
+                "ALTER TABLE photos ADD COLUMN focusx REAL NOT NULL DEFAULT 0.5;"
+                "ALTER TABLE photos ADD COLUMN focusy REAL NOT NULL DEFAULT 0.5;"
+                "ALTER TABLE photos ADD COLUMN lens TEXT NOT NULL DEFAULT '';"
+                "UPDATE photos SET exif_done = 0;"
+                "CREATE TABLE IF NOT EXISTS collections(id INTEGER PRIMARY KEY, name TEXT NOT NULL, smart TEXT NOT NULL DEFAULT '');"
+                "CREATE TABLE IF NOT EXISTS collection_items(cid INTEGER NOT NULL, pid INTEGER NOT NULL, PRIMARY KEY(cid, pid));"
+                "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                "PRAGMA user_version = 3;"
+                "COMMIT;")) return false;
+    return true;
 }
 
 QVector<Photo> Catalog::importFolder(const QString &dirPath) {
@@ -70,9 +83,9 @@ QVector<Photo> Catalog::importFolder(const QString &dirPath) {
         known.insert(p.path);
     sqlite3_stmt *ins = nullptr;
     sqlite3_prepare_v2(m_db,
-        "INSERT INTO photos(path,folder,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,exif_done)"
-        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1)"
-        " ON CONFLICT(path) DO UPDATE SET taken=?7, subsec=?8, camera=?9, exposure=?10, exif_done=1",
+        "INSERT INTO photos(path,folder,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,lens,exif_done)"
+        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1)"
+        " ON CONFLICT(path) DO UPDATE SET taken=?7, subsec=?8, camera=?9, exposure=?10, lens=?13, exif_done=1",
         -1, &ins, nullptr);
     exec("BEGIN");
     QDirIterator it(root, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
@@ -98,6 +111,8 @@ QVector<Photo> Catalog::importFolder(const QString &dirPath) {
         sqlite3_bind_text(ins, 10, expo.constData(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(ins, 11, kw.constData(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(ins, 12, dev.constData(), -1, SQLITE_TRANSIENT);
+        const QByteArray lens = e.lens.toUtf8();
+        sqlite3_bind_text(ins, 13, lens.constData(), -1, SQLITE_TRANSIENT);
         sqlite3_step(ins);
         sqlite3_reset(ins);
     }
@@ -111,7 +126,7 @@ QVector<Photo> Catalog::all() const { return query("ORDER BY path", {}); }
 QVector<Photo> Catalog::query(const QString &where, const QString &arg) const {
     QVector<Photo> out;
     sqlite3_stmt *st = nullptr;
-    const QByteArray sql = ("SELECT id,path,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop FROM photos " + where).toUtf8();
+    const QByteArray sql = ("SELECT id,path,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,lens,phash,sharp,focusx,focusy FROM photos " + where).toUtf8();
     if (sqlite3_prepare_v2(m_db, sql.constData(), -1, &st, nullptr) != SQLITE_OK) return out;
     const QByteArray a = arg.toUtf8();
     if (!arg.isEmpty()) sqlite3_bind_text(st, 1, a.constData(), -1, SQLITE_TRANSIENT);
@@ -130,6 +145,11 @@ QVector<Photo> Catalog::query(const QString &where, const QString &arg) const {
         p.exposure = text(9);
         p.keywords = text(10).split(',', Qt::SkipEmptyParts);
         p.develop = text(11);
+        p.lens = text(12);
+        p.phash = quint64(sqlite3_column_int64(st, 13));
+        p.sharp = float(sqlite3_column_double(st, 14));
+        p.focusX = float(sqlite3_column_double(st, 15));
+        p.focusY = float(sqlite3_column_double(st, 16));
         out.push_back(p);
     }
     sqlite3_finalize(st);
@@ -149,4 +169,90 @@ bool Catalog::update(const Photo &p) {
     const bool ok = sqlite3_step(st) == SQLITE_DONE;
     sqlite3_finalize(st);
     return ok;
+}
+
+bool Catalog::setAnalysis(qint64 id, quint64 phash, float sharp, float fx, float fy) {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(m_db, "UPDATE photos SET phash=?,sharp=?,focusx=?,focusy=? WHERE id=?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, qint64(phash));
+    sqlite3_bind_double(st, 2, double(sharp));
+    sqlite3_bind_double(st, 3, double(fx));
+    sqlite3_bind_double(st, 4, double(fy));
+    sqlite3_bind_int64(st, 5, id);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+QVector<Catalog::Collection> Catalog::collections() const {
+    QVector<Collection> out;
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(m_db, "SELECT id,name,smart FROM collections ORDER BY name", -1, &st, nullptr);
+    while (sqlite3_step(st) == SQLITE_ROW)
+        out.push_back({sqlite3_column_int64(st, 0), QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(st, 1))),
+                       QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(st, 2)))});
+    sqlite3_finalize(st);
+    return out;
+}
+
+qint64 Catalog::addCollection(const QString &name, const QString &smart) {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(m_db, "INSERT INTO collections(name,smart) VALUES(?,?)", -1, &st, nullptr);
+    const QByteArray n = name.toUtf8(), q = smart.toUtf8();
+    sqlite3_bind_text(st, 1, n.constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, q.constData(), -1, SQLITE_TRANSIENT);
+    const bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok ? sqlite3_last_insert_rowid(m_db) : 0;
+}
+
+bool Catalog::removeCollection(qint64 id) {
+    sqlite3_stmt *st = nullptr;
+    bool ok = true;
+    for (const char *sql : {"DELETE FROM collection_items WHERE cid=?", "DELETE FROM collections WHERE id=?"}) {
+        sqlite3_prepare_v2(m_db, sql, -1, &st, nullptr);
+        sqlite3_bind_int64(st, 1, id);
+        ok = sqlite3_step(st) == SQLITE_DONE && ok;
+        sqlite3_finalize(st);
+    }
+    return ok;
+}
+
+bool Catalog::addToCollection(qint64 cid, const QVector<qint64> &ids) {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(m_db, "INSERT OR IGNORE INTO collection_items(cid,pid) VALUES(?,?)", -1, &st, nullptr);
+    bool ok = exec("BEGIN");
+    for (qint64 id : ids) {
+        sqlite3_bind_int64(st, 1, cid);
+        sqlite3_bind_int64(st, 2, id);
+        ok = sqlite3_step(st) == SQLITE_DONE && ok;
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    return exec("COMMIT") && ok;
+}
+
+QVector<Photo> Catalog::collectionPhotos(qint64 cid) const {
+    return query("WHERE id IN (SELECT pid FROM collection_items WHERE cid = CAST(?1 AS INTEGER)) ORDER BY path", QString::number(cid));
+}
+
+QString Catalog::setting(const QString &key, const QString &def) const {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(m_db, "SELECT value FROM settings WHERE key=?", -1, &st, nullptr);
+    const QByteArray k = key.toUtf8();
+    sqlite3_bind_text(st, 1, k.constData(), -1, SQLITE_TRANSIENT);
+    QString v = def;
+    if (sqlite3_step(st) == SQLITE_ROW) v = QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(st, 0)));
+    sqlite3_finalize(st);
+    return v;
+}
+
+void Catalog::setSetting(const QString &key, const QString &value) {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(m_db, "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", -1, &st, nullptr);
+    const QByteArray k = key.toUtf8(), v = value.toUtf8();
+    sqlite3_bind_text(st, 1, k.constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, v.constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
 }

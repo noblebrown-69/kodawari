@@ -8,5 +8,6 @@ struct ExifInfo {
     int subsec = 0;        // hundredths, for burst ordering
     QString camera;        // "Canon EOS R5"
     QString exposure;      // "1/250 s  f/2.8  ISO 100  85 mm"
+    QString lens;          // "RF24-70mm F2.8 L IS USM"
 };
 ExifInfo readExif(const QString &path);

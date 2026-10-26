@@ -61,6 +61,7 @@ static void readIfd(const Tiff &t, quint32 ifd, ExifInfo &e, double &sh, double 
         case 0x829D: ap = t.rational(val); break;
         case 0x8827: iso = int(type == 3 ? t.u16(en + 8) : val); break;
         case 0x920A: fl = t.rational(val); break;
+        case 0xA434: e.lens = QString::fromLatin1(ascii()).trimmed(); break;
         default: break;
         }
     }
@@ -105,5 +106,7 @@ ExifInfo readExif(const QString &path) {
     const QDateTime local = QDateTime::fromSecsSinceEpoch(o.timestamp);
     e.taken = QDateTime(local.date(), local.time(), Qt::UTC).toSecsSinceEpoch();
     e.exposure = formatExposure(o.shutter, o.aperture, int(o.iso_speed), o.focal_len);
+    e.lens = QString::fromLatin1(raw->imgdata.lens.Lens).trimmed();
+    if (e.lens.isEmpty()) e.lens = QString::fromLatin1(raw->imgdata.lens.makernotes.Lens).trimmed();
     return e;
 }

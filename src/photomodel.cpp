@@ -1,4 +1,7 @@
 #include "photomodel.h"
+#include "analysis.h"
+#include <QDir>
+#include <QSet>
 #include "theme.h"
 #include "thumbcache.h"
 #include <QFileInfo>
@@ -21,9 +24,48 @@ PhotoModel::PhotoModel(ThumbCache *thumbs, QObject *parent) : QAbstractListModel
     connect(m_thumbs, &ThumbCache::ready, this, &PhotoModel::onThumb);
 }
 
+QVector<Photo> PhotoModel::pairRawJpeg(QVector<Photo> photos) {
+    auto key = [](const Photo &p) { const QFileInfo fi(p.path); return (fi.path() + '/' + fi.completeBaseName()).toLower(); };
+    QHash<QString, int> rawAt;
+    for (int i = 0; i < photos.size(); ++i)
+        if (isRawSuffix(QFileInfo(photos[i].path).suffix())) rawAt.insert(key(photos[i]), i);
+    QVector<Photo> out;
+    out.reserve(photos.size());
+    QSet<int> merged;
+    for (int i = 0; i < photos.size(); ++i) {
+        const QString suf = QFileInfo(photos[i].path).suffix().toLower();
+        if (suf != "jpg" && suf != "jpeg") continue;
+        const auto r = rawAt.constFind(key(photos[i]));
+        if (r == rawAt.constEnd() || photos[*r].pairId) continue;
+        photos[*r].pairId = photos[i].id;
+        photos[*r].pairPath = photos[i].path;
+        merged.insert(i);
+    }
+    for (int i = 0; i < photos.size(); ++i)
+        if (!merged.contains(i)) out << photos[i];
+    return out;
+}
+
+QStringList PhotoModel::keywords() const {
+    QSet<QString> s;
+    for (const Photo &p : m_photos) for (const QString &k : p.keywords) s.insert(k);
+    QStringList l(s.begin(), s.end());
+    l.sort(Qt::CaseInsensitive);
+    return l;
+}
+
+QStringList PhotoModel::cameras() const {
+    QSet<QString> s;
+    for (const Photo &p : m_photos) if (!p.camera.isEmpty()) s.insert(p.camera);
+    QStringList l(s.begin(), s.end());
+    l.sort();
+    return l;
+}
+
 void PhotoModel::setPhotos(QVector<Photo> photos) {
     beginResetModel();
-    m_photos = std::move(photos);
+    m_pix.clear();
+    m_photos = pairRawJpeg(std::move(photos));
     // Capture-time order (Lightroom's default); untimed files keep path order.
     std::stable_sort(m_photos.begin(), m_photos.end(), [](const Photo &a, const Photo &b) {
         if (!a.taken || !b.taken) return a.path < b.path;
@@ -91,7 +133,10 @@ QVariant PhotoModel::data(const QModelIndex &index, int role) const {
 void PhotoModel::onThumb(qint64 id, const QImage &img) {
     const auto row = m_rowOf.constFind(id);
     if (row == m_rowOf.constEnd()) return;
-    m_pix.insert(id, img.isNull() ? QPixmap(1, 1) : QPixmap::fromImage(img));
+    // Grid cells are ~230 px; keep 320 px pixmaps so a 1,000-photo shoot stays ~250 MB.
+    m_pix.insert(id, img.isNull() ? QPixmap(1, 1)
+                                  : QPixmap::fromImage(img.width() > 320 || img.height() > 320
+                                                           ? img.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation) : img));
     const QModelIndex i = index(*row);
     Q_EMIT dataChanged(i, i, {ThumbRole});
 }
@@ -111,12 +156,28 @@ bool PhotoFilter::filterAcceptsRow(int row, const QModelIndex &parent) const {
         const auto *m = static_cast<const PhotoModel *>(sourceModel());
         if (m->stackIndex(row) != 0) return false;
     }
+    if (!m_keyword.isEmpty() && !p.keywords.contains(m_keyword)) return false;
+    if (!m_camera.isEmpty() && p.camera != m_camera) return false;
+    if (m_sharp > 0 && p.sharp < float(m_sharp)) return false;
+    if (m_sharp < 0 && (p.sharp < 0 || p.sharp >= float(-m_sharp))) return false;
+    if (m_similar && (!p.phash || hammingDistance(p.phash, m_hash) > kSimilarBits)) return false;
     if (!m_search.isEmpty()) {
-        const QString hay = QFileInfo(p.path).fileName() + ' ' + p.keywords.join(' ') + ' ' + p.camera;
+        const QString hay = QFileInfo(p.path).fileName() + ' ' + p.keywords.join(' ') + ' ' + p.camera + ' ' + p.lens;
         for (const QString &w : m_search.split(' ', Qt::SkipEmptyParts))
             if (!hay.contains(w, Qt::CaseInsensitive)) return false;
     }
     return true;
+}
+
+bool PhotoFilter::lessThan(const QModelIndex &a, const QModelIndex &b) const {
+    const Photo pa = a.data(PhotoModel::PhotoRole).value<Photo>(), pb = b.data(PhotoModel::PhotoRole).value<Photo>();
+    switch (m_sort) {
+    case ByName: return QFileInfo(pa.path).fileName().compare(QFileInfo(pb.path).fileName(), Qt::CaseInsensitive) < 0;
+    case ByRating: if (pa.rating != pb.rating) return pa.rating > pb.rating; break;
+    case BySharpness: if (pa.sharp != pb.sharp) return pa.sharp > pb.sharp; break;
+    default: break;
+    }
+    return a.row() < b.row();   // capture-time order from the source
 }
 
 void PhotoDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const {
@@ -180,6 +241,24 @@ void PhotoDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QM
         p->setPen(theme::kCyan);
         p->drawText(b, Qt::AlignCenter, t);
         p->restore();
+    }
+    // RAW+JPEG pair and soft-focus badges, bottom-left.
+    {
+        int x = imgArea.left();
+        auto badge = [&](const QString &t, const QColor &c) {
+            p->save();
+            QFont f = p->font(); f.setPointSizeF(f.pointSizeF() * 0.75); f.setBold(true); p->setFont(f);
+            const int w = p->fontMetrics().horizontalAdvance(t) + 10;
+            const QRect b(x, imgArea.bottom() - 18, w, 18);
+            QPainterPath c2; c2.addRoundedRect(b, 4, 4);
+            p->fillPath(c2, QColor(0, 0, 0, 170));
+            p->setPen(c);
+            p->drawText(b, Qt::AlignCenter, t);
+            p->restore();
+            x += w + 4;
+        };
+        if (ph.pairId) badge(QStringLiteral("RAW+JPG"), theme::kText);
+        if (ph.sharp >= 0 && ph.sharp < 40) badge(QStringLiteral("SOFT"), theme::kAmber);
     }
     if (!m_compact) {
         const QRect foot(cell.left() + 8, cell.bottom() - footer + 2, cell.width() - 16, footer - 4);

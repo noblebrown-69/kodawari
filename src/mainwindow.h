@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QList>
 #include <QMainWindow>
+#include <atomic>
 #include <functional>
 
 class Catalog;
@@ -14,6 +15,12 @@ class PhotoFilter;
 class PhotoModel;
 class QAction;
 class QComboBox;
+class QDockWidget;
+class QFileSystemModel;
+class QFileSystemWatcher;
+class QListWidget;
+class QMenu;
+class QTreeView;
 class QLabel;
 class QLineEdit;
 class QListView;
@@ -30,6 +37,7 @@ public:
     void importFolder(const QString &dir);
     void showView(View v);
     int visibleCount() const;
+    QString debugState() const;   // for --script checks
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
@@ -62,6 +70,20 @@ private:
     void exportDialog();
     void preferences();
     void sidecarsBeside();
+    void buildSidebar();
+    void refreshSidebar();
+    void refreshFilterChoices();
+    void setPhotos(const QVector<Photo> &photos);
+    void rescanFolder();
+    static QStringList photoFilesIn(const QString &dir);
+    void startAnalysis();
+    void findSimilar();
+    void openCollection(qint64 id);
+    QString filterState() const;
+    void applyFilterState(const QString &state);
+    void saveSmartAlbum();
+    void addToCollection(qint64 cid);
+    void contextMenu(const QPoint &globalPos);
 
     Catalog &m_catalog;
     ThumbCache &m_thumbs;
@@ -75,7 +97,19 @@ private:
     ImageView *m_compareB;
     SurveyView *m_survey;
     DevelopPanel *m_develop;
-    QComboBox *m_flagBox, *m_ratingBox, *m_labelBox;
+    QComboBox *m_flagBox, *m_ratingBox, *m_labelBox, *m_keywordBox, *m_cameraBox, *m_sharpBox, *m_sortBox;
+    QAction *m_similar = nullptr;
+    QMenu *m_recentMenu = nullptr;
+    QListWidget *m_recentList = nullptr, *m_collectionList = nullptr;
+    QTreeView *m_tree = nullptr;
+    QFileSystemModel *m_fs = nullptr;
+    QDockWidget *m_sidebar = nullptr;
+    QFileSystemWatcher *m_watcher = nullptr;
+    QTimer *m_rescan = nullptr;
+    QString m_folder;
+    QStringList m_folderFiles;
+    qint64 m_collection = 0;
+    std::atomic<int> m_analysisGen{0};
     QLineEdit *m_search;
     QAction *m_autoAdvance = nullptr;
     QAction *m_stacks = nullptr;

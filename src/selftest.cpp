@@ -1,6 +1,9 @@
 #include "selftest.h"
 #include "catalog.h"
+#include "analysis.h"
 #include "develop.h"
+#include "exif.h"
+#include "imageview.h"
 #include "exporter.h"
 #include "imageio.h"
 #include "photomodel.h"
@@ -229,6 +232,81 @@ int runSelfTest(const QString &samplesDir) {
         check(sf.rowCount() == 1, "search by name");
     }
 
+    // 0.3 culling: caption fitting, analysis, pairing, filters, sort, collections.
+    {
+        QFont font; font.setPixelSize(13);
+        const QFontMetrics fm(font);
+        const QString cap = QStringLiteral("a_very_long_file_name_from_a_card_0001.CR3   ·   Canon EOS R5   ·   1/250 s  f/2.8  ISO 100");
+        const QString fit = fitCaption(fm, cap, 260);
+        check(fm.horizontalAdvance(fit) <= 260 && fit.startsWith("a_very"), "loupe caption fits its width (drops fields, then elides)");
+        check(fitCaption(fm, cap, 4000) == cap, "caption untouched when it fits");
+
+        QImage sharpImg(400, 300, QImage::Format_RGB32);
+        for (int y = 0; y < 300; ++y) for (int x = 0; x < 400; ++x)
+            sharpImg.setPixel(x, y, ((x / 4 + y / 4) % 2) ? qRgb(230, 230, 230) : qRgb(20, 20, 20));
+        QImage soft = sharpImg.scaled(25, 19, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).scaled(400, 300, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const Analysis as = analyze(sharpImg), ab = analyze(soft);
+        check(as.sharp > 60 && ab.sharp < 40 && as.sharp > ab.sharp + 25,
+              QStringLiteral("sharpness score separates crisp (%1) from blurred (%2)").arg(as.sharp, 0, 'f', 0).arg(ab.sharp, 0, 'f', 0));
+        // Focus point: crisp detail only in the top-right corner.
+        QImage spot(500, 500, QImage::Format_RGB32); spot.fill(qRgb(120, 120, 120));
+        for (int y = 0; y < 100; ++y) for (int x = 400; x < 500; ++x) if ((x + y) % 2) spot.setPixel(x, y, qRgb(255, 255, 255));
+        const Analysis af = analyze(spot);
+        check(af.focusX > 0.75f && af.focusY < 0.25f, "zoom-to-focus finds the sharpest region");
+        QImage photoA(300, 200, QImage::Format_RGB32);
+        for (int y = 0; y < 200; ++y) for (int x = 0; x < 300; ++x) photoA.setPixel(x, y, qRgb(x * 255 / 300, y * 255 / 200, (x * y) % 255));
+        QImage photoB = photoA.scaled(240, 160, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        { QPainter pa(&photoB); pa.fillRect(0, 0, 240, 160, QColor(255, 255, 255, 25)); }
+        QImage other = photoA.mirrored(true, false);
+        const quint64 ha = analyze(photoA).dhash, hb = analyze(photoB).dhash, ho = analyze(other).dhash;
+        check(hammingDistance(ha, hb) <= kSimilarBits && hammingDistance(ha, ho) > kSimilarBits,
+              QStringLiteral("dHash: near-duplicate %1 bits, different %2 bits").arg(hammingDistance(ha, hb)).arg(hammingDistance(ha, ho)));
+
+        // RAW+JPEG pairing.
+        QVector<Photo> pairIn;
+        auto mk = [](qint64 id, const QString &path) { Photo q; q.id = id; q.path = path; return q; };
+        pairIn << mk(1, "/s/IMG_1.CR3") << mk(2, "/s/IMG_1.JPG") << mk(3, "/s/IMG_2.JPG") << mk(4, "/t/IMG_1.jpg");
+        const QVector<Photo> paired = PhotoModel::pairRawJpeg(pairIn);
+        check(paired.size() == 3 && paired[0].pairId == 2 && paired[0].pairPath == "/s/IMG_1.JPG", "RAW+JPEG pairs collapse to one frame");
+
+        // Filters: keyword, camera, sharpness, similar; sort.
+        QVector<Photo> fv2;
+        for (int i = 0; i < 4; ++i) {
+            Photo q = mk(10 + i, QString("/f/%1.jpg").arg(QChar('d' - i)));
+            q.camera = i < 2 ? "Canon" : "Galaxy"; q.keywords = i == 1 ? QStringList{"beach"} : QStringList{};
+            q.sharp = float(i * 30); q.phash = i == 3 ? ~quint64(0) : 0xF0F0; q.rating = i;
+            fv2 << q;
+        }
+        PhotoModel mf(&tc); mf.setPhotos(fv2);
+        PhotoFilter f2; f2.setSourceModel(&mf);
+        f2.setKeyword("beach"); check(f2.rowCount() == 1, "filter by keyword"); f2.setKeyword({});
+        f2.setCamera("Galaxy"); check(f2.rowCount() == 2, "filter by camera"); f2.setCamera({});
+        f2.setSharpness(40); check(f2.rowCount() == 2, "filter sharp >= 40");
+        f2.setSharpness(-40); check(f2.rowCount() == 2, "filter soft < 40"); f2.setSharpness(0);
+        f2.setSimilarTo(true, 0xF0F1); check(f2.rowCount() == 3, "find similar by hash"); f2.setSimilarTo(false);
+        f2.setSortMode(PhotoFilter::ByName);
+        check(f2.index(0, 0).data().toString() == "a.jpg", "sort by name");
+        f2.setSortMode(PhotoFilter::BySharpness);
+        check(f2.index(0, 0).data(PhotoModel::PhotoRole).value<Photo>().sharp == 90, "sort by sharpness");
+
+        // Catalog v3: analysis, collections, smart albums, settings.
+        Catalog c3;
+        check(c3.open(tmp.filePath("c3.db")), "catalog v3 opens");
+        const QVector<Photo> cp = c3.importFolder(photos);
+        check(c3.setAnalysis(cp[0].id, 0xABCDEF0123456789ULL, 55.5f, 0.2f, 0.8f), "store analysis");
+        Photo back3 = c3.all().first();
+        check(back3.phash == 0xABCDEF0123456789ULL && qAbs(back3.sharp - 55.5f) < 0.01f && qAbs(back3.focusY - 0.8f) < 0.01f, "analysis persists (64-bit hash intact)");
+        const qint64 cid = c3.addCollection("Selects");
+        c3.addToCollection(cid, {cp[0].id, cp[1].id, cp[0].id});
+        check(c3.collectionPhotos(cid).size() == 2, "static collection holds photos once");
+        c3.addCollection("Five stars", "rating=5");
+        check(c3.collections().size() == 2 && c3.collections()[0].smart == "rating=5", "smart album stored");
+        c3.removeCollection(cid);
+        check(c3.collections().size() == 1 && c3.collectionPhotos(cid).isEmpty(), "collection removed");
+        c3.setSetting("k", "v1"); c3.setSetting("k", "v2");
+        check(c3.setting("k") == "v2" && c3.setting("missing", "d") == "d", "catalog settings");
+    }
+
     // Real RAW files, when samples are present.
     int raws = 0;
     if (!samplesDir.isEmpty() && QDir(samplesDir).exists()) {
@@ -239,6 +317,8 @@ int runSelfTest(const QString &samplesDir) {
             ++raws;
             t.restart();
             const imageio::Preview rp = imageio::loadPreview(path, 0);
+            const ExifInfo ex = readExif(path);
+            check(!ex.camera.isEmpty() && ex.taken > 0, QStringLiteral("EXIF %1: %2, lens '%3'").arg(QFileInfo(path).suffix(), ex.camera, ex.lens));
             check(!rp.image.isNull(), QStringLiteral("RAW preview %1: %2x%3 of %4x%5 in %6 ms")
                       .arg(QFileInfo(path).fileName()).arg(rp.image.width()).arg(rp.image.height())
                       .arg(rp.fullSize.width()).arg(rp.fullSize.height()).arg(t.elapsed()));

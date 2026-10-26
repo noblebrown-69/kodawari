@@ -3,6 +3,15 @@
 #include <QMouseEvent>
 #include <QPainter>
 
+QString fitCaption(const QFontMetrics &fm, const QString &caption, int width) {
+    const QString sep = QStringLiteral("   ·   ");
+    QStringList parts = caption.split(sep);
+    while (parts.size() > 1 && fm.horizontalAdvance(parts.join(sep)) > width) parts.removeLast();
+    QString s = parts.join(sep);
+    if (fm.horizontalAdvance(s) > width) s = fm.elidedText(s, Qt::ElideMiddle, qMax(width, 20));
+    return s;
+}
+
 ImageView::ImageView(QWidget *parent) : QWidget(parent) {
     setFocusPolicy(Qt::NoFocus);
     setMinimumSize(200, 150);
@@ -45,6 +54,15 @@ void ImageView::toggleZoom(QPointF at) {
     update();
 }
 
+void ImageView::zoomToNormalized(QPointF c) {
+    if (m_img.isNull()) return;
+    m_zoomed = true;
+    m_center = QPointF(qBound(0.0, c.x(), 1.0), qBound(0.0, c.y(), 1.0));
+    if (needsFull()) Q_EMIT fullResolutionWanted();
+    setCursor(Qt::OpenHandCursor);
+    update();
+}
+
 void ImageView::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.fillRect(rect(), theme::kBg);
@@ -70,8 +88,16 @@ void ImageView::paintEvent(QPaintEvent *) {
         }
     }
     if (!m_caption.isEmpty()) {
+        // A dark pill keeps the caption readable over bright skies and skin.
+        const QFontMetrics fm(font());
+        const QString text = fitCaption(fm, m_caption, width() - 40);
+        const QRect box(8, 6, fm.horizontalAdvance(text) + 16, fm.height() + 8);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(10, 10, 18, 190));
+        p.drawRoundedRect(box, 6, 6);
         p.setPen(theme::kText);
-        p.drawText(rect().adjusted(12, 8, -12, -8), Qt::AlignLeft | Qt::AlignTop, m_caption);
+        p.drawText(box.adjusted(8, 0, -8, 0), Qt::AlignLeft | Qt::AlignVCenter, text);
     }
 }
 

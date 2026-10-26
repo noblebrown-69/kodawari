@@ -9,6 +9,8 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QKeyEvent>
+#include <QKeySequence>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QThreadPool>
@@ -37,9 +39,10 @@ int main(int argc, char **argv) {
     QCommandLineOption bench("bench", "Read-only timing over the given folders; prints numbers only.");
     QCommandLineOption sidecars("sidecars", "XMP sidecars: subfolder (default, <folder>/.kodawari/), beside, off, or mirror:<dir>.", "mode");
     QCommandLineOption exportOpt("export", "Export picks of <folder> with profile Web, Client, Instagram or Proof, then exit.", "profile");
+    QCommandLineOption scriptOpt("script", "Drive the UI: space-separated keys (e.g. E Right Ctrl+Z), wait:MS, shot:PNG, dump, quit.", "steps");
     QCommandLineOption besideOpt("sidecars-beside", "Copy sidecars of <folder> next to the photos (Lightroom), then exit.");
     QCommandLineOption outOpt("out", "Folder for --export.", "dir");
-    cli.addOptions({bench, selfTest, samples, makeSamplesOpt, catalogOpt, screenshot, view, icon, sidecars, exportOpt, outOpt, besideOpt});
+    cli.addOptions({bench, selfTest, samples, makeSamplesOpt, catalogOpt, screenshot, view, icon, sidecars, exportOpt, outOpt, besideOpt, scriptOpt});
     cli.addPositionalArgument("folder", "Folder to import (files are never moved).");
     cli.process(app);
 
@@ -101,6 +104,26 @@ int main(int argc, char **argv) {
     w.showView(v == "loupe" ? MainWindow::Loupe : v == "compare" ? MainWindow::Compare : v == "survey" ? MainWindow::Survey : MainWindow::Grid);
     w.show();
 
+    if (cli.isSet(scriptOpt)) {
+        auto *steps = new QStringList(cli.value(scriptOpt).split(' ', Qt::SkipEmptyParts));
+        auto *timer = new QTimer(&app);
+        QObject::connect(timer, &QTimer::timeout, &app, [&w, steps, timer] {
+            if (steps->isEmpty()) { QApplication::quit(); return; }
+            const QString t = steps->takeFirst();
+            if (t.startsWith("wait:")) { timer->setInterval(t.mid(5).toInt()); return; }
+            timer->setInterval(150);
+            if (t.startsWith("shot:")) { w.grab().save(t.mid(5)); return; }
+            if (t == "dump") { std::printf("%s\n", w.debugState().toUtf8().constData()); std::fflush(stdout); return; }
+            if (t == "quit") { QApplication::quit(); return; }
+            const QKeySequence ks(t == "Space" ? QStringLiteral("Space") : t);
+            if (ks.isEmpty()) { std::printf("bad step %s\n", t.toUtf8().constData()); return; }
+            const QKeyCombination kc = ks[0];
+            QKeyEvent press(QEvent::KeyPress, kc.key(), kc.keyboardModifiers());
+            QWidget *target = QApplication::focusWidget() ? QApplication::focusWidget() : &w;
+            QApplication::sendEvent(target, &press);
+        });
+        timer->start(1500);
+    }
     if (cli.isSet(screenshot)) {
         const QString out = cli.value(screenshot);
         auto *timer = new QTimer(&app);

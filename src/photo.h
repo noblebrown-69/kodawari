@@ -21,6 +21,13 @@ struct Photo {
     QString exposure;
     QStringList keywords;
     QString develop;      // serialised Adjust, empty = as shot
+    QString lens;
+    // Cheap image analysis from the thumbnail (see analysis.h); sharp < 0 = not yet.
+    quint64 phash = 0;
+    float sharp = -1, focusX = 0.5f, focusY = 0.5f;
+    // RAW+JPEG pairs are one frame: the RAW row carries its JPEG twin (not persisted).
+    qint64 pairId = 0;
+    QString pairPath;
 };
 Q_DECLARE_METATYPE(Photo)
 

@@ -18,6 +18,9 @@ public:
     const Photo &photo(int row) const { return m_photos[row]; }
     int rowOfId(qint64 id) const { return m_rowOf.value(id, -1); }
     void setPhoto(int row, const Photo &p);
+    QVector<Photo> photos() const { return m_photos; }
+    QStringList keywords() const;   // all keywords in use, sorted
+    QStringList cameras() const;
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
     QPixmap thumb(int row) const;
@@ -29,6 +32,10 @@ private:
     void computeStacks();
     QVector<int> m_stackIndex, m_stackSize, m_stackStart;
     void onThumb(qint64 id, const QImage &img);
+public:
+    // RAW+JPEG twins (same folder and base name) collapse into the RAW row.
+    static QVector<Photo> pairRawJpeg(QVector<Photo> photos);
+private:
     ThumbCache *m_thumbs;
     QVector<Photo> m_photos;
     QHash<qint64, int> m_rowOf;
@@ -46,11 +53,24 @@ public:
     void setLabel(int l) { m_label = l; invalidateFilter(); }
     void setSearch(const QString &s) { m_search = s.trimmed(); invalidateFilter(); }
     void setCollapseStacks(bool on) { m_collapse = on; invalidateFilter(); }
+    void setKeyword(const QString &k) { m_keyword = k; invalidateFilter(); }
+    void setCamera(const QString &c) { m_camera = c; invalidateFilter(); }
+    // Sharpness: 0 any, >0 minimum score, <0 only frames softer than -value.
+    void setSharpness(int s) { m_sharp = s; invalidateFilter(); }
+    void setSimilarTo(bool on, quint64 hash = 0) { m_similar = on; m_hash = hash; invalidateFilter(); }
+    bool similarActive() const { return m_similar; }
+    enum SortMode { ByTime, ByName, ByRating, BySharpness };
+    void setSortMode(int m) { m_sort = m; invalidate(); sort(0); }
     bool collapseStacks() const { return m_collapse; }
     void refilter() { invalidateFilter(); }
 protected:
     bool filterAcceptsRow(int row, const QModelIndex &parent) const override;
+    bool lessThan(const QModelIndex &a, const QModelIndex &b) const override;
 private:
+    QString m_keyword, m_camera;
+    int m_sharp = 0, m_sort = ByTime;
+    bool m_similar = false;
+    quint64 m_hash = 0;
     int m_flag = AllFlags, m_minRating = 0, m_label = 0;
     QString m_search;
     bool m_collapse = false;

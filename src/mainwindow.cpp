@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "catalog.h"
 #include "exporter.h"
+#include "analysis.h"
 #include "imageview.h"
 #include "panels.h"
 #include "photomodel.h"
@@ -11,6 +12,15 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
+#include <QDockWidget>
+#include <QElapsedTimer>
+#include <QFileSystemModel>
+#include <QFileSystemWatcher>
+#include <QListWidget>
+#include <QMenu>
+#include <QSignalBlocker>
+#include <QToolButton>
+#include <QTreeView>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -86,7 +96,22 @@ MainWindow::MainWindow(Catalog &catalog, ThumbCache &thumbs)
     });
 
     connect(m_grid->selectionModel(), &QItemSelectionModel::currentChanged, this, &MainWindow::onCurrentChanged);
+    connect(m_grid->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] { updateStatus(); });
+    m_grid->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_grid, &QListView::customContextMenuRequested, this, [this](const QPoint &pos) {
+        const QModelIndex i = m_grid->indexAt(pos);
+        if (i.isValid() && !m_grid->selectionModel()->isSelected(i)) setCurrentProxyRow(i.row());
+        contextMenu(m_grid->viewport()->mapToGlobal(pos));
+    });
+    // Watch folder: new files (tethering, card copy in progress) appear on their own.
+    m_watcher = new QFileSystemWatcher(this);
+    m_rescan = new QTimer(this);
+    m_rescan->setSingleShot(true);
+    m_rescan->setInterval(1500);
+    connect(m_watcher, &QFileSystemWatcher::directoryChanged, m_rescan, qOverload<>(&QTimer::start));
+    connect(m_rescan, &QTimer::timeout, this, &MainWindow::rescanFolder);
     buildToolbar();
+    buildSidebar();
     m_status = new QLabel;
     statusBar()->addWidget(m_status, 1);
     qApp->installEventFilter(this);
@@ -159,15 +184,23 @@ QWidget *MainWindow::buildCompare() {
 
 void MainWindow::buildToolbar() {
     auto *tb = addToolBar(QStringLiteral("Library"));
+    tb->setObjectName("library");
     tb->setMovable(false);
     tb->setFocusPolicy(Qt::NoFocus);
     auto *mark = new QLabel(QStringLiteral("こだわり"));
     mark->setObjectName("wordmark");
     tb->addWidget(mark);
-    tb->addAction(QStringLiteral("Import…"), this, [this] {
-        const QString d = QFileDialog::getExistingDirectory(this, QStringLiteral("Import folder (files stay where they are)"));
+    auto *importBtn = new QToolButton;
+    importBtn->setText(QStringLiteral("Import…"));
+    importBtn->setPopupMode(QToolButton::MenuButtonPopup);
+    importBtn->setFocusPolicy(Qt::NoFocus);
+    m_recentMenu = new QMenu(importBtn);
+    importBtn->setMenu(m_recentMenu);
+    connect(importBtn, &QToolButton::clicked, this, [this] {
+        const QString d = QFileDialog::getExistingDirectory(this, QStringLiteral("Import folder (files stay where they are)"), m_folder);
         if (!d.isEmpty()) importFolder(d);
     });
+    tb->addWidget(importBtn);
     tb->addAction(QStringLiteral("Export…"), this, &MainWindow::exportDialog);
     tb->addSeparator();
     auto *group = new QActionGroup(this);
@@ -181,47 +214,365 @@ void MainWindow::buildToolbar() {
     }
     m_viewActions[0]->setChecked(true);
     tb->addSeparator();
-
-    auto combo = [tb](const QStringList &items) {
-        auto *c = new QComboBox;
-        c->addItems(items);
-        c->setFocusPolicy(Qt::NoFocus);
-        tb->addWidget(c);
-        return c;
-    };
-    m_flagBox = combo({"All flags", "Picks", "Unflagged", "Rejected", "Not rejected"});
-    m_ratingBox = combo({"Any rating", "★ 1+", "★ 2+", "★ 3+", "★ 4+", "★ 5"});
-    m_labelBox = combo({"Any label", "Red", "Yellow", "Green", "Blue", "Purple"});
-    auto refilter = [this] { setCurrentProxyRow(qMin(qMax(currentProxyRow(), 0), visibleCount() - 1)); updateStatus(); };
-    connect(m_flagBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setFlagFilter(i); refilter(); });
-    connect(m_ratingBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setMinRating(i); refilter(); });
-    connect(m_labelBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setLabel(i); refilter(); });
-    m_search = new QLineEdit;
-    m_search->setPlaceholderText(QStringLiteral("Search name, keyword, camera  (Ctrl+F)"));
-    m_search->setClearButtonEnabled(true);
-    m_search->setMinimumWidth(240);
-    tb->addWidget(m_search);
-    connect(m_search, &QLineEdit::textChanged, this, [this, refilter](const QString &t) { m_filter->setSearch(t); refilter(); });
-
-    tb->addSeparator();
-    m_stacks = tb->addAction(QStringLiteral("Stacks  S"));
-    m_stacks->setCheckable(true);
-    m_stacks->setToolTip(QStringLiteral("Collapse bursts to their first frame"));
-    connect(m_stacks, &QAction::toggled, this, [this, refilter](bool on) { m_filter->setCollapseStacks(on); refilter(); });
     m_autoAdvance = tb->addAction(QStringLiteral("Auto-advance ⇪"));
     m_autoAdvance->setCheckable(true);
     connect(m_autoAdvance, &QAction::toggled, this, [this] { updateStatus(); });
     tb->addAction(QStringLiteral("Sidecars → Lightroom"), this, &MainWindow::sidecarsBeside)
         ->setToolTip(QStringLiteral("Copy XMP sidecars next to the selected photos (or all in view) for Lightroom/darktable"));
     tb->addAction(QStringLiteral("⚙"), this, &MainWindow::preferences)->setToolTip(QStringLiteral("Preferences (Ctrl+,)"));
+
+    // Filter bar (second row).
+    addToolBarBreak();
+    auto *fb = addToolBar(QStringLiteral("Filter"));
+    fb->setObjectName("filter");
+    fb->setMovable(false);
+    auto combo = [fb](const QStringList &items, const QString &tip) {
+        auto *c = new QComboBox;
+        c->addItems(items);
+        c->setFocusPolicy(Qt::NoFocus);
+        c->setToolTip(tip);
+        c->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+        fb->addWidget(c);
+        return c;
+    };
+    m_flagBox = combo({"All flags", "Picks", "Unflagged", "Rejected", "Not rejected"}, "Flag");
+    m_ratingBox = combo({"Any rating", "★ 1+", "★ 2+", "★ 3+", "★ 4+", "★ 5"}, "Minimum rating");
+    m_labelBox = combo({"Any label", "Red", "Yellow", "Green", "Blue", "Purple"}, "Colour label");
+    m_keywordBox = combo({"Any keyword"}, "Keyword");
+    m_cameraBox = combo({"Any camera"}, "Camera");
+    m_sharpBox = combo({"Any focus", "Sharp (60+)", "OK (40+)", "Soft (< 40)"}, "Sharpness score from the thumbnail (Laplacian variance)");
+    m_sortBox = combo({"Capture time", "File name", "Rating", "Sharpness"}, "Sort");
+    auto refilter = [this] { setCurrentProxyRow(qMin(qMax(currentProxyRow(), 0), visibleCount() - 1)); updateStatus(); };
+    connect(m_flagBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setFlagFilter(i); refilter(); });
+    connect(m_ratingBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setMinRating(i); refilter(); });
+    connect(m_labelBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setLabel(i); refilter(); });
+    connect(m_keywordBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) {
+        m_filter->setKeyword(i > 0 ? m_keywordBox->itemText(i) : QString()); refilter(); });
+    connect(m_cameraBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) {
+        m_filter->setCamera(i > 0 ? m_cameraBox->itemText(i) : QString()); refilter(); });
+    connect(m_sharpBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) {
+        m_filter->setSharpness(i == 1 ? 60 : i == 2 ? 40 : i == 3 ? -40 : 0); refilter(); });
+    connect(m_sortBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setSortMode(i); refilter(); });
+    m_search = new QLineEdit;
+    m_search->setPlaceholderText(QStringLiteral("Search name, keyword, camera, lens  (Ctrl+F)"));
+    m_search->setClearButtonEnabled(true);
+    m_search->setMinimumWidth(200);
+    fb->addWidget(m_search);
+    connect(m_search, &QLineEdit::textChanged, this, [this, refilter](const QString &t) { m_filter->setSearch(t); refilter(); });
+    m_stacks = fb->addAction(QStringLiteral("Stacks  S"));
+    m_stacks->setCheckable(true);
+    m_stacks->setToolTip(QStringLiteral("Collapse bursts to their first frame"));
+    connect(m_stacks, &QAction::toggled, this, [this, refilter](bool on) { m_filter->setCollapseStacks(on); refilter(); });
+    m_similar = fb->addAction(QStringLiteral("Similar  F"));
+    m_similar->setCheckable(true);
+    m_similar->setToolTip(QStringLiteral("Show near-duplicates of the current photo (perceptual hash)"));
+    connect(m_similar, &QAction::triggered, this, [this] { findSimilar(); });
+    fb->addAction(QStringLiteral("Save as smart album…"), this, &MainWindow::saveSmartAlbum);
+}
+
+void MainWindow::refreshFilterChoices() {
+    auto fill = [](QComboBox *c, const QString &any, const QStringList &items) {
+        const QString cur = c->currentText();
+        QSignalBlocker b(c);
+        c->clear();
+        c->addItem(any);
+        c->addItems(items);
+        const int i = c->findText(cur);
+        c->setCurrentIndex(i < 0 ? 0 : i);
+    };
+    fill(m_keywordBox, QStringLiteral("Any keyword"), m_model->keywords());
+    fill(m_cameraBox, QStringLiteral("Any camera"), m_model->cameras());
+    m_filter->setKeyword(m_keywordBox->currentIndex() > 0 ? m_keywordBox->currentText() : QString());
+    m_filter->setCamera(m_cameraBox->currentIndex() > 0 ? m_cameraBox->currentText() : QString());
+}
+
+void MainWindow::buildSidebar() {
+    auto *dock = new QDockWidget(QStringLiteral("Library"), this);
+    dock->setObjectName("sidebar");
+    dock->setFeatures(QDockWidget::DockWidgetClosable);
+    auto *w = new QWidget;
+    auto *l = new QVBoxLayout(w);
+    l->setContentsMargins(6, 6, 6, 6);
+    auto heading = [l](const QString &t) {
+        auto *h = new QLabel(t);
+        h->setStyleSheet(QStringLiteral("color:#ff2bd6; font-weight:600; letter-spacing:2px;"));
+        l->addWidget(h);
+    };
+    heading(QStringLiteral("RECENT"));
+    m_recentList = new QListWidget;
+    m_recentList->setMaximumHeight(130);
+    m_recentList->setFocusPolicy(Qt::NoFocus);
+    l->addWidget(m_recentList);
+    connect(m_recentList, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) { importFolder(it->data(Qt::UserRole).toString()); });
+    heading(QStringLiteral("COLLECTIONS"));
+    m_collectionList = new QListWidget;
+    m_collectionList->setMaximumHeight(150);
+    m_collectionList->setFocusPolicy(Qt::NoFocus);
+    m_collectionList->setContextMenuPolicy(Qt::CustomContextMenu);
+    l->addWidget(m_collectionList);
+    connect(m_collectionList, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) { openCollection(it->data(Qt::UserRole).toLongLong()); });
+    connect(m_collectionList, &QListWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QListWidgetItem *it = m_collectionList->itemAt(pos);
+        if (!it) return;
+        QMenu m;
+        m.addAction(QStringLiteral("Delete collection"), this, [this, it] {
+            m_catalog.removeCollection(it->data(Qt::UserRole).toLongLong());
+            refreshSidebar();
+        });
+        m.exec(m_collectionList->mapToGlobal(pos));
+    });
+    heading(QStringLiteral("FOLDERS"));
+    m_fs = new QFileSystemModel(this);
+    m_fs->setFilter(QDir::AllDirs | QDir::NoDotAndDotDot);
+    m_fs->setRootPath(QDir::homePath());
+    m_tree = new QTreeView;
+    m_tree->setModel(m_fs);
+    m_tree->setRootIndex(m_fs->index(QDir::homePath()));
+    for (int c = 1; c < m_fs->columnCount(); ++c) m_tree->hideColumn(c);
+    m_tree->setHeaderHidden(true);
+    m_tree->setFocusPolicy(Qt::NoFocus);
+    l->addWidget(m_tree, 1);
+    connect(m_tree, &QTreeView::activated, this, [this](const QModelIndex &i) { importFolder(m_fs->filePath(i)); });
+    connect(m_tree, &QTreeView::doubleClicked, this, [this](const QModelIndex &i) { importFolder(m_fs->filePath(i)); });
+    dock->setWidget(w);
+    dock->setMinimumWidth(220);
+    addDockWidget(Qt::LeftDockWidgetArea, dock);
+    m_sidebar = dock;
+    refreshSidebar();
+}
+
+void MainWindow::refreshSidebar() {
+    const QStringList recent = QSettings().value("recent").toStringList();
+    m_recentList->clear();
+    m_recentMenu->clear();
+    for (const QString &r : recent) {
+        auto *it = new QListWidgetItem(QFileInfo(r).fileName().isEmpty() ? r : QFileInfo(r).fileName());
+        it->setData(Qt::UserRole, r);
+        it->setToolTip(r);
+        m_recentList->addItem(it);
+        m_recentMenu->addAction(r, this, [this, r] { importFolder(r); });
+    }
+    m_collectionList->clear();
+    for (const Catalog::Collection &c : m_catalog.collections()) {
+        auto *it = new QListWidgetItem((c.smart.isEmpty() ? QStringLiteral("▣ ") : QStringLiteral("⚡ ")) + c.name);
+        it->setData(Qt::UserRole, c.id);
+        it->setToolTip(c.smart.isEmpty() ? QStringLiteral("Collection") : QStringLiteral("Smart album: ") + c.smart);
+        m_collectionList->addItem(it);
+    }
 }
 
 void MainWindow::importFolder(const QString &dir) {
-    m_model->setPhotos(m_catalog.importFolder(dir));
+    const QString canon = QDir(dir).canonicalPath();
+    if (canon.isEmpty()) return;
+    QElapsedTimer t;
+    t.start();
     m_undo.clear();
-    setWindowTitle(QStringLiteral("こだわり Kodawari — ") + QFileInfo(dir).fileName());
-    setCurrentProxyRow(0);
+    setPhotos(m_catalog.importFolder(canon));
+    m_folder = canon;
+    m_folderFiles = photoFilesIn(canon);
+    m_collection = 0;
+    setWindowTitle(QStringLiteral("こだわり Kodawari — ") + QFileInfo(canon).fileName());
+    QStringList recent = QSettings().value("recent").toStringList();
+    recent.removeAll(canon);
+    recent.prepend(canon);
+    while (recent.size() > 10) recent.removeLast();
+    QSettings().setValue("recent", recent);
+    refreshSidebar();
+    if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
+    m_watcher->addPath(canon);
+    statusBar()->showMessage(QStringLiteral("Imported %1 photos in %2 ms").arg(m_model->rowCount()).arg(t.elapsed()), 4000);
+}
+
+// Shows a photo set, keeping the current photo when it is still there.
+void MainWindow::setPhotos(const QVector<Photo> &photos) {
+    const qint64 keep = currentProxyRow() >= 0 ? m_model->photo(sourceRow(currentProxyRow())).id : 0;
+    m_model->setPhotos(photos);
+    m_filter->setSimilarTo(false);
+    m_similar->setChecked(false);
+    refreshFilterChoices();
+    const int row = m_model->rowOfId(keep);
+    const QModelIndex pi = row >= 0 ? m_filter->mapFromSource(m_model->index(row)) : QModelIndex();
+    setCurrentProxyRow(pi.isValid() ? pi.row() : 0);
+    startAnalysis();
     updateStatus();
+}
+
+QStringList MainWindow::photoFilesIn(const QString &dir) {
+    QStringList out;
+    for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::Files))
+        if (isSupportedSuffix(fi.suffix())) out << fi.fileName() + '@' + QString::number(fi.size());
+    out.sort();
+    return out;
+}
+
+void MainWindow::rescanFolder() {
+    if (m_folder.isEmpty() || m_collection) return;
+    // Sidecar writes also touch the folder; only reload when photos changed.
+    const QStringList now = photoFilesIn(m_folder);
+    if (now == m_folderFiles) return;
+    m_folderFiles = now;
+    const int before = m_model->rowCount();
+    setPhotos(m_catalog.importFolder(m_folder));
+    if (m_model->rowCount() != before)
+        statusBar()->showMessage(QStringLiteral("Watch folder: %1 new photo%2").arg(m_model->rowCount() - before)
+                                     .arg(m_model->rowCount() - before == 1 ? "" : "s"), 5000);
+}
+
+// Sharpness, focus point and perceptual hash for photos not yet analysed, in
+// the background from the disk thumbnail cache (which this also warms).
+void MainWindow::startAnalysis() {
+    const int gen = ++m_analysisGen;
+    QVector<Photo> todo;
+    for (const Photo &p : m_model->photos()) if (p.sharp < 0) todo << p;
+    if (todo.isEmpty()) return;
+    auto remaining = std::make_shared<std::atomic<int>>(int(todo.size()));
+    const int total = int(todo.size());
+    for (const Photo &p : todo) {
+        const QString cacheFile = m_thumbs.cacheFile(p.path, p.mtime);
+        QThreadPool::globalInstance()->start([this, gen, p, cacheFile, remaining, total] {
+            if (gen != m_analysisGen.load()) return;
+            const Analysis a = analyze(ThumbCache::loadOrMake(cacheFile, p.path));
+            const int left = --*remaining;
+            QMetaObject::invokeMethod(this, [this, gen, id = p.id, a, left, total] {
+                if (gen != m_analysisGen.load()) return;
+                m_catalog.setAnalysis(id, a.dhash, a.sharp, a.focusX, a.focusY);
+                const int row = m_model->rowOfId(id);
+                if (row >= 0) {
+                    Photo q = m_model->photo(row);
+                    q.phash = a.dhash; q.sharp = a.sharp; q.focusX = a.focusX; q.focusY = a.focusY;
+                    m_model->setPhoto(row, q);
+                }
+                if (left == 0) {
+                    if (m_sharpBox->currentIndex() || m_sortBox->currentIndex() == 3 || m_filter->similarActive()) {
+                        m_filter->refilter();
+                        if (m_sortBox->currentIndex() == 3) m_filter->setSortMode(3);
+                    }
+                    statusBar()->showMessage(QStringLiteral("Analysed %1 photos (sharpness, focus point, similarity)").arg(total), 4000);
+                }
+            }, Qt::QueuedConnection);
+        });
+    }
+}
+
+void MainWindow::findSimilar() {
+    if (m_filter->similarActive()) {
+        m_filter->setSimilarTo(false);
+        m_similar->setChecked(false);
+        setCurrentProxyRow(qMax(0, currentProxyRow()));
+        updateStatus();
+        return;
+    }
+    const int row = currentProxyRow();
+    if (row < 0) return;
+    const Photo &p = m_model->photo(sourceRow(row));
+    if (!p.phash) { m_similar->setChecked(false); statusBar()->showMessage(QStringLiteral("Still analysing this photo…"), 3000); return; }
+    const qint64 id = p.id;
+    m_filter->setSimilarTo(true, p.phash);
+    m_similar->setChecked(true);
+    const QModelIndex pi = m_filter->mapFromSource(m_model->index(m_model->rowOfId(id)));
+    setCurrentProxyRow(pi.isValid() ? pi.row() : 0);
+    statusBar()->showMessage(QStringLiteral("%1 similar photo%2 (F or Esc to clear)").arg(visibleCount()).arg(visibleCount() == 1 ? "" : "s"), 5000);
+}
+
+void MainWindow::openCollection(qint64 id) {
+    for (const Catalog::Collection &c : m_catalog.collections()) {
+        if (c.id != id) continue;
+        m_collection = id;
+        m_undo.clear();
+        setPhotos(c.smart.isEmpty() ? m_catalog.collectionPhotos(id) : m_catalog.all());
+        if (!c.smart.isEmpty()) applyFilterState(c.smart);
+        setWindowTitle(QStringLiteral("こだわり Kodawari — ") + c.name);
+        return;
+    }
+}
+
+QString MainWindow::filterState() const {
+    QStringList s;
+    if (m_flagBox->currentIndex()) s << "flag=" + QString::number(m_flagBox->currentIndex());
+    if (m_ratingBox->currentIndex()) s << "rating=" + QString::number(m_ratingBox->currentIndex());
+    if (m_labelBox->currentIndex()) s << "label=" + QString::number(m_labelBox->currentIndex());
+    if (m_keywordBox->currentIndex()) s << "keyword=" + m_keywordBox->currentText();
+    if (m_cameraBox->currentIndex()) s << "camera=" + m_cameraBox->currentText();
+    if (m_sharpBox->currentIndex()) s << "sharp=" + QString::number(m_sharpBox->currentIndex());
+    if (!m_search->text().isEmpty()) s << "search=" + m_search->text();
+    return s.join(';');
+}
+
+void MainWindow::applyFilterState(const QString &state) {
+    m_flagBox->setCurrentIndex(0); m_ratingBox->setCurrentIndex(0); m_labelBox->setCurrentIndex(0);
+    m_keywordBox->setCurrentIndex(0); m_cameraBox->setCurrentIndex(0); m_sharpBox->setCurrentIndex(0);
+    m_search->clear();
+    for (const QString &kv : state.split(';', Qt::SkipEmptyParts)) {
+        const QString k = kv.section('=', 0, 0), v = kv.section('=', 1);
+        if (k == "flag") m_flagBox->setCurrentIndex(v.toInt());
+        else if (k == "rating") m_ratingBox->setCurrentIndex(v.toInt());
+        else if (k == "label") m_labelBox->setCurrentIndex(v.toInt());
+        else if (k == "keyword") m_keywordBox->setCurrentIndex(qMax(0, m_keywordBox->findText(v)));
+        else if (k == "camera") m_cameraBox->setCurrentIndex(qMax(0, m_cameraBox->findText(v)));
+        else if (k == "sharp") m_sharpBox->setCurrentIndex(v.toInt());
+        else if (k == "search") m_search->setText(v);
+    }
+}
+
+void MainWindow::saveSmartAlbum() {
+    const QString state = filterState();
+    if (state.isEmpty()) { statusBar()->showMessage(QStringLiteral("Set a filter first; a smart album saves it"), 4000); return; }
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, QStringLiteral("Smart album"),
+        QStringLiteral("Name for this filter (across the whole catalog):"), QLineEdit::Normal, {}, &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+    m_catalog.addCollection(name.trimmed(), state);
+    refreshSidebar();
+}
+
+void MainWindow::addToCollection(qint64 cid) {
+    QVector<qint64> ids;
+    for (int r : targetRows()) {
+        ids << m_model->photo(r).id;
+        if (m_model->photo(r).pairId) ids << m_model->photo(r).pairId;
+    }
+    if (cid == 0) {
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, QStringLiteral("New collection"), QStringLiteral("Name:"),
+                                                   QLineEdit::Normal, {}, &ok);
+        if (!ok || name.trimmed().isEmpty()) return;
+        cid = m_catalog.addCollection(name.trimmed());
+    }
+    m_catalog.addToCollection(cid, ids);
+    refreshSidebar();
+    statusBar()->showMessage(QStringLiteral("Added %1 photo%2 to the collection").arg(targetRows().size()).arg(targetRows().size() == 1 ? "" : "s"), 3000);
+}
+
+void MainWindow::contextMenu(const QPoint &globalPos) {
+    if (currentProxyRow() < 0) return;
+    QMenu m;
+    auto set = [this](std::function<void(Photo &)> fn) { return [this, fn] { edit(fn, false); }; };
+    QMenu *flag = m.addMenu(QStringLiteral("Flag"));
+    flag->addAction(QStringLiteral("Pick\tP"), this, set([](Photo &p) { p.flag = Flag::Pick; }));
+    flag->addAction(QStringLiteral("Reject\tX"), this, set([](Photo &p) { p.flag = Flag::Reject; }));
+    flag->addAction(QStringLiteral("Unflag\tU"), this, set([](Photo &p) { p.flag = Flag::None; }));
+    QMenu *rating = m.addMenu(QStringLiteral("Rating"));
+    for (int r = 0; r <= 5; ++r)
+        rating->addAction((r ? QString(r, QChar(0x2605)) : QStringLiteral("None")) + "\t" + QString::number(r), this,
+                          set([r](Photo &p) { p.rating = r; }));
+    QMenu *label = m.addMenu(QStringLiteral("Colour label"));
+    const QStringList keys = {"", "6", "7", "8", "9", ""};
+    for (int l = Red; l <= Purple; ++l) {
+        QPixmap chip(12, 12);
+        chip.fill(labelColor(l));
+        label->addAction(QIcon(chip), labelName(l) + (keys[l].isEmpty() ? QString() : "\t" + keys[l]), this,
+                         set([l](Photo &p) { p.label = l; }));
+    }
+    label->addAction(QStringLiteral("None"), this, set([](Photo &p) { p.label = NoLabel; }));
+    m.addAction(QStringLiteral("Keywords…\tCtrl+K"), this, &MainWindow::editKeywords);
+    m.addAction(QStringLiteral("Find similar\tF"), this, &MainWindow::findSimilar);
+    QMenu *coll = m.addMenu(QStringLiteral("Add to collection"));
+    for (const Catalog::Collection &c : m_catalog.collections())
+        if (c.smart.isEmpty()) coll->addAction(c.name, this, [this, id = c.id] { addToCollection(id); });
+    coll->addAction(QStringLiteral("New collection…"), this, [this] { addToCollection(0); });
+    m.addSeparator();
+    m.addAction(QStringLiteral("Copy sidecars next to photos (Lightroom)"), this, &MainWindow::sidecarsBeside);
+    m.exec(globalPos);
 }
 
 int MainWindow::visibleCount() const { return m_filter->rowCount(); }
@@ -295,8 +646,14 @@ void MainWindow::commit(int row, const Photo &p) {
     x.flag = p.flag;
     x.keywords = p.keywords;
     x.develop = p.develop;
-    const QString path = p.path;
-    xmpPool().start([path, x] { writeXmp(path, x); });
+    const QString path = p.path, twin = p.pairPath;
+    if (p.pairId) {   // a RAW+JPEG pair is one frame: keep the JPEG's record in step
+        Photo j = p;
+        j.id = p.pairId;
+        j.path = p.pairPath;
+        m_catalog.update(j);
+    }
+    xmpPool().start([path, twin, x] { writeXmp(path, x); if (!twin.isEmpty()) writeXmp(twin, x); });
 }
 
 void MainWindow::edit(const std::function<void(Photo &)> &fn, bool advance, bool newUndoStep) {
@@ -391,7 +748,13 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
         return true;
     case Qt::Key_Home: setCurrentProxyRow(0); return true;
     case Qt::Key_End: setCurrentProxyRow(visibleCount() - 1); return true;
-    case Qt::Key_G: case Qt::Key_Escape: showView(Grid); return true;
+    case Qt::Key_Escape:
+        if (m_filter->similarActive()) { findSimilar(); return true; }
+        showView(Grid);
+        return true;
+    case Qt::Key_G: showView(Grid); return true;
+    case Qt::Key_F: findSimilar(); return true;
+    case Qt::Key_Tab: m_sidebar->setVisible(!m_sidebar->isVisible()); return true;
     case Qt::Key_E: case Qt::Key_Return: case Qt::Key_Enter: showView(Loupe); return true;
     case Qt::Key_C: showView(Compare); return true;
     case Qt::Key_N: showView(Survey); return true;
@@ -402,7 +765,12 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
         return true;
     case Qt::Key_Z: case Qt::Key_Space:
         if (m_view != Loupe) showView(Loupe);
-        m_loupe->toggleZoom();
+        if (currentProxyRow() >= 0 && !m_loupe->zoomed()) {   // jump to the sharpest region
+            const Photo &p = m_model->photo(sourceRow(currentProxyRow()));
+            m_loupe->zoomToNormalized(p.sharp >= 0 ? QPointF(p.focusX, p.focusY) : QPointF(.5, .5));
+        } else {
+            m_loupe->toggleZoom();
+        }
         return true;
     default: return false;
     }
@@ -462,6 +830,9 @@ void MainWindow::showIn(ImageView *view, int proxyRow) {
     if (m_info) {
         if (!p.camera.isEmpty()) cap += QStringLiteral("   ·   ") + p.camera;
         if (!p.exposure.isEmpty()) cap += QStringLiteral("   ·   ") + p.exposure;
+        if (!p.lens.isEmpty()) cap += QStringLiteral("   ·   ") + p.lens;
+        if (p.sharp >= 0) cap += QStringLiteral("   ·   sharp %1").arg(qRound(p.sharp));
+        if (p.pairId) cap += QStringLiteral("   ·   RAW+JPG");
         if (m_model->stackSize(row) > 1)
             cap += QStringLiteral("   ·   burst %1/%2").arg(m_model->stackIndex(row) + 1).arg(m_model->stackSize(row));
         if (m_before) cap += QStringLiteral("   ·   BEFORE");
@@ -713,4 +1084,17 @@ void MainWindow::updateStatus() {
     default: break;
     }
     m_status->setText(s);
+}
+
+QString MainWindow::debugState() const {
+    const int row = currentProxyRow();
+    QString s = QStringLiteral("view=%1 row=%2 visible=%3 selected=%4 undo=%5")
+                    .arg(int(m_view)).arg(row).arg(visibleCount()).arg(targetRows().size()).arg(m_undo.size());
+    if (row >= 0 && row < visibleCount()) {
+        const Photo &p = m_model->photo(sourceRow(row));
+        s += QStringLiteral(" file=%1 rating=%2 flag=%3 label=%4 kw=[%5] dev=[%6] zoom=%7 fullcached=%8")
+                 .arg(QFileInfo(p.path).fileName()).arg(p.rating).arg(int(p.flag)).arg(p.label)
+                 .arg(p.keywords.join(',')).arg(p.develop).arg(m_loupe->zoomed()).arg(m_full.contains(p.id));
+    }
+    return s;
 }

@@ -1,9 +1,14 @@
 #pragma once
 #include <QImage>
+#include <QFontMetrics>
 #include <QWidget>
 
 // Fit-to-window view; a click (or Z) jumps to 100% centred on the clicked
 // point, so eyes can be checked for focus. Drag pans while zoomed.
+// Caption text that fits `width` pixels: drops trailing " · " fields first,
+// then elides the file name in the middle.
+QString fitCaption(const QFontMetrics &fm, const QString &caption, int width);
+
 class ImageView : public QWidget {
     Q_OBJECT
 public:
@@ -12,6 +17,7 @@ public:
     void upgrade(const QImage &full);   // swap in the full-resolution decode
     void setCaption(const QString &c) { m_caption = c; update(); }
     void toggleZoom(QPointF at = {-1, -1});
+    void zoomToNormalized(QPointF centre);   // 100% centred on an image point (0..1)
     bool zoomed() const { return m_zoomed; }
     bool needsFull() const { return m_full.isValid() && m_img.width() < m_full.width(); }
 Q_SIGNALS:
