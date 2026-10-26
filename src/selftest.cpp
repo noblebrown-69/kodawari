@@ -408,6 +408,65 @@ int runSelfTest(const QString &samplesDir) {
         applyAdjust(big, all);
         const qint64 ms = tm.elapsed();
         check(ms < 1500, QStringLiteral("develop with curve, 2 masks, smoothing, 2048 px: %1 ms").arg(ms));
+        // 0.5 brush mask: paint, erase, feather, flow, density, auto-mask, round-trip.
+        {
+            Adjust::Mask br; br.type = 3; br.exposure = 1; br.warmth = 20; br.density = 80;
+            br.dabs << Adjust::Dab{0.3, 0.5, 0.1, 100, 0, false} << Adjust::Dab{0.32, 0.5, 0.1, 100, 0, false}
+                    << Adjust::Dab{0.7, 0.5, 0.1, 50, 50, false} << Adjust::Dab{0.3, 0.5, 0.03, 100, 0, true};
+            Adjust ba; ba.masks << br;
+            const Adjust bp = Adjust::parse(ba.serialize());
+            check(bp == ba && bp.masks[0].dabs.size() == 4 && bp.masks[0].dabs[3].erase && bp.masks[0].density == 80,
+                  QStringLiteral("brush mask round-trip (%1 chars)").arg(ba.serialize().size()));
+            const std::vector<float> mp = maskMap(br, 400, 200, QImage());
+            auto mapAt = [&](double uu, double vv) { return mp[size_t(int(vv * 200)) * 400 + size_t(int(uu * 400))]; };
+            check(qAbs(mapAt(0.26, 0.5) - 0.8f) < 1e-3 && mapAt(0.3, 0.5) < 0.01f && mapAt(0.5, 0.5) == 0 && mapAt(0.7, 0.5) > 0.45f && mapAt(0.7, 0.5) < 0.51f
+                      && mapAt(0.7, 0.5 + 0.09 * 200 / 200) < mapAt(0.7, 0.5),
+                  QStringLiteral("brush: density cap %1, erase %2, flow 50% %3, feathered edge").arg(double(mapAt(0.26, 0.5)), 0, 'f', 2)
+                      .arg(double(mapAt(0.3, 0.5)), 0, 'f', 2).arg(double(mapAt(0.7, 0.5)), 0, 'f', 2));
+            // Edge-aware: a dab on the red half doesn't spill onto the blue half.
+            QImage two(400, 200, QImage::Format_RGB32);
+            for (int y = 0; y < 200; ++y) for (int x = 0; x < 400; ++x) two.setPixel(x, y, x < 200 ? qRgb(200, 40, 40) : qRgb(40, 40, 200));
+            Adjust::Mask am; am.type = 3; am.autoMask = true; am.dabs << Adjust::Dab{0.48, 0.5, 0.4, 100, 0, false};
+            const std::vector<float> amp = maskMap(am, 400, 200, two);
+            check(amp[100 * 400 + 180] > 0.99f && amp[100 * 400 + 220] < 0.01f, "brush auto-mask stops at a colour edge");
+            QImage grey(400, 200, QImage::Format_RGB32); grey.fill(qRgb(100, 100, 100));
+            const QImage bo = applyAdjust(grey, ba);
+            check(qRed(bo.pixel(104, 100)) > 125 && qRed(bo.pixel(104, 100)) > qBlue(bo.pixel(104, 100)) && qRed(bo.pixel(200, 20)) == 100,
+                  QStringLiteral("brush applies exposure + warmth only where painted (%1 vs 100)").arg(qRed(bo.pixel(104, 100))));
+        }
+        // 0.5 spot heal / clone.
+        {
+            QImage skin(400, 400, QImage::Format_RGB32);
+            for (int y = 0; y < 400; ++y) for (int x = 0; x < 400; ++x) skin.setPixel(x, y, qRgb(200 - y / 10, 150 - y / 10, 120 - y / 10));
+            { QPainter sp(&skin); sp.setRenderHint(QPainter::Antialiasing); sp.setBrush(QColor(90, 40, 40)); sp.setPen(Qt::NoPen); sp.drawEllipse(QPointF(200, 200), 8, 8); }
+            const QRgb clean = qRgb(200 - 20, 150 - 20, 120 - 20);
+            const QPointF src = autoSpotSource(skin, {0.5, 0.5}, 0.03);
+            const double sd = std::hypot(src.x() - 0.5, src.y() - 0.5);
+            Adjust::Spot spt{0.5, 0.5, 0.03, src.x(), src.y()};
+            Adjust ha; ha.spots << spt;
+            const Adjust hp = Adjust::parse(ha.serialize());
+            const QImage healed = applyAdjust(skin, ha);
+            const QRgb c = healed.pixel(200, 200);
+            check(hp == ha && sd > 0.05 && qAbs(qRed(c) - qRed(clean)) <= 3 && qAbs(qGreen(c) - qGreen(clean)) <= 3 && healed.pixel(20, 20) == skin.pixel(20, 20),
+                  QStringLiteral("spot heal removes a blemish: centre %1,%2,%3 (clean %4,%5,%6), source %7 away")
+                      .arg(qRed(c)).arg(qGreen(c)).arg(qBlue(c)).arg(qRed(clean)).arg(qGreen(clean)).arg(qBlue(clean)).arg(sd, 0, 'f', 2));
+            // Clone copies the source exactly (no colour shift); opacity 50% blends halfway.
+            QImage halves(400, 400, QImage::Format_RGB32);
+            for (int y = 0; y < 400; ++y) for (int x = 0; x < 400; ++x) halves.setPixel(x, y, y < 200 ? qRgb(250, 250, 250) : qRgb(50, 50, 50));
+            Adjust cl; Adjust::Spot cs{0.5, 0.75, 0.05, 0.5, 0.25}; cs.clone = true; cs.feather = 0; cl.spots << cs;
+            Adjust hl; Adjust::Spot hs = cs; hs.clone = false; hs.opacity = 50; hl.spots << hs;
+            const int cv = qRed(applyAdjust(halves, cl).pixel(200, 300)), hv = qRed(applyAdjust(halves, hl).pixel(200, 300));
+            check(cv == 250 && hv >= 48 && hv <= 52, QStringLiteral("clone copies the source (%1), heal at 50% matches surroundings (%2)").arg(cv).arg(hv));
+            // Spots live in original-image coordinates: straighten + crop don't move them.
+            Adjust g; g.angle = 4; g.cropL = 10; g.cropT = 5; g.cropR = 3; g.cropB = 12;
+            const QPointF fp = sourceToFrame(g, QSizeF(600, 400), {0.4, 0.6}), rt = frameToSource(g, QSizeF(600, 400), fp);
+            check(qAbs(rt.x() - 0.4) < 1e-9 && qAbs(rt.y() - 0.6) < 1e-9, QStringLiteral("frame <-> source mapping round-trips (%1,%2)").arg(fp.x(), 0, 'f', 3).arg(fp.y(), 0, 'f', 3));
+            QImage dot(600, 400, QImage::Format_RGB32); dot.fill(Qt::white);
+            { QPainter dp(&dot); dp.setBrush(Qt::black); dp.setPen(Qt::NoPen); dp.drawEllipse(QPointF(240, 240), 6, 6); }
+            const QImage dg = applyAdjust(dot, g);
+            const QPoint dpx(int(fp.x() * dg.width()), int(fp.y() * dg.height()));
+            check(qGray(dg.pixel(dpx)) < 80, QStringLiteral("mapped point lands on the same feature after straighten + crop (%1)").arg(qGray(dg.pixel(dpx))));
+        }
     }
     // On-image editing helpers: crop handles with aspect lock, curve points.
     {

@@ -4,6 +4,8 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <QPointF>
+#include <vector>
 
 // Basic, fast develop adjustments applied to 8-bit sRGB (previews and export).
 // Slider ranges follow Lightroom: exposure in EV (-5..5), the rest -100..100.
@@ -22,14 +24,25 @@ struct Adjust {
     QVector<CurvePt> points;                               // point curve (2..8 points, ends included); empty = off
     // Local adjustment. Coordinates are 0..1 of the developed (cropped) frame.
     // Radial: centre (a,b), radii (c,d). Linear: full effect at (a,b), none at (c,d).
+    // Brush: dabs in paint order (erase dabs remove weight); weight capped by density.
+    struct Dab { double x, y, r, flow, feather; bool erase; };   // r: fraction of the short edge; flow, feather 0..100
     struct Mask {
-        int type = 1;                                      // 1 radial, 2 linear
+        int type = 1;                                      // 1 radial, 2 linear, 3 brush, 4 AI (kind in `ai`)
         double a = .5, b = .5, c = .25, d = .3;
         double feather = 50;                               // radial only, 0..100
-        bool invert = false;                               // radial: affect the outside
+        bool invert = false;                               // affect the outside / everything not painted
         double exposure = 0, shadows = 0, clarity = 0;     // EV, -100..100, -100..100
+        double warmth = 0, saturation = 0;                 // -100..100
+        double density = 100;                              // brush/AI: maximum weight 0..100
+        bool autoMask = false;                             // brush: edge-aware (only colours like the dab centre)
+        QVector<Dab> dabs;
+        int ai = 0;                                        // 1 subject, 2 person, 3 skin, 4 background
     };
     QVector<Mask> masks;
+    // Spot heal / clone, in 0..1 coordinates of the original (unstraightened, uncropped) image.
+    // r: fraction of the short edge. Source (sx,sy) is stored, so results are repeatable.
+    struct Spot { double x, y, r, sx, sy, feather = 50, opacity = 100; bool clone = false; };
+    QVector<Spot> spots;
 
     bool isIdentity() const;
     QString serialize() const;              // "ev=0.5;con=10" (only non-zero values)
@@ -42,8 +55,21 @@ struct Adjust {
 QImage applyAdjust(const QImage &src, const Adjust &a);
 // Straighten + crop only.
 QImage applyGeometry(const QImage &src, const Adjust &a);
-// 0..1 weight of a local mask at normalised point (u,v).
+// 0..1 weight of a radial/linear mask at normalised point (u,v).
 double maskWeight(const Adjust::Mask &m, double u, double v);
+// Full weight map (w*h floats, 0..1) for any mask type. `ref` (same size, any format) is the
+// image the mask is drawn on, used by the brush auto-mask and AI masks.
+std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &ref);
+// AI mask provider (set by the segmentation module; returns a w*h 0..1 map or empty).
+using AiMaskFn = std::vector<float> (*)(int kind, const QImage &ref, int w, int h);
+void setAiMaskProvider(AiMaskFn fn);
+// Spot heal/clone onto the original image (before straighten and crop).
+void applySpots(QImage &img, const QVector<Adjust::Spot> &spots);
+// Picks a heal source: the nearby patch whose surrounding ring best matches the spot's ring.
+QPointF autoSpotSource(const QImage &img, QPointF centre, double r);
+// Maps a 0..1 point of the developed (straightened + cropped) frame to 0..1 of the original image, and back.
+QPointF frameToSource(const Adjust &a, QSizeF srcSize, QPointF p);
+QPointF sourceToFrame(const Adjust &a, QSizeF srcSize, QPointF p);
 // Monotone (Fritsch-Carlson) curve through sorted points, x and y in 0..1.
 double evalPointCurve(const QVector<Adjust::CurvePt> &pts, double x);
 // Fits the crop to an aspect ratio (long:short, e.g. 1.25 for 4:5; 0 = free) inside

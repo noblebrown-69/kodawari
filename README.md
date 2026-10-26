@@ -94,6 +94,16 @@ darktable read.
 ![masks](docs/screenshots/masks.png)
 ![presets](docs/screenshots/presets.png)
 
+## Performance (0.4.0, Aegis: 24 threads, release build)
+| Run | Files | Decoded | Thumbnail median / p95 | Loupe preview median / p95 | Peak RSS |
+|---|---|---|---|---|---|
+| Public samples (12 JPEG + ARW, CR3, RAF) | 15 | 100% | 5 / 41 ms | 8 / 36 ms | 150 MB |
+| Read-only run on a real library (JPEG/PNG) | 26,778 | 99.99% | 43 / 58 ms | 79 / 114 ms | 309 MB |
+
+Analysis (sharpness + hash) takes 0.6 ms per photo. The library run changed 0 files and created 0 `.kodawari`
+folders (checked by a before/after snapshot of every path, size and mtime). The 3 files that did not decode are
+damaged on disk. A develop pass with a point curve, 2 masks and skin smoothing takes 53 ms at 2048 px.
+
 ## Build and run
 ```
 cmake -S . -B build -G Ninja && cmake --build build

@@ -46,7 +46,24 @@ QString Adjust::serialize() const {
         QStringList ml;
         for (double v : {double(m.type), m.a, m.b, m.c, m.d, m.feather, m.invert ? 1.0 : 0.0, m.exposure, m.shadows, m.clarity})
             ml << QString::number(v, 'g', 4);
-        parts << QStringLiteral("mask=") + ml.join(',');
+        const bool ext = m.type >= 3 || m.warmth != 0 || m.saturation != 0;
+        if (ext)
+            for (double v : {m.warmth, m.saturation, m.density, m.autoMask ? 1.0 : 0.0, double(m.ai)}) ml << QString::number(v, 'g', 4);
+        QString item = QStringLiteral("mask=") + ml.join(',');
+        if (m.type == 3) {
+            QStringList dl;
+            for (const Dab &d : m.dabs)
+                dl << QString::number(d.x, 'f', 4) + ':' + QString::number(d.y, 'f', 4) + ':' + QString::number(d.r, 'f', 4) + ':'
+                          + QString::number(d.flow, 'g', 3) + ':' + QString::number(d.feather, 'g', 3) + ':' + (d.erase ? '1' : '0');
+            item += '|' + dl.join('/');
+        }
+        parts << item;
+    }
+    for (const Spot &sp : spots) {
+        QStringList sl;
+        for (double v : {sp.x, sp.y, sp.r, sp.sx, sp.sy}) sl << QString::number(v, 'f', 4);
+        for (double v : {sp.feather, sp.opacity, sp.clone ? 1.0 : 0.0}) sl << QString::number(v, 'g', 4);
+        parts << QStringLiteral("spot=") + sl.join(',');
     }
     return parts.join(';');
 }
@@ -67,14 +84,38 @@ Adjust Adjust::parse(const QString &s) {
             if (a.points.size() < 2) a.points.clear();
         }
         if (k == QLatin1String("mask")) {
-            const QStringList f = kv.section('=', 1).split(',');
-            if (f.size() == 10 && a.masks.size() < 8) {
+            const QString body = kv.section('=', 1);
+            const QStringList f = body.section('|', 0, 0).split(',');
+            if ((f.size() == 10 || f.size() == 15) && a.masks.size() < 16) {
                 Mask m;
-                m.type = f[0].toInt() == 2 ? 2 : 1;
+                m.type = std::clamp(f[0].toInt(), 1, 4);
                 m.a = f[1].toDouble(); m.b = f[2].toDouble(); m.c = f[3].toDouble(); m.d = f[4].toDouble();
                 m.feather = std::clamp(f[5].toDouble(), 0.0, 100.0); m.invert = f[6].toInt() != 0;
                 m.exposure = f[7].toDouble(); m.shadows = f[8].toDouble(); m.clarity = f[9].toDouble();
+                if (f.size() == 15) {
+                    m.warmth = f[10].toDouble(); m.saturation = f[11].toDouble();
+                    m.density = std::clamp(f[12].toDouble(), 0.0, 100.0); m.autoMask = f[13].toInt() != 0;
+                    m.ai = std::clamp(f[14].toInt(), 0, 4);
+                }
+                if (m.type == 3)
+                    for (const QString &ds : body.section('|', 1).split('/', Qt::SkipEmptyParts)) {
+                        const QStringList d = ds.split(':');
+                        if (d.size() == 6 && m.dabs.size() < 20000)
+                            m.dabs.push_back({d[0].toDouble(), d[1].toDouble(), std::clamp(d[2].toDouble(), 0.0005, 1.0),
+                                              std::clamp(d[3].toDouble(), 0.0, 100.0), std::clamp(d[4].toDouble(), 0.0, 100.0), d[5] == QLatin1String("1")});
+                    }
+                if (m.type == 4 && m.ai == 0) m.ai = 1;
                 a.masks.push_back(m);
+            }
+        }
+        if (k == QLatin1String("spot")) {
+            const QStringList f = kv.section('=', 1).split(',');
+            if (f.size() == 8 && a.spots.size() < 500) {
+                Spot sp{std::clamp(f[0].toDouble(), 0.0, 1.0), std::clamp(f[1].toDouble(), 0.0, 1.0), std::clamp(f[2].toDouble(), 0.001, 0.5),
+                        std::clamp(f[3].toDouble(), 0.0, 1.0), std::clamp(f[4].toDouble(), 0.0, 1.0)};
+                sp.feather = std::clamp(f[5].toDouble(), 0.0, 100.0); sp.opacity = std::clamp(f[6].toDouble(), 0.0, 100.0);
+                sp.clone = f[7].toInt() != 0;
+                a.spots.push_back(sp);
             }
         }
     }
@@ -265,7 +306,7 @@ void skinSmooth(QImage &img, double k) {
 }
 
 // Adds k * (pixel - blurred) in luma, blurred = down/up-scaled copy; optional mask weight.
-void localContrast(QImage &img, double k, int divisor, bool midtones, const Adjust::Mask *mask = nullptr) {
+void localContrast(QImage &img, double k, int divisor, bool midtones, const float *map = nullptr) {
     const int w = img.width(), h = img.height();
     const QImage blur = blurred(img, divisor);
     uchar *const base = img.bits();
@@ -277,18 +318,192 @@ void localContrast(QImage &img, double k, int divisor, bool midtones, const Adju
         for (int x = 0; x < w; ++x) {
             const double l = luma16(row[x]), d = l - luma16(brow[x]);
             const double wgt = midtones ? std::max(0.0, 4 * (l / 65535) * (1 - l / 65535)) : 1.0;
-            const double add = k * d * wgt * (mask ? maskWeight(*mask, (x + 0.5) / w, (y + 0.5) / h) : 1.0);
+            const double add = k * d * wgt * (map ? double(map[size_t(y) * size_t(w) + size_t(x)]) : 1.0);
             row[x] = QRgba64::fromRgba64(to16(row[x].red() + add), to16(row[x].green() + add), to16(row[x].blue() + add), 65535);
         }
     }
 }
 }
 
+namespace {
+AiMaskFn g_ai = nullptr;
+inline double smoothStep(double t) { t = std::clamp(t, 0.0, 1.0); return t * t * (3 - 2 * t); }
+}
+
+void setAiMaskProvider(AiMaskFn fn) { g_ai = fn; }
+
+std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &ref) {
+    std::vector<float> map(size_t(std::max(0, w)) * size_t(std::max(0, h)), 0.f);
+    if (w <= 0 || h <= 0) return map;
+    if (m.type == 1 || m.type == 2) {
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) map[size_t(y) * size_t(w) + size_t(x)] = float(maskWeight(m, (x + 0.5) / w, (y + 0.5) / h));
+        return map;   // maskWeight already handles invert
+    }
+    if (m.type == 4) {
+        if (g_ai) {
+            std::vector<float> ai = g_ai(m.ai, ref, w, h);
+            if (ai.size() == map.size()) map = std::move(ai);
+        }
+    } else {
+        QImage rr;
+        if (m.autoMask && !ref.isNull()) rr = ref.scaled(w, h).convertToFormat(QImage::Format_RGBX64);
+        const double shortEdge = std::min(w, h);
+        for (const Adjust::Dab &d : m.dabs) {
+            const double rp = std::max(0.5, d.r * shortEdge), cx = d.x * w, cy = d.y * h;
+            const int x0 = std::max(0, int(cx - rp)), x1 = std::min(w - 1, int(cx + rp) + 1);
+            const int y0 = std::max(0, int(cy - rp)), y1 = std::min(h - 1, int(cy + rp) + 1);
+            if (x0 > x1 || y0 > y1) continue;
+            const double inner = 1 - d.feather / 100, flow = d.flow / 100;
+            QRgba64 c0{};
+            if (!rr.isNull()) c0 = reinterpret_cast<const QRgba64 *>(rr.constScanLine(std::clamp(int(cy), 0, h - 1)))[std::clamp(int(cx), 0, w - 1)];
+            for (int y = y0; y <= y1; ++y) {
+                const QRgba64 *rrow = rr.isNull() ? nullptr : reinterpret_cast<const QRgba64 *>(rr.constScanLine(y));
+                for (int x = x0; x <= x1; ++x) {
+                    const double dist = std::hypot(x + 0.5 - cx, y + 0.5 - cy) / rp;
+                    if (dist >= 1) continue;
+                    double a = flow * (dist <= inner ? 1 : 1 - smoothStep((dist - inner) / std::max(1e-6, 1 - inner)));
+                    if (rrow) {   // edge-aware: only colours close to the dab centre
+                        const double dr = (rrow[x].red() - c0.red()) / 65535.0, dg = (rrow[x].green() - c0.green()) / 65535.0,
+                                     db = (rrow[x].blue() - c0.blue()) / 65535.0;
+                        a *= std::exp(-(dr * dr + dg * dg + db * db) / (2 * 0.06 * 0.06));
+                    }
+                    float &v = map[size_t(y) * size_t(w) + size_t(x)];
+                    v = d.erase ? float(v * (1 - a)) : float(v + a * (1 - v));
+                }
+            }
+        }
+    }
+    const float cap = float(std::clamp(m.density, 0.0, 100.0) / 100);
+    for (float &v : map) { v = std::min(v, cap); if (m.invert) v = cap - v; }
+    return map;
+}
+
+QPointF frameToSource(const Adjust &a, QSizeF src, QPointF p) {
+    const double W = src.width(), H = src.height();
+    if (W <= 0 || H <= 0) return p;
+    double rw = W, rh = H;   // straightened (auto-cropped) frame size
+    const double th = std::abs(a.angle) * M_PI / 180;
+    double scale = 1;
+    if (std::abs(a.angle) > 1e-3) { scale = 1 / (std::cos(th) + std::sin(th) * std::max(W / H, H / W)); rw = W * scale; rh = H * scale; }
+    const double l = std::clamp(a.cropL, 0.0, 45.0) / 100, t = std::clamp(a.cropT, 0.0, 45.0) / 100;
+    const double r = std::clamp(a.cropR, 0.0, 45.0) / 100, b = std::clamp(a.cropB, 0.0, 45.0) / 100;
+    // Point in the straightened frame, relative to its centre, in source pixels.
+    const double fx = (l + p.x() * (1 - l - r)) * rw - rw / 2, fy = (t + p.y() * (1 - t - b)) * rh - rh / 2;
+    const double ang = -a.angle * M_PI / 180;   // undo the rotation
+    const double sx = fx * std::cos(ang) - fy * std::sin(ang), sy = fx * std::sin(ang) + fy * std::cos(ang);
+    return {(sx + W / 2) / W, (sy + H / 2) / H};
+}
+
+QPointF sourceToFrame(const Adjust &a, QSizeF src, QPointF p) {
+    const double W = src.width(), H = src.height();
+    if (W <= 0 || H <= 0) return p;
+    double rw = W, rh = H;
+    const double th = std::abs(a.angle) * M_PI / 180;
+    if (std::abs(a.angle) > 1e-3) { const double scale = 1 / (std::cos(th) + std::sin(th) * std::max(W / H, H / W)); rw = W * scale; rh = H * scale; }
+    const double l = std::clamp(a.cropL, 0.0, 45.0) / 100, t = std::clamp(a.cropT, 0.0, 45.0) / 100;
+    const double r = std::clamp(a.cropR, 0.0, 45.0) / 100, b = std::clamp(a.cropB, 0.0, 45.0) / 100;
+    const double sx = p.x() * W - W / 2, sy = p.y() * H - H / 2, ang = a.angle * M_PI / 180;
+    const double fx = sx * std::cos(ang) - sy * std::sin(ang) + rw / 2, fy = sx * std::sin(ang) + sy * std::cos(ang) + rh / 2;
+    return {(fx / rw - l) / std::max(1e-6, 1 - l - r), (fy / rh - t) / std::max(1e-6, 1 - t - b)};
+}
+
+namespace {
+// Mean colour (16-bit) of a ring r..1.4r around (cx,cy), in pixels.
+std::array<double, 3> ringMean(const QImage &img, double cx, double cy, double r, double *var = nullptr) {
+    std::array<double, 3> s{0, 0, 0};
+    double s2 = 0;
+    int n = 0;
+    const int steps = std::max(16, int(r * 2));
+    for (int ring = 0; ring < 3; ++ring) {
+        const double rr = r * (1.1 + 0.15 * ring);
+        for (int i = 0; i < steps; ++i) {
+            const int x = int(cx + rr * std::cos(2 * M_PI * i / steps)), y = int(cy + rr * std::sin(2 * M_PI * i / steps));
+            if (x < 0 || y < 0 || x >= img.width() || y >= img.height()) continue;
+            const QRgba64 p = reinterpret_cast<const QRgba64 *>(img.constScanLine(y))[x];
+            s[0] += p.red(); s[1] += p.green(); s[2] += p.blue(); s2 += double(p.green()) * p.green(); ++n;
+        }
+    }
+    if (n == 0) return {0, 0, 0};
+    for (double &v : s) v /= n;
+    if (var) *var = s2 / n - s[1] * s[1];
+    return s;
+}
+// Variance of the green channel inside a disc (lower = cleaner source).
+double discVar(const QImage &img, double cx, double cy, double r) {
+    double s = 0, s2 = 0; int n = 0;
+    const int step = std::max(1, int(r / 8));
+    for (int y = int(cy - r); y <= int(cy + r); y += step)
+        for (int x = int(cx - r); x <= int(cx + r); x += step) {
+            if (x < 0 || y < 0 || x >= img.width() || y >= img.height() || std::hypot(x - cx, y - cy) > r) continue;
+            const double g = reinterpret_cast<const QRgba64 *>(img.constScanLine(y))[x].green();
+            s += g; s2 += g * g; ++n;
+        }
+    return n ? s2 / n - (s / n) * (s / n) : 1e18;
+}
+}
+
+QPointF autoSpotSource(const QImage &src, QPointF c, double r) {
+    const QImage img = src.convertToFormat(QImage::Format_RGBX64);
+    const double W = img.width(), H = img.height(), rp = std::max(1.0, r * std::min(W, H)), cx = c.x() * W, cy = c.y() * H;
+    const std::array<double, 3> target = ringMean(img, cx, cy, rp);
+    double best = 1e300;
+    QPointF bestP(std::clamp((cx + 2.5 * rp) / W, 0.0, 1.0), c.y());
+    for (double dist : {2.2, 3.0, 4.0})
+        for (int i = 0; i < 12; ++i) {
+            const double sx = cx + dist * rp * std::cos(2 * M_PI * i / 12), sy = cy + dist * rp * std::sin(2 * M_PI * i / 12);
+            if (sx - rp < 0 || sy - rp < 0 || sx + rp >= W || sy + rp >= H) continue;
+            const std::array<double, 3> m = ringMean(img, sx, sy, rp);
+            const double colour = (m[0] - target[0]) * (m[0] - target[0]) + (m[1] - target[1]) * (m[1] - target[1]) + (m[2] - target[2]) * (m[2] - target[2]);
+            const double cost = colour + 2 * discVar(img, sx, sy, rp) + dist * 1e4;
+            if (cost < best) { best = cost; bestP = QPointF(sx / W, sy / H); }
+        }
+    return bestP;
+}
+
+void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
+    if (spots.isEmpty() || img.isNull()) return;
+    const bool deep = img.depth() == 64;
+    QImage work = img.convertToFormat(QImage::Format_RGBX64);
+    const double W = work.width(), H = work.height(), shortEdge = std::min(W, H);
+    for (const Adjust::Spot &sp : spots) {
+        const QImage before = work.copy();   // sources read the image as it was before this spot
+        const double rp = std::max(1.0, sp.r * shortEdge), cx = sp.x * W, cy = sp.y * H, sx = sp.sx * W, sy = sp.sy * H;
+        const double inner = 1 - sp.feather / 100, op = sp.opacity / 100;
+        // Heal: shift the source's colour so its surroundings match the destination's (seamless low-frequency match).
+        std::array<double, 3> off{0, 0, 0};
+        if (!sp.clone) {
+            const auto d = ringMean(before, cx, cy, rp), s = ringMean(before, sx, sy, rp);
+            for (int i = 0; i < 3; ++i) off[size_t(i)] = d[size_t(i)] - s[size_t(i)];
+        }
+        const int x0 = std::max(0, int(cx - rp)), x1 = std::min(int(W) - 1, int(cx + rp) + 1);
+        const int y0 = std::max(0, int(cy - rp)), y1 = std::min(int(H) - 1, int(cy + rp) + 1);
+        for (int y = y0; y <= y1; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(work.scanLine(y));
+            for (int x = x0; x <= x1; ++x) {
+                const double dist = std::hypot(x + 0.5 - cx, y + 0.5 - cy) / rp;
+                if (dist >= 1) continue;
+                const double a = op * (dist <= inner ? 1 : 1 - smoothStep((dist - inner) / std::max(1e-6, 1 - inner)));
+                const int qx = std::clamp(int(x + sx - cx), 0, int(W) - 1), qy = std::clamp(int(y + sy - cy), 0, int(H) - 1);
+                const QRgba64 s = reinterpret_cast<const QRgba64 *>(before.constScanLine(qy))[qx];
+                const double v[3] = {s.red() + off[0], s.green() + off[1], s.blue() + off[2]};
+                row[x] = QRgba64::fromRgba64(to16(row[x].red() * (1 - a) + v[0] * a), to16(row[x].green() * (1 - a) + v[1] * a),
+                                             to16(row[x].blue() * (1 - a) + v[2] * a), 65535);
+            }
+        }
+    }
+    img = deep ? work : work.convertToFormat(QImage::Format_RGB32);
+}
+
 QImage applyAdjust(const QImage &src, const Adjust &a) {
     if (a.isIdentity() || src.isNull()) return src;
     const bool deep = src.depth() == 64;
-    QImage img = applyGeometry(src, a).convertToFormat(QImage::Format_RGBX64);
+    QImage img;
+    if (!a.spots.isEmpty()) { QImage healed = src; applySpots(healed, a.spots); img = applyGeometry(healed, a).convertToFormat(QImage::Format_RGBX64); }
+    else img = applyGeometry(src, a).convertToFormat(QImage::Format_RGBX64);
     img.detach();
+    const QImage maskRef = a.masks.isEmpty() ? QImage() : img.copy();   // what the masks were drawn on
 
     // Per-channel LUTs (14-bit index, 16-bit output): linear exposure + white
     // balance, then tone and the tone curve in gamma space.
@@ -348,13 +563,30 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
     if (std::abs(a.clarity) > 1e-6) localContrast(img, a.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true);
     if (std::abs(a.texture) > 1e-6) localContrast(img, a.texture / 100 * 0.8, qMax(2, shortEdge / 300), false);
     for (const Adjust::Mask &m : a.masks) {
+        const std::vector<float> map = maskMap(m, width, height, maskRef);
+        const float *const M = map.data();
+        if (std::abs(m.warmth) > 1e-6 || std::abs(m.saturation) > 1e-6) {
+            const double mw = m.warmth * kWarm, ms = m.saturation / 100;
+#pragma omp parallel for schedule(static)
+            for (int y = 0; y < height; ++y) {
+                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+                for (int x = 0; x < width; ++x) {
+                    const double wgt = M[size_t(y) * size_t(width) + size_t(x)];
+                    if (wgt < 1e-3) continue;
+                    double r = row[x].red() * (1 + mw * wgt), g = row[x].green(), b = row[x].blue() * (1 - mw * wgt);
+                    const double l = 0.2126 * r + 0.7152 * g + 0.0722 * b, k = 1 + ms * wgt;
+                    r = l + (r - l) * k; g = l + (g - l) * k; b = l + (b - l) * k;
+                    row[x] = QRgba64::fromRgba64(to16(r), to16(g), to16(b), 65535);
+                }
+            }
+        }
         if (std::abs(m.exposure) > 1e-6 || std::abs(m.shadows) > 1e-6) {
             const double ev = m.exposure, sh = m.shadows / 100;
 #pragma omp parallel for schedule(static)
             for (int y = 0; y < height; ++y) {
                 auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
                 for (int x = 0; x < width; ++x) {
-                    const double wgt = maskWeight(m, (x + 0.5) / width, (y + 0.5) / height);
+                    const double wgt = M[size_t(y) * size_t(width) + size_t(x)];
                     if (wgt < 1e-3) continue;
                     const double mg = std::pow(2.0, ev * wgt / 2.2);   // EV in gamma space
                     quint16 out[3];
@@ -369,7 +601,7 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
                 }
             }
         }
-        if (std::abs(m.clarity) > 1e-6) localContrast(img, m.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true, &m);
+        if (std::abs(m.clarity) > 1e-6) localContrast(img, m.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true, M);
     }
     return deep ? img : img.convertToFormat(QImage::Format_RGB32);
 }
@@ -515,6 +747,6 @@ Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
     }
     if (g & SyncPresence) { dst.clarity = src.clarity; dst.texture = src.texture; dst.smooth = src.smooth; }
     if (g & SyncCrop) { dst.angle = src.angle; dst.cropL = src.cropL; dst.cropT = src.cropT; dst.cropR = src.cropR; dst.cropB = src.cropB; }
-    if (g & SyncMasks) dst.masks = src.masks;
+    if (g & SyncMasks) dst.masks = src.masks;   // spots are per photo and never synced
     return dst;
 }
