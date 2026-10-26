@@ -235,5 +235,4 @@ Still to do in Stage 0: install the Qt for Android kit and build the hello-world
 Launch: `~/Android/Sdk/emulator/emulator -avd s25-sim -no-window -no-audio -no-snapshot -gpu swiftshader_indirect`.
 
 ## Open questions
-1. OK to create a Play Console account in his name ($25, ID verification)? Only he can do the sign-up and payment.
-2. OK to download the ~2.46 GB Android 17 emulator image (plus the emulator package) onto Aegis?
+None right now. All earlier questions are answered (see Decisions).
