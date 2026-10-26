@@ -16,6 +16,10 @@
 | Escaping/stripping XML-forbidden characters in XMP | LightCraft v0.14 fix | `xmp.cpp` escape helpers |
 | Smart albums (saved searches) | LightCraft | `MainWindow::saveSmartAlbum`, catalog `collections` |
 | Monotone tone curve (Fritsch–Carlson interpolation) | Fritsch & Carlson, 1980 (published method) | `develop.cpp` `evalCurve` |
+| Point curve with Fritsch–Carlson monotone interpolation, radial/linear graduated masks, aspect-locked crop and a straighten line | Lightroom Classic / darktable workflow (behaviour only) | `develop.cpp`, `imageview.cpp`, `panels.cpp` |
+| Skin smoothing by frequency separation (a common retouching technique), limited to a skin-tone weight | retouching practice | `develop.cpp` `skinSmooth` |
+| Grey-world / near-neutral white balance | Buchsbaum, 1980 (published method) | `develop.cpp` `autoWhiteBalance` |
+| Adobe RGB (1998) ICC profile via `QColorSpace`; baseline TIFF 6.0 writer (own code) | Qt 6, TIFF 6.0 specification | `exporter.cpp` `writeTiff16` |
 | Sharpness by Laplacian variance | Pech-Pacheco et al., 2000 (published method) | `analysis.cpp` |
 | Prefetching the full-resolution image before zoom is requested | darktable 5.4 (pre-calculating a larger area on zoom) | `MainWindow::requestFull` dwell prefetch |
 | Workspaces and local AI masks (SAM-style, ONNX, CPU first): roadmap | darktable 5.4/5.6 ([5.6.0 notes](https://github.com/darktable-org/darktable/releases/tag/release-5.6.0)) | ROADMAP Phase 5 |

@@ -34,8 +34,8 @@ darktable read.
   Develop settings are stored in the catalog and the XMP (`kodawari:Develop`).
 - **Presets.** Import Lightroom/Camera Raw `.xmp` presets. Mapped settings apply, and anything not yet supported is listed.
   You can also save your own presets.
-- **Export (Ctrl+Shift+E).** Profiles are Web 2048/q85, Client full/q95, Instagram 1350/q90 and Proof 1600 with a watermark.
-  Output is an sRGB JPEG with metadata stripped (no GPS), and existing files are never overwritten.
+- **Export (Ctrl+Shift+E).** Profiles are Web 2048/q85, Client full/q95, Instagram 1350/q90 and Proof 1600 with a watermark
+  (Print, 16-bit TIFF, added in 0.4). Output is an sRGB JPEG with metadata stripped (no GPS), and existing files are never overwritten.
   From the command line: `kodawari SHOOT --export web --out DIR` exports the picks.
 - **Sidecars (Ctrl+,).** By default every folder Kodawari works in gets a hidden `.kodawari/`
   subfolder holding `NAME.EXT.xmp` for each photo (ratings, labels, picks, keywords, develop settings),
@@ -73,6 +73,26 @@ darktable read.
 
 ![library](docs/screenshots/library.png)
 ![develop](docs/screenshots/develop.png)
+
+## 0.4 additions
+- **Crop on the photo (R).** Eight handles plus drag-to-move, rule-of-thirds guides and an aspect lock
+  (free, 4:5, 1:1, 3:2, 16:9). **Ctrl+drag** along a horizon or vertical to straighten. Enter or Esc finishes.
+- **Point curve.** 2–8 points (monotone, no overshoot) in the develop panel. Double-click or right-click removes a point.
+- **Local adjustments.** Radial and linear masks with on-image handles, each with its own exposure, shadows and clarity,
+  plus feather and invert.
+- **Skin smoothing.** Frequency separation limited to skin tones, so eyes, hair and fabric keep their texture.
+- **Auto WB and Auto tone.** Auto WB neutralises near-neutral mid-tones (a grey-world fallback); warmth ±100 is
+  now a ±40% red/blue gain, so tungsten casts are corrected without hitting the limit.
+- **Presets.** Ten built-in starting looks (Bright & airy, Warm skin, Moody low-key, Clean beach, Soft glow,
+  Golden hour, Film matte, Pool blue, Classic B&W, Skin retouch). The preset browser shows each look on the current
+  photo, with a large preview on hover. Presets never change a photo's crop.
+- **Sync settings (Ctrl+Shift+S)** across the selection by group: light, curve, colour, presence, crop, masks. One undo step.
+- **Export.** A PNG logo watermark (9 positions, size as % of the long edge, opacity); a **Print** profile that writes
+  full-size 16-bit TIFF with an embedded Adobe RGB (1998) profile; and **All picks (ignore filters)** for batch export.
+
+![crop](docs/screenshots/crop.png)
+![masks](docs/screenshots/masks.png)
+![presets](docs/screenshots/presets.png)
 
 ## Build and run
 ```

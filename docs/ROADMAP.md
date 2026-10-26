@@ -39,10 +39,17 @@ Start by driving a proven engine instead of writing one:
 RAW+JPEG pairing, library sidebar, collections and smart albums, filter bar and sort, colour labels 6–9,
 Find Similar (dHash), sharpness score with zoom-to-focus, lens info, watch folder.
 
+## Done in 0.4
+Crop handles with an aspect lock and a straighten line, a 2–8 point curve, radial and linear masks
+(exposure, shadows, clarity), skin smoothing, Auto WB and Auto tone, 10 built-in presets with a hover-preview
+browser, sync by group, PNG watermarks, the Print profile (16-bit TIFF, Adobe RGB) and all-picks export.
+
 ## Still open
 - Eye-open / blink detection: skipped; no cheap method without a large face model.
-- Print profile (16-bit TIFF, Adobe RGB), PNG watermarks with position/opacity.
-- Interactive crop handles and an on-image curve editor (0.3 uses sliders).
+- An on-image curve editor (0.4's point curve lives in the develop panel).
+- Brush masks, spot heal/clone, and AI subject/skin masks (Phase 5).
+- A native TOML preset file format (built-in presets live in code; user presets are ACR `.xmp`).
+- TIFF compression (0.4 writes uncompressed baseline TIFF, about 6 bytes per pixel).
 - Peak memory during a full 24–26 MP RAW decode is ~0.75 GB (LibRaw working buffers).
 
 ## Phase 5: masks
