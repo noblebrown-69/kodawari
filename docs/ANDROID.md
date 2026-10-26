@@ -64,7 +64,7 @@ r27 (Qt's NDK) add `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`
    - Tools in order: preset strip with thumbnails; exposure, warmth/tint, contrast and shadows sliders; crop and straighten;
      spot heal/clone; skin smoothing; brush mask.
 3. **Export / share.**
-   - Render at full resolution from the original (not the proxy), at a post-friendly size such as 2048 px long edge,
+   - Render at full resolution from the original (not the proxy), at the chosen IG/X preset (see Export presets),
      JPEG q≈90, sRGB. Then hand it to the Android share sheet with `ACTION_SEND` and a FileProvider URI
      (https://developer.android.com/training/sharing/send).
    - Strip GPS by default, and keep camera/date EXIF as a per-profile choice (the same rules as desktop export).
@@ -73,14 +73,29 @@ r27 (Qt's NDK) add `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`
 ## Formats
 - **JPEG:** Qt's own decoder. **HEIC/HEIF:** decode with Android's ImageDecoder (HEIF decode is device-optional from Android 9; check `ImageDecoder.isMimeTypeSupported("image/heif")`; 10-bit needs HEVC Main10)
   (https://developer.android.com/media/platform/supported-formats) through JNI, because Qt's own HEIF plugin isn't available on Android *(unverified)*.
-- **Ultra HDR** (Samsung's "Super HDR" uses it): a JPEG with a gain map. Legacy readers show the SDR base image
+- **HDR, decided for Noble:** in plain words, some Samsung shots carry hidden extra brightness data for HDR screens,
+  and Instagram/X don't reliably show it, so Kodawari **edits and exports a normal (SDR) photo that looks the same everywhere**.
+  Technically: Samsung "Super HDR" uses the Ultra HDR format, a JPEG with a gain map; legacy readers show the SDR base
   (https://developer.android.com/media/grow/ultra-hdr , https://developer.android.com/media/platform/hdr-image-format).
-  v1: edit the SDR base and export SDR, dropping the gain map. Later: re-encode the gain map with libultrahdr (https://github.com/google/libultrahdr).
-- **Expert RAW DNG:** Samsung says it saves JPEG plus linear 16-bit DNG
-  (https://www.samsung.com/jp/support/mobile-devices/professional-photography-with-galaxy-expert-raw-app/).
-  Newer files use JPEG XL compression inside the DNG, which some tools can't read yet
-  (https://github.com/ImageMagick/ImageMagick/issues/8387). Need a LibRaw build with JPEG XL DNG support
-  (https://www.libraw.org/docs). Mark DNG as stage 5 until tested.
+  We edit the SDR base and drop the gain map on export.
+- **Colour (so exports don't look flat):** read the embedded ICC profile (sRGB or Display P3 *(that Samsung tags P3
+  is unverified; handle both)*), edit in a wide internal space, and convert to **sRGB with an embedded sRGB profile** on export.
+  Instagram converts other colour spaces to sRGB anyway
+  (https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/), so doing it
+  ourselves avoids a second, uncontrolled conversion. Test: the same image exported from Gallery and from Kodawari should match side by side.
+- **Expert RAW DNG:** late and optional. Noble shoots with the regular Samsung camera app. (If ever needed, newer
+  Expert RAW DNGs use JPEG XL inside, https://github.com/ImageMagick/ImageMagick/issues/8387 , and need a LibRaw build that supports it.)
+
+## Export presets (Instagram and X)
+| Preset | Size | Format | Limit (source) |
+|---|---|---|---|
+| IG portrait 4:5 | 1080×1350 | JPEG q90, sRGB | IG keeps up to 1080 px wide, ratio 1.91:1–4:5 (https://help.instagram.com/1631821640426723/); 8 MB max via API (https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/) |
+| IG square 1:1 | 1080×1080 | JPEG q90 | same |
+| IG story 9:16 | 1080×1920 | JPEG q90 | 9:16 recommended, 8 MB (same API page) |
+| X landscape 16:9 | 1600×900 | JPEG q90 | images ≤ 5 MB (https://docs.x.com/x-api/media/quickstart/best-practices) |
+| X portrait 4:5 | 1080×1350 | JPEG q90 | ≤ 5 MB; that X shows 3:4–2:1 uncropped is from third-party guides *(unverified from X)* |
+The exporter checks the file size and steps quality down (90→85→80) if a file would exceed the cap. At these sizes,
+q90 should land around 0.5–1.5 MB *(estimate)*. GPS is stripped by default.
 
 ## Memory, speed and AI
 - **Memory:** 12 GB phone, but Android 17 enforces per-app limits (see link above); query `ActivityManager.getMemoryClass`.
@@ -100,17 +115,64 @@ r27 (Qt's NDK) add `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`
 - **S Pen:** Qt reports stylus input as a pen-type `QPointingDevice` with pressure *(unverified on Samsung)*.
   If it works, pen = brush with pressure-controlled flow and finger = pan. That's cheap, so it's in stage 3.
 
-## Install (sideload)
-- Build a signed APK, and copy it to the phone over Tailscale/Dropbox or with `adb install`.
-- Samsung **Auto Blocker** blocks non-store installs until turned off: Settings > Security and privacy > Auto Blocker
-  (https://www.samsung.com/us/support/answer/ANS10003636/). Also allow "Install unknown apps" for the source app
+## Install (as wireless as possible)
+**Recommended: a Google Play internal testing track, private to Noble.**
+- Play Console account: **US$25 one-time**, with ID verification, and personal accounts must verify an Android device
+  through the Play Console app (https://support.google.com/googleplay/android-developer/answer/6112435).
+- **Internal testing:** up to 100 testers added by email list; builds are usually available within seconds; no
+  testing requirement to use it; and internal tracks are exempt from the Data safety section
+  (https://support.google.com/googleplay/android-developer/answer/9845334 ,
+  https://support.google.com/googleplay/android-developer/answer/14151465). Noble adds his own Google account,
+  opens the opt-in link once, then installs and updates from the Play Store like any app, fully wireless.
+- **A public store listing is optional:** a personal account created after 13 Nov 2023 needs a closed test with
+  **12 testers opted in for 14 consecutive days** before production access (answer/14151465 above). Not needed for his own use.
+- **Build:** Qt produces signed AABs (`-DQT_ANDROID_SIGN_AAB=ON`) for Play (https://doc.qt.io/qt-6/android-publishing-to-googleplay.html).
+- **Developer verification:** apps distributed via Play are registered automatically
+  (https://developer.android.com/developer-verification/guides).
+- **Data safety form:** required only for a production listing. Our answer would be "no data collected or shared",
+  since the app has no network calls unless sync is on (https://support.google.com/googleplay/android-developer/answer/10787469).
+- **Privacy:** the Play upload contains app code only, never photos.
+
+**Alternative: Samsung Galaxy Store** via Seller Portal (https://seller.samsungapps.com/). It needs app review;
+fees and beta-testing options are *(unverified)*. It's not worth it over Play internal testing.
+
+**Fallback: sideload.**
+- Copy the APK through Dropbox, or install wirelessly with `adb pair` / `adb connect` over Wi-Fi or Tailscale
+  (https://developer.android.com/tools/adb#connect-to-a-device-over-wi-fi).
+- Samsung **Auto Blocker** must be off (Settings > Security and privacy > Auto Blocker,
+  https://www.samsung.com/us/support/answer/ANS10003636/), and "Install unknown apps" allowed for Dropbox
   (https://developer.android.com/distribute/marketing-tools/alternative-distribution).
-- **Android developer verification (2026):** unregistered apps still install through `adb`, or through the "advanced flow"
-  (developer options, a one-time 24-hour wait). A free limited-distribution account covers up to 20 devices
-  (https://developer.android.com/developer-verification/guides ,
-  https://developer.android.com/blog/posts/android-developer-verification-building-a-safer-ecosystem-together).
-  Store registration is currently required only in BR/ID/SG/TH, with a global rollout in 2027 or later. Recommended:
-  `adb install` from Aegis over USB or wireless debugging, or a limited-distribution account if the rules reach the US.
+- Unregistered APKs still install through adb, or through the 2026 "advanced flow" (one-time 24-hour wait)
+  (https://developer.android.com/blog/posts/android-developer-verification-building-a-safer-ecosystem-together).
+
+## Emulation on Aegis
+- **Checked 2026-10-26:** `/dev/kvm` exists and `user` is in the `kvm` group; the CPU has virtualisation
+  (24 threads with vmx/svm); 30 GB RAM; 382 GB disk free. Not installed yet: `emulator` (37.2.12) and any system image.
+- **Images available** (`sdkmanager --list`): Android 36/36.1 Google APIs and Play images, including **16 KB page-size**
+  `ps16k` variants, and `android-37.2;google_apis_playstore_ps16k;x86_64` (Android 17). The Android 17 16 KB x86_64 image
+  is **~2.46 GB**, so it isn't downloaded yet, pending approval. Recommended: that image, which tests API 37 and 16 KB pages at once.
+- **Acceleration:** KVM on Linux (https://developer.android.com/studio/run/emulator-acceleration). Runs headless
+  from the command line (https://developer.android.com/studio/run/emulator-commandline).
+- **"S25-like" AVD:** a custom hardware profile at 1440×3120, ~500 dpi, 12 GB RAM configured (`hw.ramSize=12288`,
+  capped by the host's 30 GB), arm64 app code via the x86_64 image's ARM translation *(unverified for Qt .so files; build an x86_64 ABI too for the emulator)*.
+- **Can't be emulated:**
+  - Snapdragon speed: emulator timings are not phone timings.
+  - S Pen pressure.
+  - The real Samsung camera, Gallery, One UI and Auto Blocker.
+  - Samsung's HEIC/Super HDR output exactly as the phone writes it.
+  - Real thermal throttling.
+- **Test images:** only **public sample photos** (e.g. the repo's existing public samples, or CC0 test images),
+  pushed with `adb push` into `/sdcard/DCIM/Camera` and then a media scan. **Never Noble's photos.**
+- **Smoke test** (scripted, `tools/android-smoke.sh` later):
+  1. Boot the AVD headless and `adb install` the app.
+  2. Push 3 public JPEGs, 1 HEIC and 1 P3-tagged JPEG.
+  3. Launch "Edit latest" via the shortcut intent and check that the newest image opens.
+  4. Apply a preset, exposure +0.5, a 4:5 crop and one heal tap via `adb shell input`.
+  5. Export the IG 4:5 preset, pull it back, and check 1080×1350, sRGB profile, no GPS and < 8 MB.
+  6. Send an image in via `am start -a android.intent.action.SEND`, and check it opens.
+  7. Rotate, background and restore the app, and check that undo survives.
+  8. Check the 16 KB alignment of every .so (`llvm-readelf -l`).
+  9. Repeat on the Android 16 image.
 
 ## Licensing
 Qt is LGPLv3 (https://doc.qt.io/qt-6/licensing.html). For a personal sideloaded app this is trivial. If it is ever
@@ -135,23 +197,23 @@ Posting is his explicit act through the share sheet.
 ## Staged plan
 | Stage | Work | Estimate |
 |---|---|---|
-| 0 | Install the NDK r27c and Qt 6.x Android (arm64) kits on Aegis; build a hello-world APK, check 16 KB alignment, adb-install it | 0.5–1 day |
-| 1 | Split `kodawari-core` out of src/ (desktop keeps passing self-test) | 1–2 days |
-| 2 | Minimal phone app: open latest, Photo Picker, share target; presets, exposure/warmth/contrast; crop/straighten; share-sheet export with GPS stripped | 4–6 days |
-| 3 | Spot heal/clone, brush mask, skin smoothing, touch gestures and undo, S Pen | 4–6 days |
-| 4 | HEIC via ImageDecoder, Ultra HDR SDR path, export profiles | 2–3 days |
-| 5 | Expert RAW DNG (LibRaw with JPEG XL), on-device speed and memory tuning | 3–5 days |
+| 0 | NDK r27c + Qt Android kits; emulator + Android 17 16 KB image (~2.5 GB, needs approval); hello-world APK/AAB with the AVD smoke test | 1 day |
+| 1 | Split `kodawari-core` out of src/ | 1–2 days |
+| 2 | Minimal app: open latest, Photo Picker, share target; presets, exposure/warmth/contrast; crop with IG/X aspect presets; share-sheet export (sRGB, GPS stripped, size caps) | 4–6 days |
+| 3 | Play Console setup (Noble pays the $25 and verifies his ID) + internal testing track, so updates arrive wirelessly | 0.5 day plus Google review time |
+| 4 | Spot heal/clone, brush mask, skin smoothing, gestures and undo, S Pen | 4–6 days |
+| 5 | HEIC, Ultra HDR → SDR, the P3 → sRGB colour check on a real phone | 2–3 days |
 | 6 (optional) | AI masks (ONNX CPU, small model) | 3–4 days |
 | 7 (optional) | Sync back to Aegis and edit packs | 2–3 days |
-Stages 0–3 give a usable field app in about 2–3 weeks.
+| 8 (optional, late) | Expert RAW DNG | 3–5 days |
+Stages 0–4 give a usable field app on his phone via Play in about 2.5–3 weeks.
 
 ## Toolchain on Aegis (checked 2026-10-26)
 Present: `~/Android/Sdk` (cmdline-tools, platform-tools, build-tools, platforms) and JDK 17 (which Qt 6.10 requires).
 Missing: the NDK and Qt for Android. They can be installed with `sdkmanager "ndk;27.2.12479018"` and Qt's installer or `aqt`. Disk: 382 GB free.
 
 ## Open questions
-1. Which apps does he post to (Instagram, X, other)? That decides export sizes and aspect presets.
-2. Does he shoot Expert RAW in the field, or only JPEG/HEIC? (It decides whether stage 5 is needed early.)
-3. Should HDR posts stay HDR (Ultra HDR gain map) or always be SDR?
-4. Install route: `adb` over USB or wireless, or a free limited-distribution developer account?
-5. Is skin smoothing needed in v1, or is heal alone enough?
+1. OK to create a Play Console account in his name ($25, ID verification)? Only he can do the sign-up and payment.
+2. OK to download the ~2.46 GB Android 17 emulator image (plus the emulator package) onto Aegis?
+3. Is skin smoothing needed in v1, or is heal alone enough?
+4. Does he want a watermark on IG/X exports?
