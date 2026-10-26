@@ -121,8 +121,9 @@ darktable read.
 | Read-only run on a real library (JPEG/PNG) | 26,778 | 99.99% | 43 / 58 ms | 79 / 114 ms | 309 MB |
 
 Analysis (sharpness + hash) takes 0.6 ms per photo. The library run changed 0 files and created 0 `.kodawari`
-folders (checked by a before/after snapshot of every path, size and mtime). The 3 files that did not decode are
-damaged on disk. A develop pass with a point curve, 2 masks and skin smoothing takes 53 ms at 2048 px (78 ms with the 0.5 mask engine).
+folders (checked by a before/after snapshot of every path, size and mtime). Of the 3 files that did not decode,
+an independent check (Pillow) also fails on 2: one damaged JPEG and one that has no image signature. The third
+is still being looked into. A develop pass with a point curve, 2 masks and skin smoothing takes 53 ms at 2048 px (78 ms with the 0.5 mask engine).
 
 ## Build and run
 ```
