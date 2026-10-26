@@ -152,6 +152,7 @@ void constrainCrop(Adjust &a, double ratio, QSizeF size) {
 }
 
 namespace {
+constexpr double kWarm = 0.004, kTint = 0.003;
 // Samples up to ~40k pixels as 0..1 gamma RGB.
 template <typename F> void samplePixels(const QImage &img, F f) {
     if (img.isNull()) return;
@@ -178,9 +179,9 @@ void autoWhiteBalance(Adjust &a, const QImage &img) {
     if (n < 200) { sr = ar; sg = ag; sb = ab; n = all; }
     if (n == 0 || sr <= 0 || sb <= 0 || sg <= 0) return;
     const double S = sg / sr + sg / sb;
-    const double t = (S - 2) / (0.0012 * (1 + S));
-    const double gg = 1 - 0.0012 * t;
-    const double w = gg * (sg / sr - sg / sb) / 0.003;
+    const double t = (S - 2) / (kTint * (1 + S));
+    const double gg = 1 - kTint * t;
+    const double w = gg * (sg / sr - sg / sb) / (2 * kWarm);
     a.warmth = std::round(std::clamp(w, -100.0, 100.0));
     a.tint = std::round(std::clamp(t, -100.0, 100.0));
 }
@@ -292,7 +293,8 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
     // Per-channel LUTs (14-bit index, 16-bit output): linear exposure + white
     // balance, then tone and the tone curve in gamma space.
     const double gain = std::pow(2.0, a.exposure);
-    const double wb[3] = {1 + a.warmth * 0.0015 + a.tint * 0.0006, 1 - a.tint * 0.0012, 1 - a.warmth * 0.0015 + a.tint * 0.0006};
+    // Warmth +/-100 = +/-40% red/blue gain, tint +/-100 = +/-30% green (wide enough for indoor tungsten casts).
+    const double wb[3] = {1 + a.warmth * kWarm + a.tint * kTint / 2, 1 - a.tint * kTint, 1 - a.warmth * kWarm + a.tint * kTint / 2};
     const double c = a.contrast / 100, h = a.highlights / 100, s = a.shadows / 100;
     double ys[5];
     bool curve = false;
@@ -491,14 +493,14 @@ bool savePreset(const Preset &p) {
 QVector<Preset> builtinPresets() {
     auto mk = [](const char *name, const char *s) { return Preset{QString::fromUtf8(name), Adjust::parse(QString::fromLatin1(s)), {}}; };
     return {
-        mk("Bright & airy", "ev=0.35;con=-15;hi=-40;sh=35;warm=5;vib=10;sat=-8;skinlum=8;c0=6"),
-        mk("Warm skin", "warm=15;tint=3;vib=8;skinsat=-8;skinlum=6;sm=15"),
-        mk("Moody low-key", "ev=-0.25;con=20;hi=-30;sh=-10;warm=10;sat=-15;clar=10;c0=8;c100=-4;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0"),
-        mk("Clean beach", "ev=0.15;con=10;hi=-50;sh=20;warm=-5;vib=25;skinsat=-10;tex=10"),
+        mk("Bright & airy", "ev=0.35;con=-15;hi=-40;sh=35;warm=2;vib=10;sat=-8;skinlum=8;c0=6"),
+        mk("Warm skin", "warm=6;tint=3;vib=8;skinsat=-8;skinlum=6;sm=15"),
+        mk("Moody low-key", "ev=-0.25;con=20;hi=-30;sh=-10;warm=4;sat=-15;clar=10;c0=8;c100=-4;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0"),
+        mk("Clean beach", "ev=0.15;con=10;hi=-50;sh=20;warm=-2;vib=25;skinsat=-10;tex=10"),
         mk("Soft glow", "con=-20;hi=-20;sh=15;clar=-25;skinlum=5;sm=25"),
-        mk("Golden hour", "warm=30;tint=5;vib=15;hi=-20;c0=5;skinsat=-5"),
-        mk("Film matte", "con=-10;sat=-20;warm=6;c0=10;c25=3;c100=-6"),
-        mk("Pool blue", "warm=-12;vib=30;skinsat=-15;skinlum=5;hi=-25;con=8"),
+        mk("Golden hour", "warm=11;tint=2;vib=15;hi=-20;c0=5;skinsat=-5"),
+        mk("Film matte", "con=-10;sat=-20;warm=2;c0=10;c25=3;c100=-6"),
+        mk("Pool blue", "warm=-5;vib=30;skinsat=-15;skinlum=5;hi=-25;con=8"),
         mk("Classic B&W", "sat=-100;con=25;clar=15;c0=-3"),
         mk("Skin retouch", "sm=45;tex=-10;skinsat=-6;skinlum=4"),
     };

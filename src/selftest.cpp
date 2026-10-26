@@ -373,10 +373,10 @@ int runSelfTest(const QString &samplesDir) {
         check(rng(so2, 200) < rng(skinImg, 200) * 0.7 && rng(so2, 800) == rng(skinImg, 800),
               QStringLiteral("skin smoothing: skin blotch range %1 -> %2, grey untouched").arg(rng(skinImg, 200)).arg(rng(so2, 200)));
         // Auto WB neutralises a warm cast; auto tone lifts a dark frame.
-        QImage cast(200, 200, QImage::Format_RGB32); cast.fill(QColor(140, 128, 116));
+        QImage cast(200, 200, QImage::Format_RGB32); cast.fill(QColor(150, 128, 108));
         Adjust wb; autoWhiteBalance(wb, cast);
         const QColor nc = applyAdjust(cast, wb).pixelColor(50, 50);
-        check(wb.warmth < 0 && qAbs(nc.red() - nc.blue()) < 8 && qAbs(nc.green() - nc.red()) < 8,
+        check(wb.warmth < 0 && wb.warmth > -100 && qAbs(wb.tint) < 100 && qAbs(nc.red() - nc.blue()) < 4 && qAbs(nc.green() - nc.red()) < 4,
               QStringLiteral("auto WB: warmth %1 tint %2 -> rgb %3,%4,%5").arg(wb.warmth).arg(wb.tint).arg(nc.red()).arg(nc.green()).arg(nc.blue()));
         QImage dark(200, 200, QImage::Format_RGB32);
         for (int y = 0; y < 200; ++y) for (int x = 0; x < 200; ++x) dark.setPixel(x, y, qRgb(x / 5 + 20, x / 5 + 20, x / 5 + 20));
