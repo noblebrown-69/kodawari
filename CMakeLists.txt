@@ -25,7 +25,7 @@ target_link_libraries(libraw_static PUBLIC OpenMP::OpenMP_CXX)
 set_target_properties(libraw_static PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 11)
 
 set(KODAWARI_SRC
-  src/main.cpp src/catalog.cpp src/xmp.cpp src/imageio.cpp src/thumbcache.cpp
+  src/main.cpp src/catalog.cpp src/exif.cpp src/xmp.cpp src/imageio.cpp src/thumbcache.cpp
   src/photomodel.cpp src/imageview.cpp src/mainwindow.cpp src/theme.cpp src/selftest.cpp)
 if(EXISTS ${CMAKE_SOURCE_DIR}/assets/kodawari.png)
   list(APPEND KODAWARI_SRC assets/assets.qrc)

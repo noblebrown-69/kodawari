@@ -22,6 +22,7 @@ public:
 
 private:
     bool exec(const char *sql);
+    bool migrate();
     QVector<Photo> query(const QString &where, const QString &arg) const;
     sqlite3 *m_db = nullptr;
     QString m_error;

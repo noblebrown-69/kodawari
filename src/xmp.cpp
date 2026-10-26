@@ -2,7 +2,43 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QDir>
+#include <QMutex>
 #include <QSaveFile>
+
+static QMutex g_policyLock;
+static SidecarPolicy g_policy;
+
+void setSidecarPolicy(const SidecarPolicy &p) { QMutexLocker l(&g_policyLock); g_policy = p; }
+SidecarPolicy sidecarPolicy() { QMutexLocker l(&g_policyLock); return g_policy; }
+QString sidecarModeName(SidecarMode m) {
+    return m == SidecarMode::Mirror ? QStringLiteral("mirror") : m == SidecarMode::Off ? QStringLiteral("off") : QStringLiteral("beside");
+}
+SidecarMode sidecarModeFromName(const QString &s) {
+    return s == "mirror" ? SidecarMode::Mirror : s == "off" ? SidecarMode::Off : SidecarMode::Beside;
+}
+
+static QStringList mirrored(const QString &root, const QStringList &paths) {
+    QStringList out;
+    for (const QString &p : paths) out << QDir::cleanPath(root + '/' + p);
+    return out;
+}
+
+QStringList sidecarWritePaths(const QString &photoPath) {
+    const SidecarPolicy p = sidecarPolicy();
+    switch (p.mode) {
+    case SidecarMode::Off: return {};
+    case SidecarMode::Mirror: return p.mirrorRoot.isEmpty() ? QStringList() : mirrored(p.mirrorRoot, sidecarPaths(photoPath));
+    default: return sidecarPaths(photoPath);
+    }
+}
+
+QStringList sidecarReadPaths(const QString &photoPath) {
+    const SidecarPolicy p = sidecarPolicy();
+    QStringList out;
+    if (p.mode == SidecarMode::Mirror && !p.mirrorRoot.isEmpty()) out = mirrored(p.mirrorRoot, sidecarPaths(photoPath));
+    return out + sidecarPaths(photoPath);
+}
 
 static const char *kLabels[] = {"", "Red", "Yellow", "Green", "Blue", "Purple"};
 
@@ -25,6 +61,12 @@ static QString findProp(const QString &xml, const QString &prop) {
     return {};
 }
 
+static QString escapeXml(const QString &s) { return s.toHtmlEscaped(); }
+static QString unescapeXml(QString s) {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'");
+    return s.replace("&amp;", "&");
+}
+
 XmpMeta parseXmp(const QString &xml) {
     XmpMeta m;
     m.found = true;
@@ -34,13 +76,19 @@ XmpMeta parseXmp(const QString &xml) {
     const QString label = findProp(xml, "xmp:Label");
     for (int i = 1; i <= Purple; ++i)
         if (label.compare(QLatin1String(kLabels[i]), Qt::CaseInsensitive) == 0) m.label = i;
+    m.develop = unescapeXml(findProp(xml, "kodawari:Develop"));
+    QRegularExpression subj("<dc:subject>\\s*<rdf:Bag>(.*?)</rdf:Bag>\\s*</dc:subject>", QRegularExpression::DotMatchesEverythingOption);
+    if (auto sm = subj.match(xml); sm.hasMatch()) {
+        QRegularExpression li("<rdf:li>([^<]*)</rdf:li>");
+        for (auto it = li.globalMatch(sm.captured(1)); it.hasNext();) m.keywords << unescapeXml(it.next().captured(1));
+    }
     const QString pick = findProp(xml, "kodawari:Pick");
     if (pick == "1" && m.flag != Flag::Reject) m.flag = Flag::Pick;
     return m;
 }
 
 XmpMeta readXmp(const QString &photoPath) {
-    for (const QString &s : sidecarPaths(photoPath)) {
+    for (const QString &s : sidecarReadPaths(photoPath)) {
         QFile f(s);
         if (f.open(QIODevice::ReadOnly)) return parseXmp(QString::fromUtf8(f.readAll()));
     }
@@ -81,12 +129,28 @@ QString applyXmp(QString xml, const XmpMeta &m) {
     setProp(xml, "xmp:Rating", QString::number(rating));
     setProp(xml, "xmp:Label", labelName(m.label));
     setProp(xml, "kodawari:Pick", QString::number(static_cast<int>(m.flag)));
+    setProp(xml, "kodawari:Develop", escapeXml(m.develop));
+    // Keywords as dc:subject (a bag); Lightroom and darktable both read it.
+    QRegularExpression subj("\\s*<dc:subject>.*?</dc:subject>", QRegularExpression::DotMatchesEverythingOption);
+    xml.remove(subj);
+    if (!m.keywords.isEmpty()) {
+        ensureNs(xml, "dc", "http://purl.org/dc/elements/1.1/");
+        QString bag = "\n   <dc:subject>\n    <rdf:Bag>\n";
+        for (const QString &k : m.keywords) bag += "     <rdf:li>" + escapeXml(k) + "</rdf:li>\n";
+        bag += "    </rdf:Bag>\n   </dc:subject>";
+        // A self-closing Description needs opening up first.
+        QRegularExpression selfClosing("(<rdf:Description[^>]*?)\\s*/>");
+        if (!xml.contains("</rdf:Description>")) xml.replace(selfClosing, "\\1>\n  </rdf:Description>");
+        const qsizetype end = xml.indexOf("</rdf:Description>");
+        if (end >= 0) xml.insert(end, bag + "\n  ");
+    }
     return xml;
 }
 
 bool writeXmp(const QString &photoPath, const XmpMeta &m) {
     bool ok = true;
-    for (const QString &s : sidecarPaths(photoPath)) {
+    for (const QString &s : sidecarWritePaths(photoPath)) {
+        QDir().mkpath(QFileInfo(s).absolutePath());
         QString xml;
         if (QFile f(s); f.open(QIODevice::ReadOnly)) xml = QString::fromUtf8(f.readAll());
         QSaveFile out(s);
