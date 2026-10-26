@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(kodawari VERSION 0.1.0 LANGUAGES CXX)
+project(kodawari VERSION 0.2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -25,13 +25,13 @@ target_link_libraries(libraw_static PUBLIC OpenMP::OpenMP_CXX)
 set_target_properties(libraw_static PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 11)
 
 set(KODAWARI_SRC
-  src/main.cpp src/catalog.cpp src/exif.cpp src/xmp.cpp src/imageio.cpp src/thumbcache.cpp
-  src/photomodel.cpp src/imageview.cpp src/mainwindow.cpp src/theme.cpp src/selftest.cpp)
+  src/main.cpp src/catalog.cpp src/exif.cpp src/develop.cpp src/exporter.cpp src/xmp.cpp src/imageio.cpp src/thumbcache.cpp
+  src/photomodel.cpp src/imageview.cpp src/panels.cpp src/mainwindow.cpp src/theme.cpp src/selftest.cpp)
 if(EXISTS ${CMAKE_SOURCE_DIR}/assets/kodawari.png)
   list(APPEND KODAWARI_SRC assets/assets.qrc)
 endif()
 add_executable(kodawari ${KODAWARI_SRC})
 target_compile_options(kodawari PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion)
 target_compile_definitions(kodawari PRIVATE KODAWARI_VERSION="${PROJECT_VERSION}" QT_NO_KEYWORDS)
-target_link_libraries(kodawari PRIVATE Qt6::Widgets Qt6::Concurrent SQLite::SQLite3 libraw_static Threads::Threads)
+target_link_libraries(kodawari PRIVATE OpenMP::OpenMP_CXX Qt6::Widgets Qt6::Concurrent SQLite::SQLite3 libraw_static Threads::Threads)
 install(TARGETS kodawari RUNTIME DESTINATION bin)

@@ -1,31 +1,35 @@
 #pragma once
+#include "develop.h"
 #include "imageio.h"
+#include "photo.h"
 #include <QHash>
 #include <QList>
 #include <QMainWindow>
 #include <functional>
 
 class Catalog;
+class DevelopPanel;
 class ImageView;
 class PhotoFilter;
 class PhotoModel;
 class QAction;
 class QComboBox;
 class QLabel;
+class QLineEdit;
 class QListView;
 class QStackedWidget;
+class QTimer;
+class SurveyView;
 class ThumbCache;
-struct Photo;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
-    enum View { Grid, Loupe, Compare };
+    enum View { Grid, Loupe, Compare, Survey };
     MainWindow(Catalog &catalog, ThumbCache &thumbs);
     void importFolder(const QString &dir);
     void showView(View v);
     int visibleCount() const;
-    ThumbCache &thumbs() { return m_thumbs; }
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
@@ -38,15 +42,25 @@ private:
     bool handleKey(int key, Qt::KeyboardModifiers mods);
     int currentProxyRow() const;
     int sourceRow(int proxyRow) const;
+    QVector<int> targetRows() const;      // source rows an edit applies to
     void setCurrentProxyRow(int row);
     void move(int delta);
-    void edit(const std::function<void(Photo &)> &fn, bool advance);
+    void edit(const std::function<void(Photo &)> &fn, bool advance, bool newUndoStep = true);
+    void commit(int row, const Photo &p);
+    void undo();
     void onCurrentChanged();
+    void refreshViews();
     void showIn(ImageView *view, int proxyRow);
+    QImage developed(const Photo &p, const QImage &img) const;
     void requestPreview(qint64 id, const QString &path);
-    void requestFull(ImageView *view, int proxyRow);
+    void requestFull(ImageView *view, int proxyRow, bool prefetchOnly = false);
+    void refreshSurvey();
     void updateStatus();
-    void setAutoAdvance(bool on);
+    void editKeywords();
+    void importPreset();
+    void savePreset();
+    void exportDialog();
+    void preferences();
 
     Catalog &m_catalog;
     ThumbCache &m_thumbs;
@@ -58,14 +72,28 @@ private:
     ImageView *m_loupe;
     ImageView *m_compareA;
     ImageView *m_compareB;
+    SurveyView *m_survey;
+    DevelopPanel *m_develop;
     QComboBox *m_flagBox, *m_ratingBox, *m_labelBox;
+    QLineEdit *m_search;
     QAction *m_autoAdvance = nullptr;
+    QAction *m_stacks = nullptr;
     QList<QAction *> m_viewActions;
     QLabel *m_status = nullptr;
+    QTimer *m_dwell;
     View m_view = Grid;
+    bool m_before = false;            // "\" before/after
+    bool m_info = true;               // "I" info overlay
+    QVector<int> m_surveyRows;        // source rows shown in survey
+    QString m_clipboard;              // copied develop settings
+    QVector<QVector<Photo>> m_undo;   // each step: photos before the edit
     // Loupe preview cache (embedded JPEG at native size), most recent last.
     QHash<qint64, imageio::Preview> m_previews;
     QList<qint64> m_previewOrder;
     QHash<qint64, int> m_previewPending;
-    quint64 m_fullToken = 0;
+    // Full-resolution decodes, prefetched after a short dwell in the loupe.
+    QHash<qint64, QImage> m_full;
+    QList<qint64> m_fullOrder;
+    QHash<qint64, int> m_fullPending;
+    QString m_exportDir;
 };

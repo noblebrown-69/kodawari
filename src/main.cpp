@@ -1,5 +1,7 @@
 // こだわり Kodawari — cull, rate and label RAW shoots, Lightroom-style.
 #include "catalog.h"
+#include "exporter.h"
+#include "xmp.h"
 #include "mainwindow.h"
 #include "selftest.h"
 #include "theme.h"
@@ -7,6 +9,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QTimer>
@@ -32,7 +35,10 @@ int main(int argc, char **argv) {
     QCommandLineOption view("view", "Start in grid, loupe or compare.", "name", "grid");
     QCommandLineOption icon("render-icon", "Write the app icon to <png> and exit.", "png");
     QCommandLineOption bench("bench", "Read-only timing over the given folders; prints numbers only.");
-    cli.addOptions({bench, selfTest, samples, makeSamplesOpt, catalogOpt, screenshot, view, icon});
+    QCommandLineOption sidecars("sidecars", "XMP sidecars: beside (default), off, or mirror:<dir>.", "mode");
+    QCommandLineOption exportOpt("export", "Export picks of <folder> with profile Web, Client, Instagram or Proof, then exit.", "profile");
+    QCommandLineOption outOpt("out", "Folder for --export.", "dir");
+    cli.addOptions({bench, selfTest, samples, makeSamplesOpt, catalogOpt, screenshot, view, icon, sidecars, exportOpt, outOpt});
     cli.addPositionalArgument("folder", "Folder to import (files are never moved).");
     cli.process(app);
 
@@ -41,6 +47,19 @@ int main(int argc, char **argv) {
     if (cli.isSet(makeSamplesOpt)) return makeSamples(cli.value(makeSamplesOpt), 12);
     if (cli.isSet(icon)) return theme::renderIcon(512).save(cli.value(icon)) ? 0 : 1;
 
+    {   // Sidecar policy: saved preference, overridable per run.
+        QSettings st;
+        SidecarPolicy pol{sidecarModeFromName(st.value("sidecars/mode", "beside").toString()),
+                          st.value("sidecars/mirror").toString()};
+        if (cli.isSet(sidecars)) {
+            const QString m = cli.value(sidecars);
+            pol.mode = sidecarModeFromName(m.section(':', 0, 0));
+            if (pol.mode == SidecarMode::Mirror) pol.mirrorRoot = m.section(':', 1);
+        }
+        if (pol.mode == SidecarMode::Mirror && pol.mirrorRoot.isEmpty())
+            pol.mirrorRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/sidecars";
+        setSidecarPolicy(pol);
+    }
     theme::apply(app);
     const QString data = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
@@ -51,11 +70,24 @@ int main(int argc, char **argv) {
                      catalog.error().toUtf8().constData());
         return 1;
     }
+    if (cli.isSet(exportOpt)) {
+        if (cli.positionalArguments().isEmpty() || !cli.isSet(outOpt)) { std::fprintf(stderr, "kodawari: --export needs a folder and --out\n"); return 2; }
+        ExportProfile prof;
+        bool found = false;
+        for (const ExportProfile &p : builtinProfiles())
+            if (p.name.compare(cli.value(exportOpt), Qt::CaseInsensitive) == 0) { prof = p; found = true; }
+        if (!found) { std::fprintf(stderr, "kodawari: unknown profile\n"); return 2; }
+        int n = 0, ok = 0;
+        for (const Photo &p : catalog.importFolder(cli.positionalArguments().constFirst()))
+            if (p.flag == Flag::Pick) { ++n; ok += !exportPhoto(p, prof, cli.value(outOpt)).isEmpty(); }
+        std::printf("exported %d of %d picks\n", ok, n);
+        return ok == n ? 0 : 1;
+    }
     ThumbCache thumbs(cache + "/thumbs");
     MainWindow w(catalog, thumbs);
     if (!cli.positionalArguments().isEmpty()) w.importFolder(cli.positionalArguments().constFirst());
     const QString v = cli.value(view);
-    w.showView(v == "loupe" ? MainWindow::Loupe : v == "compare" ? MainWindow::Compare : MainWindow::Grid);
+    w.showView(v == "loupe" ? MainWindow::Loupe : v == "compare" ? MainWindow::Compare : v == "survey" ? MainWindow::Survey : MainWindow::Grid);
     w.show();
 
     if (cli.isSet(screenshot)) {
