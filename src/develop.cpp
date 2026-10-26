@@ -46,9 +46,10 @@ QString Adjust::serialize() const {
         QStringList ml;
         for (double v : {double(m.type), m.a, m.b, m.c, m.d, m.feather, m.invert ? 1.0 : 0.0, m.exposure, m.shadows, m.clarity})
             ml << QString::number(v, 'g', 4);
-        const bool ext = m.type >= 3 || m.warmth != 0 || m.saturation != 0;
+        const bool ext = m.type >= 3 || m.warmth != 0 || m.saturation != 0 || m.src;
         if (ext)
             for (double v : {m.warmth, m.saturation, m.density, m.autoMask ? 1.0 : 0.0, double(m.ai)}) ml << QString::number(v, 'g', 4);
+        if (m.src) ml << QStringLiteral("1");
         QString item = QStringLiteral("mask=") + ml.join(',');
         if (m.type == 3) {
             QStringList dl;
@@ -86,13 +87,14 @@ Adjust Adjust::parse(const QString &s) {
         if (k == QLatin1String("mask")) {
             const QString body = kv.section('=', 1);
             const QStringList f = body.section('|', 0, 0).split(',');
-            if ((f.size() == 10 || f.size() == 15) && a.masks.size() < 16) {
+            if ((f.size() == 10 || f.size() == 15 || f.size() == 16) && a.masks.size() < 16) {
                 Mask m;
+                m.src = f.size() == 16 && f[15].toInt() == 1;   // older masks are in cropped-frame coordinates
                 m.type = std::clamp(f[0].toInt(), 1, 4);
                 m.a = f[1].toDouble(); m.b = f[2].toDouble(); m.c = f[3].toDouble(); m.d = f[4].toDouble();
                 m.feather = std::clamp(f[5].toDouble(), 0.0, 100.0); m.invert = f[6].toInt() != 0;
                 m.exposure = f[7].toDouble(); m.shadows = f[8].toDouble(); m.clarity = f[9].toDouble();
-                if (f.size() == 15) {
+                if (f.size() >= 15) {
                     m.warmth = f[10].toDouble(); m.saturation = f[11].toDouble();
                     m.density = std::clamp(f[12].toDouble(), 0.0, 100.0); m.autoMask = f[13].toInt() != 0;
                     m.ai = std::clamp(f[14].toInt(), 0, 4);
@@ -396,6 +398,32 @@ QPointF frameToSource(const Adjust &a, QSizeF src, QPointF p) {
     return {(sx + W / 2) / W, (sy + H / 2) / H};
 }
 
+bool migrateMasks(Adjust &a, QSizeF src) {
+    const double W = src.width(), H = src.height();
+    if (W <= 0 || H <= 0) return false;
+    double rw = W, rh = H;
+    const double th = std::abs(a.angle) * M_PI / 180;
+    if (std::abs(a.angle) > 1e-3) { const double scale = 1 / (std::cos(th) + std::sin(th) * std::max(W / H, H / W)); rw = W * scale; rh = H * scale; }
+    const double fw = rw * (1 - std::clamp(a.cropL, 0.0, 45.0) / 100 - std::clamp(a.cropR, 0.0, 45.0) / 100),
+                 fh = rh * (1 - std::clamp(a.cropT, 0.0, 45.0) / 100 - std::clamp(a.cropB, 0.0, 45.0) / 100);
+    bool changed = false;
+    for (Adjust::Mask &m : a.masks) {
+        if (m.src) continue;
+        changed = true;
+        m.src = true;
+        if (m.type == 1 || m.type == 2) {
+            const QPointF p = frameToSource(a, src, {m.a, m.b});
+            if (m.type == 2) { const QPointF q = frameToSource(a, src, {m.c, m.d}); m.c = q.x(); m.d = q.y(); }
+            else { m.c *= fw / W; m.d *= fh / H; }
+            m.a = p.x(); m.b = p.y();
+        } else if (m.type == 3) {
+            const double k = std::min(fw, fh) / std::min(W, H);
+            for (Adjust::Dab &d : m.dabs) { const QPointF p = frameToSource(a, src, {d.x, d.y}); d.x = p.x(); d.y = p.y(); d.r *= k; }
+        }
+    }
+    return changed;
+}
+
 QPointF sourceToFrame(const Adjust &a, QSizeF src, QPointF p) {
     const double W = src.width(), H = src.height();
     if (W <= 0 || H <= 0) return p;
@@ -500,10 +528,12 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
     if (a.isIdentity() || src.isNull()) return src;
     const bool deep = src.depth() == 64;
     QImage img;
-    if (!a.spots.isEmpty()) { QImage healed = src; applySpots(healed, a.spots); img = applyGeometry(healed, a).convertToFormat(QImage::Format_RGBX64); }
-    else img = applyGeometry(src, a).convertToFormat(QImage::Format_RGBX64);
+    QImage pre = src;   // original (healed) image: masks with src = true are drawn on it
+    if (!a.spots.isEmpty()) applySpots(pre, a.spots);
+    img = applyGeometry(pre, a).convertToFormat(QImage::Format_RGBX64);
     img.detach();
-    const QImage maskRef = a.masks.isEmpty() ? QImage() : img.copy();   // what the masks were drawn on
+    const bool legacy = std::any_of(a.masks.begin(), a.masks.end(), [](const Adjust::Mask &m) { return !m.src; });
+    const QImage maskRef = legacy ? img.copy() : QImage();   // what pre-0.6 masks were drawn on
 
     // Per-channel LUTs (14-bit index, 16-bit output): linear exposure + white
     // balance, then tone and the tone curve in gamma space.
@@ -563,7 +593,26 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
     if (std::abs(a.clarity) > 1e-6) localContrast(img, a.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true);
     if (std::abs(a.texture) > 1e-6) localContrast(img, a.texture / 100 * 0.8, qMax(2, shortEdge / 300), false);
     for (const Adjust::Mask &m : a.masks) {
-        const std::vector<float> map = maskMap(m, width, height, maskRef);
+        std::vector<float> map;
+        if (!m.src) map = maskMap(m, width, height, maskRef);
+        else {
+            // Draw in original-image space (at about the frame's resolution), then straighten and crop like the photo.
+            const double k = std::min(1.0, 1.5 * std::max(width, height) / double(std::max(pre.width(), pre.height())));
+            const int mw = std::max(1, int(std::lround(pre.width() * k))), mh = std::max(1, int(std::lround(pre.height() * k)));
+            const QImage ref = (m.autoMask || m.type == 4) ? pre.scaled(mw, mh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation) : QImage();
+            const std::vector<float> sm = maskMap(m, mw, mh, ref);
+            QImage gm(mw, mh, QImage::Format_Grayscale16);
+            for (int y = 0; y < mh; ++y) {
+                auto *l = reinterpret_cast<quint16 *>(gm.scanLine(y));
+                for (int x = 0; x < mw; ++x) l[x] = quint16(std::clamp(sm[size_t(y) * size_t(mw) + size_t(x)], 0.f, 1.f) * 65535.f + .5f);
+            }
+            gm = applyGeometry(gm, a).scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_Grayscale16);
+            map.resize(size_t(width) * size_t(height));
+            for (int y = 0; y < height; ++y) {
+                const auto *l = reinterpret_cast<const quint16 *>(gm.constScanLine(y));
+                for (int x = 0; x < width; ++x) map[size_t(y) * size_t(width) + size_t(x)] = float(l[x]) / 65535.f;
+            }
+        }
         const float *const M = map.data();
         if (std::abs(m.warmth) > 1e-6 || std::abs(m.saturation) > 1e-6) {
             const double mw = m.warmth * kWarm, ms = m.saturation / 100;

@@ -22,7 +22,8 @@ struct Adjust {
     double smooth = 0;                                     // skin smoothing 0..100 (mid-frequency, skin hues only)
     struct CurvePt { double x, y; };                       // 0..1
     QVector<CurvePt> points;                               // point curve (2..8 points, ends included); empty = off
-    // Local adjustment. Coordinates are 0..1 of the developed (cropped) frame.
+    // Local adjustment. Coordinates are 0..1 of the original image (src = true, 0.6+), or of the
+    // developed (cropped) frame for masks saved before 0.6 (src = false; see migrateMasks).
     // Radial: centre (a,b), radii (c,d). Linear: full effect at (a,b), none at (c,d).
     // Brush: dabs in paint order (erase dabs remove weight); weight capped by density.
     struct Dab { double x, y, r, flow, feather; bool erase; };   // r: fraction of the short edge; flow, feather 0..100
@@ -37,6 +38,7 @@ struct Adjust {
         bool autoMask = false;                             // brush: edge-aware (only colours like the dab centre)
         QVector<Dab> dabs;
         int ai = 0;                                        // 1 subject, 2 person, 3 skin, 4 background
+        bool src = true;                                   // coordinates relative to the original image
     };
     QVector<Mask> masks;
     // Spot heal / clone, in 0..1 coordinates of the original (unstraightened, uncropped) image.
@@ -72,6 +74,8 @@ QPointF autoSpotSource(const QImage &img, QPointF centre, double r);
 // Maps a 0..1 point of the developed (straightened + cropped) frame to 0..1 of the original image, and back.
 QPointF frameToSource(const Adjust &a, QSizeF srcSize, QPointF p);
 QPointF sourceToFrame(const Adjust &a, QSizeF srcSize, QPointF p);
+// Converts pre-0.6 masks (cropped-frame coordinates) to original-image coordinates. Returns true if any changed.
+bool migrateMasks(Adjust &a, QSizeF srcSize);
 // Monotone (Fritsch-Carlson) curve through sorted points, x and y in 0..1.
 double evalPointCurve(const QVector<Adjust::CurvePt> &pts, double x);
 // Fits the crop to an aspect ratio (long:short, e.g. 1.25 for 4:5; 0 = free) inside

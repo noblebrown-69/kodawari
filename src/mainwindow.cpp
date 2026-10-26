@@ -241,6 +241,7 @@ QWidget *MainWindow::buildLoupe() {
     connect(m_develop, &DevelopPanel::autoWhiteBalanceRequested, this, [this] { autoAdjust(true); });
     connect(m_develop, &DevelopPanel::autoToneRequested, this, [this] { autoAdjust(false); });
     connect(m_develop, &DevelopPanel::maskSelected, this, [this](int i) {
+        refreshViews();   // a selected mask shows the whole uncropped photo
         syncOverlay();
         if (currentProxyRow() < 0 || i < 0) return;
         const Adjust a = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
@@ -1047,6 +1048,13 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
 
 void MainWindow::onCurrentChanged() {
     const int row = currentProxyRow();
+    if (row >= 0 && row < visibleCount()) {
+        // One-time migration: pre-0.6 masks were relative to the cropped frame; store them relative to the original.
+        Photo p = m_model->photo(sourceRow(row));
+        Adjust a = Adjust::parse(p.develop);
+        const QImage base = currentBase();
+        if (!base.isNull() && migrateMasks(a, QSizeF(base.size()))) { p.develop = a.serialize(); commit(sourceRow(row), p); }
+    }
     refreshViews();
     if (row >= 0 && row < visibleCount()) m_develop->setAdjust(Adjust::parse(m_model->photo(sourceRow(row)).develop));
     syncOverlay();
@@ -1081,6 +1089,7 @@ QImage MainWindow::developed(const Photo &p, const QImage &img) const {
     Adjust a = Adjust::parse(p.develop);
     if (m_cropMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.masks.clear(); }   // show the whole frame
     if (m_healMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; a.masks.clear(); }   // spots live in original-image coordinates
+    else if (!m_cropMode && m_develop->currentMask() >= 0) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; }   // so do masks (0.6)
     return applyAdjust(img, a);
 }
 
@@ -1234,9 +1243,7 @@ void MainWindow::syncOverlay() {
         if (m_develop->overlayShown()) {
             const QImage base = currentBase();
             if (!base.isNull()) {
-                Adjust g = a;
-                g.masks.clear();
-                const QImage ref = applyGeometry(base.scaled(384, 384, Qt::KeepAspectRatio, Qt::FastTransformation), g);
+                const QImage ref = base.scaled(384, 384, Qt::KeepAspectRatio, Qt::FastTransformation);   // masks: original-image space
                 const std::vector<float> map = maskMap(a.masks[mi], ref.width(), ref.height(), ref);
                 overlay = QImage(ref.size(), QImage::Format_Alpha8);
                 for (int y = 0; y < ref.height(); ++y) {

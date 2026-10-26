@@ -724,6 +724,34 @@ int runSelfTest(const QString &samplesDir) {
         check(qRed(dev.pixel(240, 170)) > 240 && std::abs(qBlue(dev.pixel(5, 5)) - 150) <= 6,
               QStringLiteral("AI mask brightens only the subject (%1 vs corner blue %2)").arg(qRed(dev.pixel(240, 170))).arg(qBlue(dev.pixel(5, 5))));
     } else std::printf("note  AI masks not checked (no ONNX Runtime or model not fetched yet)\n");
+    {   // 0.6: masks relative to the original image; migrating pre-0.6 masks keeps the look
+        QImage flat(400, 200, QImage::Format_RGB32);
+        flat.fill(QColor(100, 100, 100));
+        Adjust cr; cr.cropL = 40; cr.angle = 3;
+        Adjust::Mask rm; rm.type = 1; rm.a = .75; rm.b = .5; rm.c = .05; rm.d = .1; rm.exposure = 1;   // src = true
+        cr.masks << rm;
+        const QImage o1 = applyAdjust(flat, cr);
+        const QPointF fp0 = sourceToFrame(cr, QSizeF(flat.size()), QPointF(.75, .5));
+        const int fx = int(fp0.x() * o1.width()), fy = int(fp0.y() * o1.height());
+        Adjust cr2 = cr; cr2.cropL = 20;   // change the crop: the mask stays on the same spot of the photo
+        const QImage o2 = applyAdjust(flat, cr2);
+        const QPointF f2 = sourceToFrame(cr2, QSizeF(flat.size()), QPointF(.75, .5));
+        const int at1 = qRed(o1.pixel(fx, fy)), at2 = qRed(o2.pixel(int(f2.x() * o2.width()), int(f2.y() * o2.height())));
+        check(at1 > 130 && at2 > 130 && qRed(o1.pixel(3, o1.height() / 2)) < 110,
+              QStringLiteral("mask follows the photo when the crop changes (%1, %2; outside %3)").arg(at1).arg(at2).arg(qRed(o1.pixel(3, o1.height() / 2))));
+        Adjust lg = Adjust::parse(QStringLiteral("mask=1,0.5,0.5,0.15,0.2,50,0,1,0,0"));
+        lg.cropL = 40;
+        const bool wasFrame = !lg.masks.isEmpty() && !lg.masks[0].src;
+        const QImage before = applyAdjust(flat, lg);
+        Adjust mg = lg;
+        const bool moved = migrateMasks(mg, QSizeF(flat.size()));
+        const QImage after = applyAdjust(flat, mg);
+        int worst = 0;
+        for (int y = 0; y < before.height(); y += 4)
+            for (int x = 0; x < before.width(); x += 4) worst = std::max(worst, std::abs(qRed(before.pixel(x, y)) - qRed(after.pixel(x, y))));
+        check(wasFrame && moved && mg.masks[0].src && worst <= 6 && Adjust::parse(mg.serialize()).masks[0].src && !migrateMasks(mg, QSizeF(flat.size())),
+              QStringLiteral("pre-0.6 mask migrates once to original-image coordinates (max change %1 levels)").arg(worst));
+    }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
