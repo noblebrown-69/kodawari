@@ -17,3 +17,24 @@ thumbs/
 *.DNG
 *.ORF
 *.RW2
+# Privacy guard: no images, raws or sidecars anywhere (any case), except public docs/app assets
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[hH][eE][iI][cC]
+*.[hH][eE][iI][fF]
+*.[dD][nN][gG]
+*.[rR][aA][fF]
+*.[cC][rR]2
+*.[cC][rR]3
+*.[nN][eE][fF]
+*.[aA][rR][wW]
+*.[oO][rR][fF]
+*.[rR][wW]2
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[xX][mM][pP]
+.kodawari/
+*.kodawari
+!docs/screenshots/*.png
+!assets/kodawari.png
