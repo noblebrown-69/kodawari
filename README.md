@@ -94,6 +94,26 @@ darktable read.
 ![masks](docs/screenshots/masks.png)
 ![presets](docs/screenshots/presets.png)
 
+## 0.5 additions
+- **Brush masks** (+ Brush): paint on the photo, Alt or right-drag erases. Brush size, feather and flow; per-mask
+  density and an optional **edge-aware auto mask** that stops at colour edges. A tinted overlay (O) shows the mask.
+  Each stroke is one undo step.
+- **Spot heal and clone (H).** Click a blemish to heal it from an automatically chosen source, or drag from the spot
+  to pick the source yourself. Heal matches the surrounding colour, Clone copies exactly. Size, feather and opacity;
+  click a spot to select it, drag its dashed source circle, Delete spot / Clear spots. Up to 500 spots per photo,
+  stored in original-image coordinates, so crop and straighten don't move them.
+- **AI masks** (+ AI): Select subject, Select person, Select skin, Select background. Small local U²-Net models run by
+  ONNX Runtime on the CPU (about 0.1 s for subject, 0.2 s for person at 320 px); nothing is uploaded. The models are
+  fetched on first use into `~/.cache/kodawari/models` (4.6 MB subject, 176 MB person) and checked by SHA-256.
+  Skin is the person mask limited to skin tones; background is the inverted subject.
+- Every mask type (radial, linear, brush, AI) now has exposure, shadows, clarity, **warmth** and **saturation**, plus
+  invert. Up to 16 masks per photo, stored in the catalog and the XMP sidecar like the rest of the develop settings.
+- Fix: closing a window while previews were still decoding could crash.
+
+![brush](docs/screenshots/brush.png)
+![ai-mask](docs/screenshots/ai-mask.png)
+![heal](docs/screenshots/heal.png)
+
 ## Performance (0.4.0, Aegis: 24 threads, release build)
 | Run | Files | Decoded | Thumbnail median / p95 | Loupe preview median / p95 | Peak RSS |
 |---|---|---|---|---|---|
@@ -102,7 +122,7 @@ darktable read.
 
 Analysis (sharpness + hash) takes 0.6 ms per photo. The library run changed 0 files and created 0 `.kodawari`
 folders (checked by a before/after snapshot of every path, size and mtime). The 3 files that did not decode are
-damaged on disk. A develop pass with a point curve, 2 masks and skin smoothing takes 53 ms at 2048 px.
+damaged on disk. A develop pass with a point curve, 2 masks and skin smoothing takes 53 ms at 2048 px (78 ms with the 0.5 mask engine).
 
 ## Build and run
 ```
@@ -110,6 +130,7 @@ cmake -S . -B build -G Ninja && cmake --build build
 build/kodawari /path/to/shoot          # or use Import…
 build/kodawari --self-test             # headless checks (+ sample RAWs if present)
 tools/fetch_samples.sh                 # public CC0 RAWs into ~/kodawari-samples
+tools/fetch_onnxruntime.sh             # optional: ONNX Runtime (MIT) for AI masks, into tools/cache
 tools/build_appimage.sh                # dist/Kodawari-x86_64.AppImage
 ```
 Other flags: `--catalog FILE`, `--view grid|loupe|compare|survey`, `--sidecars MODE`, `--export PROFILE --out DIR`, `--screenshot PNG`,

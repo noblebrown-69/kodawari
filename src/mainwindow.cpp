@@ -1618,6 +1618,31 @@ bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
     if (verb == "sync") { syncSettings(arg.toInt()); return true; }
     if (verb == "presetshot") { browsePresets(arg.section(',', 0, 0).toInt(), arg.section(',', 1)); return true; }
     if (verb == "mask") { m_develop->selectMask(arg.toInt()); return true; }
+    if (verb == "heal") { setHealMode(arg != "off"); return true; }
+    if (verb == "spot") {   // spot:x,y  (0..1 of the original frame, automatic source)
+        Adjust::Spot sp = m_develop->spotTemplate();
+        sp.x = arg.section(',', 0, 0).toDouble(); sp.y = arg.section(',', 1, 1).toDouble();
+        const QPointF src = autoSpotSource(currentBase(), QPointF(sp.x, sp.y), sp.r);
+        sp.sx = src.x(); sp.sy = src.y();
+        editDevelop([&](Adjust &a) { a.spots << sp; m_spotSel = int(a.spots.size()) - 1; }, true);
+        syncOverlay();
+        return true;
+    }
+    if (verb == "brush") {   // brush:x1,y1,x2,y2  one stroke on the selected brush mask
+        const QStringList f = arg.split(',');
+        if (f.size() < 4) return false;
+        const QPointF a0(f[0].toDouble(), f[1].toDouble()), b0(f[2].toDouble(), f[3].toDouble());
+        const DevelopPanel::BrushSettings b = m_develop->brush();
+        const int i = m_develop->currentMask();
+        QVector<QPointF> pts{a0};
+        pts += ImageView::strokePoints(a0, b0, b.size * 0.25);
+        editDevelop([&](Adjust &ad) {
+            if (i < 0 || i >= ad.masks.size() || ad.masks[i].type != 3) return;
+            for (const QPointF &q : pts) ad.masks[i].dabs << Adjust::Dab{q.x(), q.y(), b.size, b.flow, b.feather, b.erase};
+        }, true);
+        syncOverlay();
+        return true;
+    }
     if (verb == "auto") { autoAdjust(arg == "wb"); return true; }
     if (verb == "collect") { addToCollection(0, arg); return true; }
     if (verb == "smart") { saveSmartAlbum(arg); return true; }
