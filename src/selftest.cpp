@@ -4,6 +4,7 @@
 #include "develop.h"
 #include "exif.h"
 #include "imageview.h"
+#include "panels.h"
 #include "exporter.h"
 #include "imageio.h"
 #include "photomodel.h"
@@ -344,6 +345,36 @@ int runSelfTest(const QString &samplesDir) {
         applyAdjust(big, all);
         const qint64 ms = tm.elapsed();
         check(ms < 1500, QStringLiteral("develop with curve, 2 masks, smoothing, 2048 px: %1 ms").arg(ms));
+    }
+    // On-image editing helpers: crop handles with aspect lock, curve points.
+    {
+        const QSizeF px(600, 400);
+        const QRectF full(0, 0, 1, 1);
+        const QRectF moved = ImageView::dragCrop(QRectF(0.1, 0.1, 0.5, 0.5), 8, QPointF(0.9, 0), 0, px);
+        check(qAbs(moved.right() - 1) < 1e-9 && qAbs(moved.width() - 0.5) < 1e-9, "crop move stays inside the frame");
+        const QRectF free = ImageView::dragCrop(full, 4, QPointF(-0.2, -0.1), 0, px);
+        check(qAbs(free.right() - 0.8) < 1e-9 && qAbs(free.bottom() - 0.9) < 1e-9 && free.topLeft() == QPointF(0, 0), "free crop: corner drag");
+        bool ratios = true;
+        QString got;
+        for (double ar : {1.25, 1.0, 1.5, 16.0 / 9}) {
+            for (int h : {0, 2, 4, 6, 1, 3, 5, 7}) {
+                const QRectF cr = ImageView::dragCrop(QRectF(0.2, 0.2, 0.6, 0.6), h, QPointF(0.07, 0.05), ar, px);
+                const double w = cr.width() * px.width(), hh = cr.height() * px.height();
+                const double ratio = std::max(w, hh) / std::min(w, hh);
+                const bool inside = cr.left() >= -1e-9 && cr.top() >= -1e-9 && cr.right() <= 1 + 1e-9 && cr.bottom() <= 1 + 1e-9;
+                if (qAbs(ratio - ar) > 0.01 || !inside) { ratios = false; got += QStringLiteral(" h%1:%2").arg(h).arg(ratio, 0, 'f', 3); }
+            }
+        }
+        check(ratios, QStringLiteral("aspect-locked crop drag keeps 4:5, 1:1, 3:2, 16:9 on all 8 handles%1").arg(got));
+        QVector<Adjust::CurvePt> pts{{0, 0}, {1, 1}};
+        int added = 0;
+        for (int i = 1; i <= 9; ++i) added += CurveEditor::addPoint(pts, {i / 10.0, i / 10.0}) >= 0;
+        check(added == 6 && pts.size() == 8, "curve editor: up to 8 points");
+        CurveEditor::movePoint(pts, 3, {0.99, 0.5});
+        bool sorted = true;
+        for (int i = 1; i < pts.size(); ++i) sorted &= pts[i].x > pts[i - 1].x;
+        CurveEditor::movePoint(pts, 0, {0.5, 0.1});
+        check(sorted && pts[0].x < pts[1].x && qAbs(pts[0].y - 0.1) < 1e-9, "curve editor: dragged points keep their order");
     }
     // Burst stacks: same camera, <= 2 s apart.
     {

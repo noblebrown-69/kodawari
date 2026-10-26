@@ -62,6 +62,10 @@ private:
     void undo();
     void onCurrentChanged();
     void refreshViews();
+    void setCropMode(bool on);
+    void syncOverlay();
+    void editDevelop(const std::function<void(Adjust &)> &fn, bool newUndoStep);
+    void autoAdjust(bool whiteBalance);
     void showIn(ImageView *view, int proxyRow);
     QImage developed(const Photo &p, const QImage &img) const;
     void requestPreview(qint64 id, const QString &path);
@@ -137,6 +141,7 @@ private:
     QLabel *m_status = nullptr;
     QTimer *m_dwell;
     View m_view = Grid;
+    bool m_cropMode = false;          // R: on-image crop
     bool m_before = false;            // "\" before/after
     bool m_info = true;               // "I" info overlay
     QVector<int> m_surveyRows;        // source rows shown in survey

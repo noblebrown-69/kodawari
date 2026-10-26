@@ -26,6 +26,34 @@ private:
     int m_current = 0;
 };
 
+// Point curve: click to add (max 8), drag to move, right/double-click removes.
+class CurveEditor : public QWidget {
+    Q_OBJECT
+public:
+    explicit CurveEditor(QWidget *parent = nullptr);
+    void setPoints(const QVector<Adjust::CurvePt> &pts);   // empty = identity
+    QVector<Adjust::CurvePt> points() const;                // empty when identity
+    // Pure helpers (self-tested).
+    static int addPoint(QVector<Adjust::CurvePt> &pts, Adjust::CurvePt p);   // index, -1 if full
+    static void movePoint(QVector<Adjust::CurvePt> &pts, int i, Adjust::CurvePt p);
+Q_SIGNALS:
+    void editStarted();
+    void changed();
+protected:
+    void paintEvent(QPaintEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
+    void mouseMoveEvent(QMouseEvent *) override;
+    void mouseReleaseEvent(QMouseEvent *) override;
+    void mouseDoubleClickEvent(QMouseEvent *) override;
+private:
+    QRectF area() const;
+    QPointF toPx(Adjust::CurvePt p) const;
+    Adjust::CurvePt fromPx(QPointF p) const;
+    int hit(QPointF px) const;
+    QVector<Adjust::CurvePt> m_pts{{0, 0}, {1, 1}};
+    int m_drag = -1;
+};
+
 // Basic develop sliders + presets, shown beside the loupe.
 class DevelopPanel : public QWidget {
     Q_OBJECT
@@ -34,7 +62,17 @@ public:
     void setAdjust(const Adjust &a);      // no signal
     Adjust adjust() const;
     void reloadPresets();
+    int currentMask() const { return m_maskIndex; }
+    void selectMask(int i);
+    double aspect() const;                // long:short, 0 = free
+    bool cropTool() const;
+    void setCropTool(bool on);
 Q_SIGNALS:
+    void cropToolToggled(bool on);
+    void aspectChanged(double ratio);
+    void autoWhiteBalanceRequested();
+    void autoToneRequested();
+    void maskSelected(int index);         // -1 = none
     void editStarted();                   // slider pressed: one undo step per drag
     void adjustChanged(const Adjust &a);
     void presetChosen(const Preset &p);
@@ -42,7 +80,16 @@ Q_SIGNALS:
     void savePresetRequested();
 private:
     struct Row { QSlider *slider; QLabel *value; double scale; };
+    void refreshMasks();
+    void emitChange();
     QVector<Row> m_rows;
+    Adjust m_extra;                       // points + masks (not slider-backed)
+    CurveEditor *m_curve;
+    QComboBox *m_maskBox, *m_aspectBox;
+    class QPushButton *m_cropBtn;
+    class QCheckBox *m_invert;
+    QVector<Row> m_maskRows;
+    int m_maskIndex = -1;
     QComboBox *m_presets;
     QVector<Preset> m_presetList;
     bool m_quiet = false;

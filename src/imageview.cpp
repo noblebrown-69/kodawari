@@ -2,6 +2,9 @@
 #include "theme.h"
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
+#include <algorithm>
+#include <cmath>
 
 QString fitCaption(const QFontMetrics &fm, const QString &caption, int width) {
     const QString sep = QStringLiteral("   ·   ");
@@ -63,6 +66,74 @@ void ImageView::zoomToNormalized(QPointF c) {
     update();
 }
 
+void ImageView::setTool(Tool t) {
+    m_tool = t;
+    if (t != Tool::None && m_zoomed) toggleZoom();
+    setCursor(t == Tool::None ? Qt::CrossCursor : Qt::ArrowCursor);
+    update();
+}
+
+QPointF ImageView::toNorm(QPointF w) const {
+    const QRectF r = fitRect();
+    return r.isEmpty() ? QPointF() : QPointF((w.x() - r.left()) / r.width(), (w.y() - r.top()) / r.height());
+}
+
+QPointF ImageView::toWidget(QPointF n) const {
+    const QRectF r = fitRect();
+    return {r.left() + n.x() * r.width(), r.top() + n.y() * r.height()};
+}
+
+QVector<QPointF> ImageView::handles() const {
+    if (m_tool == Tool::Crop) {
+        const QRectF c = m_crop;
+        return {toWidget(c.topLeft()), toWidget({c.center().x(), c.top()}), toWidget(c.topRight()),
+                toWidget({c.right(), c.center().y()}), toWidget(c.bottomRight()), toWidget({c.center().x(), c.bottom()}),
+                toWidget(c.bottomLeft()), toWidget({c.left(), c.center().y()})};
+    }
+    if (m_tool == Tool::Mask) {
+        const Adjust::Mask &m = m_mask;
+        if (m.type == 2) return {toWidget({m.a, m.b}), toWidget({m.c, m.d})};
+        return {toWidget({m.a, m.b}), toWidget({m.a + m.c, m.b}), toWidget({m.a, m.b + m.d})};
+    }
+    return {};
+}
+
+QRectF ImageView::dragCrop(QRectF r, int h, QPointF d, double aspect, QSizeF px) {
+    const double minN = 0.05;
+    if (h == 8) {
+        r.translate(d);
+        r.moveLeft(std::clamp(r.left(), 0.0, 1 - r.width()));
+        r.moveTop(std::clamp(r.top(), 0.0, 1 - r.height()));
+        return r;
+    }
+    double l = r.left(), t = r.top(), rt = r.right(), b = r.bottom();
+    const bool left = h == 0 || h == 6 || h == 7, right = h == 2 || h == 3 || h == 4;
+    const bool top = h == 0 || h == 1 || h == 2, bottom = h == 4 || h == 5 || h == 6;
+    if (left) l = std::clamp(l + d.x(), 0.0, rt - minN);
+    if (right) rt = std::clamp(rt + d.x(), l + minN, 1.0);
+    if (top) t = std::clamp(t + d.y(), 0.0, b - minN);
+    if (bottom) b = std::clamp(b + d.y(), t + minN, 1.0);
+    if (aspect > 0 && !px.isEmpty()) {
+        // Keep the ratio: width drives height (edges: the dragged side drives the other).
+        const double pw = (rt - l) * px.width(), ph = (b - t) * px.height();
+        const double want = r.width() * px.width() >= r.height() * px.height() ? aspect : 1 / aspect;
+        const bool heightDrives = (top || bottom) && !(left || right);
+        double nw = heightDrives ? ph * want : pw, nh = heightDrives ? ph : pw / want;
+        // Shrink to fit inside the frame from the anchored side.
+        const double maxW = (left ? rt : 1 - l) * px.width(), maxH = (top ? b : 1 - t) * px.height();
+        if (nw > maxW) { nw = maxW; nh = nw / want; }
+        if (nh > maxH) { nh = maxH; nw = nh * want; }
+        const double wN = nw / px.width(), hN = nh / px.height();
+        if (heightDrives) { const double cx = (l + rt) / 2; l = std::clamp(cx - wN / 2, 0.0, 1 - wN); rt = l + wN; }
+        else if (left) l = rt - wN; else rt = l + wN;
+        if (!heightDrives) {
+            if (top) t = b - hN;
+            else if (bottom || right || left) { if (h == 3 || h == 7) { const double cy = (t + b) / 2; t = std::clamp(cy - hN / 2, 0.0, 1 - hN); } b = t + hN; }
+        } else if (top) t = b - hN; else b = t + hN;
+    }
+    return QRectF(QPointF(l, t), QPointF(rt, b));
+}
+
 void ImageView::paintEvent(QPaintEvent *) {
     paintContent();
     Q_EMIT painted();   // flip-latency measurement
@@ -92,6 +163,48 @@ void ImageView::paintContent() {
                        QStringLiteral("decoding full resolution…"));
         }
     }
+    if (m_tool == Tool::Crop && !m_zoomed) {
+        const QRectF fr = fitRect(), cr(toWidget(m_crop.topLeft()), toWidget(m_crop.bottomRight()));
+        QPainterPath outside; outside.addRect(fr); QPainterPath in; in.addRect(cr);
+        p.fillPath(outside.subtracted(in), QColor(0, 0, 0, 150));
+        p.setPen(QPen(QColor(255, 255, 255, 90), 1));
+        for (int i = 1; i < 3; ++i) {   // rule of thirds
+            p.drawLine(QPointF(cr.left() + cr.width() * i / 3, cr.top()), QPointF(cr.left() + cr.width() * i / 3, cr.bottom()));
+            p.drawLine(QPointF(cr.left(), cr.top() + cr.height() * i / 3), QPointF(cr.right(), cr.top() + cr.height() * i / 3));
+        }
+        p.setPen(QPen(theme::kCyan, 2));
+        p.drawRect(cr);
+    }
+    if (m_tool == Tool::Mask && !m_zoomed) {
+        p.setRenderHint(QPainter::Antialiasing);
+        const Adjust::Mask &m = m_mask;
+        const QRectF fr = fitRect();
+        p.setPen(QPen(theme::kMagenta, 2));
+        if (m.type == 2) {
+            const QPointF a = toWidget({m.a, m.b}), b = toWidget({m.c, m.d});
+            const QPointF dir = b - a, perp(-dir.y(), dir.x());
+            const double len = std::hypot(perp.x(), perp.y());
+            const QPointF u = len > 0 ? perp / len * (fr.width() + fr.height()) : QPointF();
+            p.drawLine(a - u, a + u);
+            p.setPen(QPen(theme::kMagenta, 1, Qt::DashLine));
+            p.drawLine(b - u, b + u);
+            p.drawLine(a, b);
+        } else {
+            const QPointF c = toWidget({m.a, m.b});
+            const double rx = m.c * fr.width(), ry = m.d * fr.height();
+            p.drawEllipse(c, rx, ry);
+            const double inner = 1 - m.feather / 100;
+            p.setPen(QPen(theme::kMagenta, 1, Qt::DashLine));
+            p.drawEllipse(c, rx * inner, ry * inner);
+        }
+    }
+    if (m_tool != Tool::None && !m_zoomed) {
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(QPen(Qt::black, 1));
+        p.setBrush(Qt::white);
+        for (const QPointF &h : handles()) p.drawEllipse(h, 5, 5);
+        p.setBrush(Qt::NoBrush);
+    }
     if (!m_caption.isEmpty()) {
         // A dark pill keeps the caption readable over bright skies and skin.
         const QFontMetrics fm(font());
@@ -107,12 +220,48 @@ void ImageView::paintContent() {
 }
 
 void ImageView::mousePressEvent(QMouseEvent *e) {
+    if (m_tool != Tool::None && !m_zoomed && e->button() == Qt::LeftButton) {
+        const QVector<QPointF> hs = handles();
+        m_handle = -1;
+        for (int i = 0; i < hs.size(); ++i)
+            if (QLineF(hs[i], e->position()).length() < 10) { m_handle = i; break; }
+        if (m_handle < 0 && m_tool == Tool::Crop
+            && QRectF(toWidget(m_crop.topLeft()), toWidget(m_crop.bottomRight())).contains(e->position())) m_handle = 8;
+        if (m_handle < 0 && m_tool == Tool::Mask) m_handle = 0;   // drag anywhere moves the mask
+        m_press = e->pos();
+        m_pressCrop = m_crop;
+        m_pressMask = m_mask;
+        Q_EMIT editBegan();
+        return;
+    }
     m_press = e->pos();
     m_pressCenter = m_center;
     m_dragged = false;
 }
 
 void ImageView::mouseMoveEvent(QMouseEvent *e) {
+    if (m_tool != Tool::None && !m_zoomed) {
+        if (!(e->buttons() & Qt::LeftButton) || m_handle < 0) return;
+        const QRectF fr = fitRect();
+        const QPointF d((e->pos().x() - m_press.x()) / fr.width(), (e->pos().y() - m_press.y()) / fr.height());
+        if (m_tool == Tool::Crop) {
+            m_crop = dragCrop(m_pressCrop, m_handle, d, m_aspect, QSizeF(m_img.size()));
+            Q_EMIT cropEdited(m_crop);
+        } else {
+            Adjust::Mask m = m_pressMask;
+            const QPointF n = toNorm(e->position());
+            if (m_handle == 0) {   // move whole mask
+                m.a += d.x(); m.b += d.y();
+                if (m.type == 2) { m.c += d.x(); m.d += d.y(); }
+            } else if (m.type == 2) { m.c = n.x(); m.d = n.y(); }
+            else if (m_handle == 1) m.c = std::max(0.01, std::abs(n.x() - m.a));
+            else m.d = std::max(0.01, std::abs(n.y() - m.b));
+            m_mask = m;
+            Q_EMIT maskEdited(m);
+        }
+        update();
+        return;
+    }
     if (!m_zoomed || !(e->buttons() & Qt::LeftButton)) return;
     const QPoint d = e->pos() - m_press;
     if (d.manhattanLength() > 3) m_dragged = true;
@@ -125,6 +274,7 @@ void ImageView::mouseMoveEvent(QMouseEvent *e) {
 }
 
 void ImageView::mouseReleaseEvent(QMouseEvent *e) {
+    if (m_tool != Tool::None && !m_zoomed) { m_handle = -1; return; }
     if (!m_dragged && e->button() == Qt::LeftButton) toggleZoom(e->position());
     else if (m_zoomed) setCursor(Qt::OpenHandCursor);
 }

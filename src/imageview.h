@@ -1,4 +1,5 @@
 #pragma once
+#include "develop.h"
 #include <QImage>
 #include <QFontMetrics>
 #include <QWidget>
@@ -20,7 +21,23 @@ public:
     void zoomToNormalized(QPointF centre);   // 100% centred on an image point (0..1)
     bool zoomed() const { return m_zoomed; }
     bool needsFull() const { return m_full.isValid() && m_img.width() < m_full.width(); }
+    QSize imageSize() const { return m_img.size(); }
+
+    // On-image editing. Crop: the shown image is the uncropped (straightened) frame
+    // and `rect` is the crop in 0..1. Mask: handles for one local adjustment.
+    enum class Tool { None, Crop, Mask };
+    void setTool(Tool t);
+    Tool tool() const { return m_tool; }
+    void setCropRect(const QRectF &r) { m_crop = r; update(); }
+    void setAspect(double longToShort) { m_aspect = longToShort; }
+    void setMask(const Adjust::Mask &m) { m_mask = m; update(); }
+    // Pure helpers (self-tested): drag a crop handle (0-7 clockwise from top-left,
+    // 8 = move) by a normalised delta, honouring an aspect ratio for an image of `px`.
+    static QRectF dragCrop(QRectF r, int handle, QPointF delta, double aspect, QSizeF px);
 Q_SIGNALS:
+    void editBegan();
+    void cropEdited(const QRectF &r);
+    void maskEdited(const Adjust::Mask &m);
     void fullResolutionWanted();
     void painted();
 protected:
@@ -31,6 +48,14 @@ protected:
     void mouseReleaseEvent(QMouseEvent *) override;
 private:
     QRectF fitRect() const;
+    QPointF toNorm(QPointF widgetPt) const;
+    QPointF toWidget(QPointF norm) const;
+    QVector<QPointF> handles() const;   // widget coords of the current tool's handles
+    Tool m_tool = Tool::None;
+    QRectF m_crop{0, 0, 1, 1}, m_pressCrop;
+    double m_aspect = 0;
+    Adjust::Mask m_mask, m_pressMask;
+    int m_handle = -1;
     QImage m_img;
     QSize m_full;
     QString m_caption;

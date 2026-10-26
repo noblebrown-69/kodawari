@@ -3,12 +3,15 @@
 #include <QScrollArea>
 #include "photomodel.h"
 #include "theme.h"
+#include <QCheckBox>
 #include <QComboBox>
+#include <QHBoxLayout>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QSlider>
 #include <QVBoxLayout>
@@ -73,6 +76,103 @@ void SurveyView::mousePressEvent(QMouseEvent *e) {
         if (tileRect(i).contains(e->pos())) { Q_EMIT tileClicked(i); return; }
 }
 
+// --- Curve editor -------------------------------------------------------------
+
+CurveEditor::CurveEditor(QWidget *parent) : QWidget(parent) {
+    setFixedHeight(190);
+    setFocusPolicy(Qt::NoFocus);
+    setToolTip(QStringLiteral("Click to add a point (up to 8), drag to move, double-click or right-click to remove"));
+}
+
+void CurveEditor::setPoints(const QVector<Adjust::CurvePt> &pts) {
+    m_pts = pts.size() >= 2 ? pts : QVector<Adjust::CurvePt>{{0, 0}, {1, 1}};
+    update();
+}
+
+QVector<Adjust::CurvePt> CurveEditor::points() const {
+    if (m_pts.size() == 2 && m_pts[0].x == 0 && m_pts[0].y == 0 && m_pts[1].x == 1 && m_pts[1].y == 1) return {};
+    return m_pts;
+}
+
+int CurveEditor::addPoint(QVector<Adjust::CurvePt> &pts, Adjust::CurvePt p) {
+    if (pts.size() >= 8) return -1;
+    p.x = std::clamp(p.x, 0.0, 1.0); p.y = std::clamp(p.y, 0.0, 1.0);
+    int i = 0;
+    while (i < pts.size() && pts[i].x < p.x) ++i;
+    if ((i > 0 && p.x - pts[i - 1].x < 0.02) || (i < pts.size() && pts[i].x - p.x < 0.02)) return -1;
+    pts.insert(i, p);
+    return i;
+}
+
+void CurveEditor::movePoint(QVector<Adjust::CurvePt> &pts, int i, Adjust::CurvePt p) {
+    if (i < 0 || i >= pts.size()) return;
+    const int n = int(pts.size());
+    double lo = i == 0 ? 0 : pts[i - 1].x + 0.02, hi = i == n - 1 ? 1 : pts[i + 1].x - 0.02;
+    if (i == 0) hi = std::min(hi, 0.0 + (n > 1 ? pts[1].x - 0.02 : 1.0));
+    if (i == n - 1) lo = std::max(lo, n > 1 ? pts[n - 2].x + 0.02 : 0.0);
+    pts[i].x = std::clamp(p.x, std::min(lo, hi), std::max(lo, hi));
+    pts[i].y = std::clamp(p.y, 0.0, 1.0);
+}
+
+QRectF CurveEditor::area() const { return QRectF(6, 6, width() - 12, height() - 12); }
+QPointF CurveEditor::toPx(Adjust::CurvePt p) const { const QRectF a = area(); return {a.left() + p.x * a.width(), a.bottom() - p.y * a.height()}; }
+Adjust::CurvePt CurveEditor::fromPx(QPointF p) const { const QRectF a = area(); return {(p.x() - a.left()) / a.width(), (a.bottom() - p.y()) / a.height()}; }
+int CurveEditor::hit(QPointF px) const {
+    for (int i = 0; i < m_pts.size(); ++i) if (QLineF(toPx(m_pts[i]), px).length() < 9) return i;
+    return -1;
+}
+
+void CurveEditor::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QRectF a = area();
+    p.fillRect(a, theme::kPanel);
+    p.setPen(QPen(QColor(255, 255, 255, 30), 1));
+    for (int i = 1; i < 4; ++i) {
+        p.drawLine(QPointF(a.left() + a.width() * i / 4, a.top()), QPointF(a.left() + a.width() * i / 4, a.bottom()));
+        p.drawLine(QPointF(a.left(), a.top() + a.height() * i / 4), QPointF(a.right(), a.top() + a.height() * i / 4));
+    }
+    p.drawLine(a.bottomLeft(), a.topRight());
+    QPainterPath path;
+    for (int i = 0; i <= 128; ++i) {
+        const double x = i / 128.0;
+        const QPointF pt = toPx({x, evalPointCurve(m_pts, x)});
+        if (i == 0) path.moveTo(pt); else path.lineTo(pt);
+    }
+    p.setPen(QPen(theme::kCyan, 2));
+    p.drawPath(path);
+    p.setPen(QPen(Qt::black, 1));
+    p.setBrush(Qt::white);
+    for (const auto &pt : m_pts) p.drawEllipse(toPx(pt), 4.5, 4.5);
+}
+
+void CurveEditor::mousePressEvent(QMouseEvent *e) {
+    if (e->button() == Qt::RightButton) { mouseDoubleClickEvent(e); return; }
+    m_drag = hit(e->position());
+    Q_EMIT editStarted();
+    if (m_drag < 0) m_drag = addPoint(m_pts, fromPx(e->position()));
+    if (m_drag >= 0) { update(); Q_EMIT changed(); }
+}
+
+void CurveEditor::mouseMoveEvent(QMouseEvent *e) {
+    if (m_drag < 0 || !(e->buttons() & Qt::LeftButton)) return;
+    movePoint(m_pts, m_drag, fromPx(e->position()));
+    update();
+    Q_EMIT changed();
+}
+
+void CurveEditor::mouseReleaseEvent(QMouseEvent *) { m_drag = -1; }
+
+void CurveEditor::mouseDoubleClickEvent(QMouseEvent *e) {
+    const int i = hit(e->position());
+    if (i <= 0 || i >= m_pts.size() - 1) return;   // the end points stay
+    Q_EMIT editStarted();
+    m_pts.remove(i);
+    m_drag = -1;
+    update();
+    Q_EMIT changed();
+}
+
 // --- Develop panel ------------------------------------------------------------
 
 namespace {
@@ -88,6 +188,7 @@ const SliderDef kSliders[] = {
     {nullptr, "Vibrance", KREF(vibrance), 1, -100, 100}, {nullptr, "Saturation", KREF(saturation), 1, -100, 100},
     {nullptr, "Skin saturation", KREF(skinSat), 1, -100, 100}, {nullptr, "Skin brightness", KREF(skinLum), 1, -100, 100},
     {"PRESENCE", "Clarity", KREF(clarity), 1, -100, 100}, {nullptr, "Texture", KREF(texture), 1, -100, 100},
+    {nullptr, "Skin smoothing", KREF(smooth), 1, 0, 100},
     {"CROP", "Straighten °", KREF(angle), 10, -450, 450}, {nullptr, "Crop left %", KREF(cropL), 1, 0, 45},
     {nullptr, "Crop top %", KREF(cropT), 1, 0, 45}, {nullptr, "Crop right %", KREF(cropR), 1, 0, 45},
     {nullptr, "Crop bottom %", KREF(cropB), 1, 0, 45}};
@@ -110,6 +211,25 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         if (i > 0 && i <= m_presetList.size()) Q_EMIT presetChosen(m_presetList[i - 1]);
         m_presets->setCurrentIndex(0);
     });
+
+    auto *tools = new QGridLayout;
+    auto mkBtn = [](const QString &t, const QString &tip) { auto *b = new QPushButton(t); b->setFocusPolicy(Qt::NoFocus); b->setToolTip(tip); return b; };
+    m_cropBtn = mkBtn(QStringLiteral("Crop"), QStringLiteral("On-image crop with handles (R; Enter or R again to finish)"));
+    m_cropBtn->setCheckable(true);
+    m_aspectBox = new QComboBox;
+    m_aspectBox->setFocusPolicy(Qt::NoFocus);
+    m_aspectBox->addItems({QStringLiteral("Free"), QStringLiteral("4:5"), QStringLiteral("1:1"), QStringLiteral("3:2"), QStringLiteral("16:9")});
+    QPushButton *awb = mkBtn(QStringLiteral("Auto WB"), QStringLiteral("Neutral white balance from near-grey tones")),
+                *atone = mkBtn(QStringLiteral("Auto tone"), QStringLiteral("Starting exposure, highlights, shadows and contrast"));
+    tools->addWidget(m_cropBtn, 0, 0);
+    tools->addWidget(m_aspectBox, 0, 1);
+    tools->addWidget(awb, 1, 0);
+    tools->addWidget(atone, 1, 1);
+    v->addLayout(tools);
+    connect(m_cropBtn, &QPushButton::toggled, this, &DevelopPanel::cropToolToggled);
+    connect(m_aspectBox, &QComboBox::currentIndexChanged, this, [this] { Q_EMIT aspectChanged(aspect()); });
+    connect(awb, &QPushButton::clicked, this, &DevelopPanel::autoWhiteBalanceRequested);
+    connect(atone, &QPushButton::clicked, this, &DevelopPanel::autoToneRequested);
 
     auto *scroll = new QScrollArea;
     scroll->setWidgetResizable(true);
@@ -149,6 +269,85 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
             Q_EMIT adjustChanged(adjust());
         });
     }
+    auto section = [&](const char *t) {
+        auto *sec = new QLabel(QString::fromUtf8(t));
+        sec->setStyleSheet(QStringLiteral("color:#8a8cff; font-size:8pt; letter-spacing:1px; margin-top:6px;"));
+        grid->addWidget(sec, r++, 0, 1, 2);
+    };
+    section("POINT CURVE");
+    m_curve = new CurveEditor;
+    grid->addWidget(m_curve, r++, 0, 1, 2);
+    connect(m_curve, &CurveEditor::editStarted, this, [this] { Q_EMIT editStarted(); });
+    connect(m_curve, &CurveEditor::changed, this, [this] { m_extra.points = m_curve->points(); emitChange(); });
+
+    section("LOCAL (drag the handles on the photo)");
+    m_maskBox = new QComboBox;
+    m_maskBox->setFocusPolicy(Qt::NoFocus);
+    grid->addWidget(m_maskBox, r++, 0, 1, 2);
+    auto *mrow = new QHBoxLayout;
+    QPushButton *addR = mkBtn(QStringLiteral("+ Radial"), QStringLiteral("Add a radial gradient")),
+                *addL = mkBtn(QStringLiteral("+ Linear"), QStringLiteral("Add a linear gradient")),
+                *del = mkBtn(QStringLiteral("Delete"), QStringLiteral("Delete the selected mask"));
+    mrow->addWidget(addR); mrow->addWidget(addL); mrow->addWidget(del);
+    grid->addLayout(mrow, r++, 0, 1, 2);
+    connect(m_maskBox, &QComboBox::activated, this, [this](int i) { selectMask(i - 1); });
+    auto addMask = [this](int type) {
+        if (m_extra.masks.size() >= 8) return;
+        Q_EMIT editStarted();
+        Adjust::Mask m;
+        m.type = type;
+        if (type == 2) { m.a = .5; m.b = 0; m.c = .5; m.d = .45; }
+        m.exposure = type == 2 ? -0.5 : 0.3;
+        m_extra.masks << m;
+        selectMask(int(m_extra.masks.size()) - 1);
+        emitChange();
+    };
+    connect(addR, &QPushButton::clicked, this, [addMask] { addMask(1); });
+    connect(addL, &QPushButton::clicked, this, [addMask] { addMask(2); });
+    connect(del, &QPushButton::clicked, this, [this] {
+        if (m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size()) return;
+        Q_EMIT editStarted();
+        m_extra.masks.remove(m_maskIndex);
+        selectMask(-1);
+        emitChange();
+    });
+    struct MaskDef { const char *label; double Adjust::Mask::*member; double scale; int lo, hi; };
+    static const MaskDef kMaskDefs[] = {{"Mask exposure", &Adjust::Mask::exposure, 100, -300, 300},
+        {"Mask shadows", &Adjust::Mask::shadows, 1, -100, 100}, {"Mask clarity", &Adjust::Mask::clarity, 1, -100, 100},
+        {"Feather (radial)", &Adjust::Mask::feather, 1, 0, 100}};
+    for (const MaskDef &d : kMaskDefs) {
+        auto *name = new QLabel(QString::fromUtf8(d.label));
+        auto *val = new QLabel(QStringLiteral("0"));
+        val->setAlignment(Qt::AlignRight);
+        auto *sl = new QSlider(Qt::Horizontal);
+        sl->setFocusPolicy(Qt::NoFocus);
+        sl->setRange(d.lo, d.hi);
+        grid->addWidget(name, r, 0);
+        grid->addWidget(val, r + 1 - 1, 1);
+        grid->addWidget(sl, r + 1, 0, 1, 2);
+        r += 2;
+        m_maskRows.push_back({sl, val, d.scale});
+        double Adjust::Mask::*mem = d.member;
+        const double sc = d.scale;
+        connect(sl, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
+        connect(sl, &QSlider::valueChanged, this, [this, sl, val, mem, sc](int value) {
+            val->setText(sc > 1 ? QString::number(value / sc, 'f', 2) : QString::number(value));
+            if (m_quiet || m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size()) return;
+            if (!sl->isSliderDown()) Q_EMIT editStarted();
+            m_extra.masks[m_maskIndex].*mem = value / sc;
+            emitChange();
+        });
+    }
+    m_invert = new QCheckBox(QStringLiteral("Invert (radial: affect the outside)"));
+    m_invert->setFocusPolicy(Qt::NoFocus);
+    grid->addWidget(m_invert, r++, 0, 1, 2);
+    connect(m_invert, &QCheckBox::toggled, this, [this](bool on) {
+        if (m_quiet || m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size()) return;
+        Q_EMIT editStarted();
+        m_extra.masks[m_maskIndex].invert = on;
+        emitChange();
+    });
+    refreshMasks();
     scroll->setWidget(inner);
     v->addWidget(scroll, 1);
 
@@ -169,6 +368,42 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     reloadPresets();
 }
 
+double DevelopPanel::aspect() const {
+    static const double kRatios[] = {0, 1.25, 1, 1.5, 16.0 / 9};
+    return kRatios[std::clamp(m_aspectBox->currentIndex(), 0, 4)];
+}
+bool DevelopPanel::cropTool() const { return m_cropBtn->isChecked(); }
+void DevelopPanel::setCropTool(bool on) { m_cropBtn->setChecked(on); }
+
+void DevelopPanel::emitChange() { if (!m_quiet) Q_EMIT adjustChanged(adjust()); }
+
+void DevelopPanel::selectMask(int i) {
+    m_maskIndex = (i >= 0 && i < m_extra.masks.size()) ? i : -1;
+    refreshMasks();
+    Q_EMIT maskSelected(m_maskIndex);
+}
+
+void DevelopPanel::refreshMasks() {
+    const bool was = m_quiet;
+    m_quiet = true;
+    m_maskBox->clear();
+    m_maskBox->addItem(m_extra.masks.isEmpty() ? QStringLiteral("No masks") : QStringLiteral("— no mask selected —"));
+    for (int i = 0; i < m_extra.masks.size(); ++i)
+        m_maskBox->addItem(QStringLiteral("%1 %2").arg(m_extra.masks[i].type == 2 ? QStringLiteral("Linear") : QStringLiteral("Radial")).arg(i + 1));
+    if (m_maskIndex >= m_extra.masks.size()) m_maskIndex = -1;
+    m_maskBox->setCurrentIndex(m_maskIndex + 1);
+    const bool on = m_maskIndex >= 0;
+    const Adjust::Mask m = on ? m_extra.masks[m_maskIndex] : Adjust::Mask{};
+    const double vals[] = {m.exposure, m.shadows, m.clarity, m.feather};
+    for (int k = 0; k < m_maskRows.size(); ++k) {
+        m_maskRows[k].slider->setEnabled(on);
+        m_maskRows[k].slider->setValue(int(std::lround(vals[k] * m_maskRows[k].scale)));
+    }
+    m_invert->setEnabled(on && m.type == 1);
+    m_invert->setChecked(m.invert);
+    m_quiet = was;
+}
+
 void DevelopPanel::reloadPresets() {
     m_presetList = loadPresets();
     m_presets->clear();
@@ -181,11 +416,17 @@ void DevelopPanel::setAdjust(const Adjust &a) {
     Adjust copy = a;
     for (int i = 0; i < m_rows.size(); ++i)
         m_rows[i].slider->setValue(int(std::lround(kSliders[i].ref(copy) * m_rows[i].scale)));
+    m_extra.points = a.points;
+    m_extra.masks = a.masks;
+    m_curve->setPoints(a.points);
+    refreshMasks();
     m_quiet = false;
 }
 
 Adjust DevelopPanel::adjust() const {
     Adjust a;
     for (int i = 0; i < m_rows.size(); ++i) kSliders[i].ref(a) = m_rows[i].slider->value() / m_rows[i].scale;
+    a.points = m_extra.points;
+    a.masks = m_extra.masks;
     return a;
 }

@@ -208,6 +208,34 @@ QWidget *MainWindow::buildLoupe() {
         const QString s = p.adjust.serialize();
         edit([s](Photo &ph) { ph.develop = s; }, false);
     });
+    connect(m_develop, &DevelopPanel::cropToolToggled, this, [this](bool on) { if (on != m_cropMode) setCropMode(on); });
+    connect(m_develop, &DevelopPanel::aspectChanged, this, [this](double ratio) {
+        m_loupe->setAspect(ratio);
+        if (ratio <= 0 || currentProxyRow() < 0) return;
+        Adjust g = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
+        g.cropL = g.cropT = g.cropR = g.cropB = 0; g.masks.clear();
+        const QSize fs = m_loupe->imageSize();
+        const QSizeF frame = m_cropMode ? QSizeF(fs) : QSizeF(applyGeometry(QImage(qMax(1, fs.width()), qMax(1, fs.height()), QImage::Format_Mono), g).size());
+        editDevelop([ratio, frame](Adjust &a) { constrainCrop(a, ratio, frame); }, true);
+    });
+    connect(m_develop, &DevelopPanel::autoWhiteBalanceRequested, this, [this] { autoAdjust(true); });
+    connect(m_develop, &DevelopPanel::autoToneRequested, this, [this] { autoAdjust(false); });
+    connect(m_develop, &DevelopPanel::maskSelected, this, [this](int) { syncOverlay(); });
+    connect(m_loupe, &ImageView::editBegan, this, [this] {
+        QVector<Photo> before;
+        for (int r : targetRows()) before << m_model->photo(r);
+        if (!before.isEmpty()) m_undo << before;
+    });
+    connect(m_loupe, &ImageView::cropEdited, this, [this](const QRectF &r) {
+        editDevelop([r](Adjust &a) {
+            a.cropL = r.left() * 100; a.cropT = r.top() * 100;
+            a.cropR = (1 - r.right()) * 100; a.cropB = (1 - r.bottom()) * 100;
+        }, false);
+    });
+    connect(m_loupe, &ImageView::maskEdited, this, [this](const Adjust::Mask &m) {
+        const int i = m_develop->currentMask();
+        editDevelop([i, m](Adjust &a) { if (i >= 0 && i < a.masks.size()) a.masks[i] = m; }, false);
+    });
     connect(m_develop, &DevelopPanel::importPresetRequested, this, &MainWindow::importPreset);
     connect(m_develop, &DevelopPanel::savePresetRequested, this, &MainWindow::savePreset);
     return w;
@@ -890,6 +918,8 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_End: setCurrentProxyRow(visibleCount() - 1); return true;
     case Qt::Key_F11: setCullMode(!m_cull); return true;
     case Qt::Key_Escape:
+        if (m_cropMode) { setCropMode(false); return true; }
+        if (m_develop->currentMask() >= 0) { m_develop->selectMask(-1); return true; }
         if (m_cull) { setCullMode(false); return true; }
         if (m_filter->similarActive()) { findSimilar(); return true; }
         showView(Grid);
@@ -897,7 +927,11 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_G: showView(Grid); return true;
     case Qt::Key_F: findSimilar(); return true;
     case Qt::Key_Tab: m_sidebar->setVisible(!m_sidebar->isVisible()); return true;
-    case Qt::Key_E: case Qt::Key_Return: case Qt::Key_Enter: showView(Loupe); return true;
+    case Qt::Key_R: setCropMode(!m_cropMode); return true;
+    case Qt::Key_E: case Qt::Key_Return: case Qt::Key_Enter:
+        if (m_cropMode) { setCropMode(false); return true; }
+        showView(Loupe);
+        return true;
     case Qt::Key_C: showView(Compare); return true;
     case Qt::Key_N: showView(Survey); return true;
     case Qt::Key_S: m_stacks->setChecked(!m_stacks->isChecked()); return true;
@@ -940,6 +974,7 @@ void MainWindow::onCurrentChanged() {
     const int row = currentProxyRow();
     refreshViews();
     if (row >= 0 && row < visibleCount()) m_develop->setAdjust(Adjust::parse(m_model->photo(sourceRow(row)).develop));
+    syncOverlay();
     if (m_view != Grid) prefetchAround(row);
     if (m_view == Loupe) m_dwell->start();
     updateStatus();
@@ -968,7 +1003,62 @@ void MainWindow::refreshViews() {
 
 QImage MainWindow::developed(const Photo &p, const QImage &img) const {
     if (m_before || p.develop.isEmpty() || img.isNull()) return img;
-    return applyAdjust(img, Adjust::parse(p.develop));
+    Adjust a = Adjust::parse(p.develop);
+    if (m_cropMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.masks.clear(); }   // show the whole frame
+    return applyAdjust(img, a);
+}
+
+// Applies an edit to the current develop settings (all targeted photos get the
+// current photo's result, as with the sliders) and keeps the panel in step.
+void MainWindow::editDevelop(const std::function<void(Adjust &)> &fn, bool newUndoStep) {
+    if (currentProxyRow() < 0) return;
+    Adjust a = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
+    fn(a);
+    const QString s = a.serialize();
+    edit([s](Photo &p) { p.develop = s; }, false, newUndoStep);
+    m_develop->setAdjust(a);
+}
+
+void MainWindow::autoAdjust(bool whiteBalance) {
+    const int row = currentProxyRow();
+    if (row < 0) return;
+    const Photo &p = m_model->photo(sourceRow(row));
+    QImage src;
+    if (auto it = m_previews.constFind(p.id); it != m_previews.constEnd()) src = it->image;
+    else src = m_model->thumb(sourceRow(row)).toImage();
+    if (src.isNull()) return;
+    src = src.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    editDevelop([&](Adjust &a) { if (whiteBalance) autoWhiteBalance(a, src); else autoTone(a, src); }, true);
+    statusBar()->showMessage(whiteBalance ? QStringLiteral("Auto white balance") : QStringLiteral("Auto tone"), 2000);
+}
+
+void MainWindow::setCropMode(bool on) {
+    if (on && m_view != Loupe) showView(Loupe);
+    m_cropMode = on;
+    m_develop->setCropTool(on);
+    if (on) m_develop->selectMask(-1);
+    refreshViews();
+    syncOverlay();
+    statusBar()->showMessage(on ? QStringLiteral("Crop: drag the handles, R or Enter to finish") : QStringLiteral("Crop applied"), 2500);
+}
+
+void MainWindow::syncOverlay() {
+    const int row = currentProxyRow();
+    if (row < 0 || row >= visibleCount() || m_before) { m_loupe->setTool(ImageView::Tool::None); return; }
+    const Adjust a = Adjust::parse(m_model->photo(sourceRow(row)).develop);
+    if (m_cropMode) {
+        m_loupe->setAspect(m_develop->aspect());
+        m_loupe->setCropRect(QRectF(QPointF(a.cropL / 100, a.cropT / 100), QPointF(1 - a.cropR / 100, 1 - a.cropB / 100)));
+        if (m_loupe->tool() != ImageView::Tool::Crop) m_loupe->setTool(ImageView::Tool::Crop);
+        return;
+    }
+    const int mi = m_develop->currentMask();
+    if (mi >= 0 && mi < a.masks.size()) {
+        m_loupe->setMask(a.masks[mi]);
+        if (m_loupe->tool() != ImageView::Tool::Mask) m_loupe->setTool(ImageView::Tool::Mask);
+        return;
+    }
+    if (m_loupe->tool() != ImageView::Tool::None) m_loupe->setTool(ImageView::Tool::None);
 }
 
 void MainWindow::showIn(ImageView *view, int proxyRow) {
@@ -1284,6 +1374,9 @@ void MainWindow::updateStatus() {
 }
 
 bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
+    if (verb == "dev") { editDevelop([arg](Adjust &a) { a = Adjust::parse(arg); }, true); return true; }
+    if (verb == "mask") { m_develop->selectMask(arg.toInt()); return true; }
+    if (verb == "auto") { autoAdjust(arg == "wb"); return true; }
     if (verb == "collect") { addToCollection(0, arg); return true; }
     if (verb == "smart") { saveSmartAlbum(arg); return true; }
     if (verb == "filter") { applyFilterState(arg); return true; }
