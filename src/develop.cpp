@@ -14,12 +14,12 @@
 
 namespace {
 struct Field { const char *key; double Adjust::*member; };
-const std::array<Field, 17> kFields{{
+const std::array<Field, 18> kFields{{
     {"ev", &Adjust::exposure}, {"con", &Adjust::contrast}, {"hi", &Adjust::highlights},
     {"sh", &Adjust::shadows}, {"warm", &Adjust::warmth}, {"tint", &Adjust::tint},
     {"sat", &Adjust::saturation}, {"vib", &Adjust::vibrance}, {"skinsat", &Adjust::skinSat},
     {"skinlum", &Adjust::skinLum}, {"clar", &Adjust::clarity}, {"tex", &Adjust::texture},
-    {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB}}};
+    {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB}, {"sm", &Adjust::smooth}}};
 const char *const kCurveKeys[5] = {"c0", "c25", "c50", "c75", "c100"};
 
 double toLinear(double x) { return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4); }
@@ -37,6 +37,17 @@ QString Adjust::serialize() const {
         if (std::abs(this->*f.member) > 1e-6) parts << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 4);
     for (int i = 0; i < 5; ++i)
         if (std::abs(curve[i]) > 1e-6) parts << QString::fromLatin1(kCurveKeys[i]) + '=' + QString::number(curve[i], 'g', 4);
+    if (points.size() >= 2) {
+        QStringList pl;
+        for (const CurvePt &c : points) pl << QString::number(c.x, 'f', 3) + ':' + QString::number(c.y, 'f', 3);
+        parts << QStringLiteral("pts=") + pl.join(',');
+    }
+    for (const Mask &m : masks) {
+        QStringList ml;
+        for (double v : {double(m.type), m.a, m.b, m.c, m.d, m.feather, m.invert ? 1.0 : 0.0, m.exposure, m.shadows, m.clarity})
+            ml << QString::number(v, 'g', 4);
+        parts << QStringLiteral("mask=") + ml.join(',');
+    }
     return parts.join(';');
 }
 
@@ -49,6 +60,23 @@ Adjust Adjust::parse(const QString &s) {
             if (k == QLatin1String(f.key)) a.*f.member = v;
         for (int i = 0; i < 5; ++i)
             if (k == QLatin1String(kCurveKeys[i])) a.curve[i] = v;
+        if (k == QLatin1String("pts")) {
+            for (const QString &pt : kv.section('=', 1).split(',', Qt::SkipEmptyParts))
+                if (a.points.size() < 8) a.points.push_back({std::clamp(pt.section(':', 0, 0).toDouble(), 0.0, 1.0), std::clamp(pt.section(':', 1).toDouble(), 0.0, 1.0)});
+            std::sort(a.points.begin(), a.points.end(), [](const CurvePt &l, const CurvePt &r) { return l.x < r.x; });
+            if (a.points.size() < 2) a.points.clear();
+        }
+        if (k == QLatin1String("mask")) {
+            const QStringList f = kv.section('=', 1).split(',');
+            if (f.size() == 10 && a.masks.size() < 8) {
+                Mask m;
+                m.type = f[0].toInt() == 2 ? 2 : 1;
+                m.a = f[1].toDouble(); m.b = f[2].toDouble(); m.c = f[3].toDouble(); m.d = f[4].toDouble();
+                m.feather = std::clamp(f[5].toDouble(), 0.0, 100.0); m.invert = f[6].toInt() != 0;
+                m.exposure = f[7].toDouble(); m.shadows = f[8].toDouble(); m.clarity = f[9].toDouble();
+                a.masks.push_back(m);
+            }
+        }
     }
     return a;
 }
@@ -67,6 +95,107 @@ static double evalCurve(const double ys[5], double x) {
     const int i = std::clamp(int(x * 4), 0, 3);
     const double h = 0.25, t = (x - i * h) / h, t2 = t * t, t3 = t2 * t;
     return (2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * ys[i + 1] + (t3 - t2) * h * m[i + 1];
+}
+
+double evalPointCurve(const QVector<Adjust::CurvePt> &pts, double x) {
+    const int n = int(pts.size());
+    if (n < 2) return x;
+    if (x <= pts[0].x) return pts[0].y;
+    if (x >= pts[n - 1].x) return pts[n - 1].y;
+    std::vector<double> d(static_cast<size_t>(n - 1)), m(static_cast<size_t>(n));
+    for (int i = 0; i < n - 1; ++i) {
+        const double dx = std::max(1e-6, pts[i + 1].x - pts[i].x);
+        d[size_t(i)] = (pts[i + 1].y - pts[i].y) / dx;
+    }
+    m[0] = d[0]; m[size_t(n - 1)] = d[size_t(n - 2)];
+    for (int i = 1; i < n - 1; ++i) m[size_t(i)] = d[size_t(i - 1)] * d[size_t(i)] <= 0 ? 0 : (d[size_t(i - 1)] + d[size_t(i)]) / 2;
+    for (int i = 0; i < n - 1; ++i) {
+        const size_t u = size_t(i);
+        if (d[u] == 0) { m[u] = m[u + 1] = 0; continue; }
+        const double al = m[u] / d[u], be = m[u + 1] / d[u], t = al * al + be * be;
+        if (t > 9) { const double k = 3 / std::sqrt(t); m[u] = k * al * d[u]; m[u + 1] = k * be * d[u]; }
+    }
+    int i = 0;
+    while (i < n - 2 && x > pts[i + 1].x) ++i;
+    const double h = std::max(1e-6, pts[i + 1].x - pts[i].x), t = (x - pts[i].x) / h, t2 = t * t, t3 = t2 * t;
+    const double y = (2 * t3 - 3 * t2 + 1) * pts[i].y + (t3 - 2 * t2 + t) * h * m[size_t(i)]
+                   + (-2 * t3 + 3 * t2) * pts[i + 1].y + (t3 - t2) * h * m[size_t(i + 1)];
+    return std::clamp(y, 0.0, 1.0);
+}
+
+double maskWeight(const Adjust::Mask &m, double u, double v) {
+    auto smooth = [](double t) { t = std::clamp(t, 0.0, 1.0); return t * t * (3 - 2 * t); };
+    if (m.type == 2) {
+        const double dx = m.c - m.a, dy = m.d - m.b, len2 = dx * dx + dy * dy;
+        if (len2 < 1e-9) return 0;
+        return 1 - smooth(((u - m.a) * dx + (v - m.b) * dy) / len2);
+    }
+    const double rx = std::max(1e-4, m.c), ry = std::max(1e-4, m.d);
+    const double dist = std::sqrt((u - m.a) * (u - m.a) / (rx * rx) + (v - m.b) * (v - m.b) / (ry * ry));
+    const double inner = 1 - std::clamp(m.feather, 0.0, 100.0) / 100;
+    const double w = dist >= 1 ? 0 : dist <= inner ? 1 : 1 - smooth((dist - inner) / std::max(1e-6, 1 - inner));
+    return m.invert ? 1 - w : w;
+}
+
+void constrainCrop(Adjust &a, double ratio, QSizeF size) {
+    if (ratio <= 0 || size.isEmpty()) return;
+    const double W = size.width(), H = size.height();
+    const double l = W * a.cropL / 100, t = H * a.cropT / 100, r = W * (1 - a.cropR / 100), b = H * (1 - a.cropB / 100);
+    const double cw = r - l, ch = b - t, cx = (l + r) / 2, cy = (t + b) / 2;
+    const double want = cw >= ch ? ratio : 1 / ratio;   // keep orientation
+    double nw = cw, nh = cw / want;
+    if (nh > ch) { nh = ch; nw = ch * want; }
+    a.cropL = std::clamp((cx - nw / 2) / W * 100, 0.0, 45.0);
+    a.cropR = std::clamp((W - cx - nw / 2) / W * 100, 0.0, 45.0);
+    a.cropT = std::clamp((cy - nh / 2) / H * 100, 0.0, 45.0);
+    a.cropB = std::clamp((H - cy - nh / 2) / H * 100, 0.0, 45.0);
+}
+
+namespace {
+// Samples up to ~40k pixels as 0..1 gamma RGB.
+template <typename F> void samplePixels(const QImage &img, F f) {
+    if (img.isNull()) return;
+    const QImage s = img.convertToFormat(QImage::Format_RGBX64);
+    const int step = std::max(1, int(std::sqrt(double(s.width()) * s.height() / 40000.0)));
+    for (int y = 0; y < s.height(); y += step) {
+        const auto *row = reinterpret_cast<const QRgba64 *>(s.constScanLine(y));
+        for (int x = 0; x < s.width(); x += step) f(row[x].red() / 65535.0, row[x].green() / 65535.0, row[x].blue() / 65535.0);
+    }
+}
+}
+
+void autoWhiteBalance(Adjust &a, const QImage &img) {
+    // Average of near-neutral mid-tones (skin-heavy frames would fool plain grey-world).
+    double sr = 0, sg = 0, sb = 0, ar = 0, ag = 0, ab = 0;
+    long n = 0, all = 0;
+    samplePixels(img, [&](double r, double g, double b) {
+        const double mx = std::max({r, g, b}), mn = std::min({r, g, b}), l = (r + g + b) / 3;
+        if (l < 0.08 || mx > 0.97) return;
+        r = toLinear(r); g = toLinear(g); b = toLinear(b);
+        ar += r; ag += g; ab += b; ++all;
+        if (mx > 0 && (mx - mn) / mx < 0.3) { sr += r; sg += g; sb += b; ++n; }
+    });
+    if (n < 200) { sr = ar; sg = ag; sb = ab; n = all; }
+    if (n == 0 || sr <= 0 || sb <= 0 || sg <= 0) return;
+    const double S = sg / sr + sg / sb;
+    const double t = (S - 2) / (0.0012 * (1 + S));
+    const double gg = 1 - 0.0012 * t;
+    const double w = gg * (sg / sr - sg / sb) / 0.003;
+    a.warmth = std::round(std::clamp(w, -100.0, 100.0));
+    a.tint = std::round(std::clamp(t, -100.0, 100.0));
+}
+
+void autoTone(Adjust &a, const QImage &img) {
+    std::vector<double> lum;
+    samplePixels(img, [&](double r, double g, double b) { lum.push_back(0.2126 * r + 0.7152 * g + 0.0722 * b); });
+    if (lum.size() < 16) return;
+    std::sort(lum.begin(), lum.end());
+    auto pct = [&](double q) { return lum[size_t(q * double(lum.size() - 1))]; };
+    const double med = std::max(0.01, pct(0.5)), lo = pct(0.02), hi = pct(0.99);
+    a.exposure = std::round(std::clamp(std::log2(0.2 / toLinear(med)) * 0.8, -2.0, 2.0) * 100) / 100;
+    a.highlights = hi > 0.96 ? -40 : hi < 0.8 ? 20 : 0;
+    a.shadows = lo < 0.03 ? 25 : 0;
+    a.contrast = pct(0.95) - pct(0.05) < 0.45 ? 15 : 0;
 }
 
 QImage applyGeometry(const QImage &src, const Adjust &a) {
@@ -95,12 +224,49 @@ constexpr int kLutBits = 14, kLutSize = 1 << kLutBits;
 inline double luma16(const QRgba64 &p) { return 0.2126 * p.red() + 0.7152 * p.green() + 0.0722 * p.blue(); }
 inline quint16 to16(double v) { return quint16(std::clamp(v, 0.0, 65535.0) + 0.5); }
 
-// Adds k * (pixel - blurred) in luma, blurred = down/up-scaled copy.
-void localContrast(QImage &img, double k, int divisor, bool midtones) {
+// Skin weight 0..1 for 16-bit RGB: orange hues (R > G > B), centred ~25 deg.
+inline double skinWeight(double r, double g, double b) {
+    const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
+    if (!(r >= g && g >= b && mx - mn > 257)) return 0;
+    const double chroma = mx > 0 ? (mx - mn) / mx : 0;
+    const double hue = 60 * (g - b) / (r - b);
+    return std::exp(-((hue - 25) / 13) * ((hue - 25) / 13)) * std::min(1.0, chroma * 4);
+}
+
+QImage blurred(const QImage &img, int divisor) {
     const int w = img.width(), h = img.height();
-    const QImage blur = img.scaled(qMax(1, w / divisor), qMax(1, h / divisor), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                            .scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                            .convertToFormat(QImage::Format_RGBX64);
+    return img.scaled(qMax(1, w / divisor), qMax(1, h / divisor), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+        .scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+        .convertToFormat(QImage::Format_RGBX64);
+}
+
+// Frequency-separation style skin smoothing: removes the mid band
+// (blur(small) - blur(large)) on skin only; pores and fine texture stay.
+void skinSmooth(QImage &img, double k) {
+    const int w = img.width(), h = img.height(), shortEdge = qMin(w, h);
+    const QImage fine = blurred(img, 2), coarse = blurred(img, qMax(3, shortEdge / 90));
+    uchar *const base = img.bits();
+    const qsizetype stride = img.bytesPerLine();
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+        const auto *f = reinterpret_cast<const QRgba64 *>(fine.constScanLine(y));
+        const auto *c = reinterpret_cast<const QRgba64 *>(coarse.constScanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const double sk = skinWeight(c[x].red(), c[x].green(), c[x].blue());
+            if (sk < 0.02) continue;
+            const double kk = k * sk;
+            row[x] = QRgba64::fromRgba64(to16(row[x].red() - kk * (f[x].red() - c[x].red())),
+                                         to16(row[x].green() - kk * (f[x].green() - c[x].green())),
+                                         to16(row[x].blue() - kk * (f[x].blue() - c[x].blue())), 65535);
+        }
+    }
+}
+
+// Adds k * (pixel - blurred) in luma, blurred = down/up-scaled copy; optional mask weight.
+void localContrast(QImage &img, double k, int divisor, bool midtones, const Adjust::Mask *mask = nullptr) {
+    const int w = img.width(), h = img.height();
+    const QImage blur = blurred(img, divisor);
     uchar *const base = img.bits();
     const qsizetype stride = img.bytesPerLine();
 #pragma omp parallel for schedule(static)
@@ -110,7 +276,7 @@ void localContrast(QImage &img, double k, int divisor, bool midtones) {
         for (int x = 0; x < w; ++x) {
             const double l = luma16(row[x]), d = l - luma16(brow[x]);
             const double wgt = midtones ? std::max(0.0, 4 * (l / 65535) * (1 - l / 65535)) : 1.0;
-            const double add = k * d * wgt;
+            const double add = k * d * wgt * (mask ? maskWeight(*mask, (x + 0.5) / w, (y + 0.5) / h) : 1.0);
             row[x] = QRgba64::fromRgba64(to16(row[x].red() + add), to16(row[x].green() + add), to16(row[x].blue() + add), 65535);
         }
     }
@@ -140,6 +306,7 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
             const double sm = x * x * (3 - 2 * x);
             x += c * 0.6 * (sm - x);                       // S-curve around mid-grey
             if (curve) x = evalCurve(ys, std::clamp(x, 0.0, 1.0));
+            if (a.points.size() >= 2) x = evalPointCurve(a.points, std::clamp(x, 0.0, 1.0));
             lut[size_t(ch * kLutSize + i)] = to16(x * 65535);
         }
 
@@ -160,12 +327,7 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
             if (colour) {
                 const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
                 const double chroma = mx > 0 ? (mx - mn) / mx : 0;
-                // Skin weight: orange hues (R > G > B), centred ~25 deg.
-                double skin = 0;
-                if (r >= g && g >= b && mx - mn > 257) {
-                    const double hue = 60 * (g - b) / (r - b);
-                    skin = std::exp(-((hue - 25) / 13) * ((hue - 25) / 13)) * std::min(1.0, chroma * 4);
-                }
+                const double skin = skinWeight(r, g, b);
                 const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                 const double k = 1 + sat + vib * (1 - chroma) * (1 - 0.7 * skin) + skinSat * skin;
                 r = luma + (r - luma) * k;
@@ -180,8 +342,33 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
         }
     }
     const int shortEdge = qMin(width, height);
+    if (a.smooth > 1e-6) skinSmooth(img, std::clamp(a.smooth, 0.0, 100.0) / 100 * 0.85);
     if (std::abs(a.clarity) > 1e-6) localContrast(img, a.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true);
     if (std::abs(a.texture) > 1e-6) localContrast(img, a.texture / 100 * 0.8, qMax(2, shortEdge / 300), false);
+    for (const Adjust::Mask &m : a.masks) {
+        if (std::abs(m.exposure) > 1e-6 || std::abs(m.shadows) > 1e-6) {
+            const double ev = m.exposure, sh = m.shadows / 100;
+#pragma omp parallel for schedule(static)
+            for (int y = 0; y < height; ++y) {
+                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+                for (int x = 0; x < width; ++x) {
+                    const double wgt = maskWeight(m, (x + 0.5) / width, (y + 0.5) / height);
+                    if (wgt < 1e-3) continue;
+                    const double mg = std::pow(2.0, ev * wgt / 2.2);   // EV in gamma space
+                    quint16 out[3];
+                    const quint16 in[3] = {row[x].red(), row[x].green(), row[x].blue()};
+                    for (int ci = 0; ci < 3; ++ci) {
+                        double v = in[ci] / 65535.0 * mg;
+                        v = std::clamp(v, 0.0, 1.0);
+                        v += sh * wgt * 0.6 * v * (1 - v) * (1 - v);
+                        out[ci] = to16(v * 65535);
+                    }
+                    row[x] = QRgba64::fromRgba64(out[0], out[1], out[2], 65535);
+                }
+            }
+        }
+        if (std::abs(m.clarity) > 1e-6) localContrast(img, m.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true, &m);
+    }
     return deep ? img : img.convertToFormat(QImage::Format_RGB32);
 }
 

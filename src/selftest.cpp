@@ -283,6 +283,68 @@ int runSelfTest(const QString &samplesDir) {
         check(exportBaseName("{date}_{name}_{seq}_{profile}_r{rating}", ph, ep, 7) == "2026-01-01_DSC_0042_0007_web_r4", "export file-name template");
         check(exportBaseName("../{name}:x", ph, ep, 1) == "_DSC_0042_x" && exportBaseName("", ph, ep, 1) == "DSC_0042", "template cannot escape the folder");
     }
+    // 0.4 develop: point curve, masks, aspect crop, skin smoothing, auto WB / tone.
+    {
+        Adjust pc; pc.points = {{0, 0}, {0.25, 0.18}, {0.5, 0.55}, {0.75, 0.85}, {1, 1}};
+        Adjust::Mask rm; rm.exposure = 1; rm.invert = true; pc.masks << rm;
+        Adjust::Mask lm; lm.type = 2; lm.a = 0.5; lm.b = 0; lm.c = 0.5; lm.d = 0.6; lm.shadows = 30; pc.masks << lm;
+        pc.smooth = 40;
+        const Adjust pr2 = Adjust::parse(pc.serialize());
+        check(pr2 == pc && pr2.points.size() == 5 && pr2.masks.size() == 2 && pr2.masks[1].type == 2 && pr2.masks[0].invert,
+              "point curve, masks and smoothing round-trip");
+        bool mono = true, hits = true;
+        double prev = -1;
+        for (int i = 0; i <= 200; ++i) { const double y = evalPointCurve(pc.points, i / 200.0); mono &= y >= prev - 1e-9; prev = y; }
+        for (const auto &cp : pc.points) hits &= qAbs(evalPointCurve(pc.points, cp.x) - cp.y) < 1e-6;
+        check(mono && hits, "point curve passes through its points and stays monotone");
+        Adjust::Mask rad; rad.a = 0.5; rad.b = 0.5; rad.c = 0.2; rad.d = 0.2; rad.feather = 50;
+        const double w0 = maskWeight(rad, 0.5, 0.5), wIn = maskWeight(rad, 0.55, 0.5), wEdge = maskWeight(rad, 0.65, 0.5), wOut = maskWeight(rad, 0.8, 0.5);
+        rad.invert = true;
+        check(w0 == 1 && wIn == 1 && wEdge > 0 && wEdge < 1 && wOut == 0 && maskWeight(rad, 0.8, 0.5) == 1,
+              "radial mask: full inside, feathered edge, none outside, invert");
+        Adjust::Mask l; l.type = 2; l.a = 0; l.b = 0; l.c = 0; l.d = 1;
+        check(maskWeight(l, 0.3, 0) == 1 && maskWeight(l, 0.3, 1) == 0 && qAbs(maskWeight(l, 0.9, 0.5) - 0.5) < 1e-9,
+              "linear mask: full at start, half midway, none at end");
+        QImage flat(200, 200, QImage::Format_RGB32); flat.fill(QColor(90, 90, 90));
+        Adjust mk; Adjust::Mask brighten; brighten.c = 0.2; brighten.d = 0.2; brighten.feather = 20; brighten.exposure = 1; mk.masks << brighten;
+        const QImage mo = applyAdjust(flat, mk);
+        check(qGray(mo.pixel(100, 100)) > 110 && qGray(mo.pixel(5, 5)) == 90, QStringLiteral("radial +1 EV brightens only inside (centre %1, corner %2)").arg(qGray(mo.pixel(100, 100))).arg(qGray(mo.pixel(5, 5))));
+        Adjust ac; ac.cropL = 5; ac.cropR = 5;
+        constrainCrop(ac, 1.0, QSizeF(600, 400));
+        const QImage sq = applyGeometry(QImage(600, 400, QImage::Format_RGB32), ac);
+        check(qAbs(sq.width() - sq.height()) <= 2 && sq.height() == 400, QStringLiteral("aspect lock 1:1 -> %1x%2").arg(sq.width()).arg(sq.height()));
+        Adjust a45; constrainCrop(a45, 1.25, QSizeF(400, 600));
+        const QImage pt = applyGeometry(QImage(400, 600, QImage::Format_RGB32), a45);
+        check(qAbs(double(pt.height()) / pt.width() - 1.25) < 0.01, QStringLiteral("aspect lock 4:5 keeps portrait (%1x%2)").arg(pt.width()).arg(pt.height()));
+        // Skin smoothing: softens blotchy skin, leaves grey detail alone.
+        QImage skinImg(1200, 1200, QImage::Format_RGB32);
+        for (int y = 0; y < 1200; ++y) for (int x = 0; x < 1200; ++x) {
+            const int blot = ((x / 8 + y / 8) % 2) ? 12 : -12;
+            skinImg.setPixel(x, y, x < 600 ? qRgb(200 + blot, 150 + blot, 120 + blot) : qRgb(128 + blot, 128 + blot, 128 + blot));
+        }
+        Adjust sm; sm.smooth = 100;
+        const QImage so2 = applyAdjust(skinImg, sm);
+        auto rng = [](const QImage &im, int x0) { int mn = 255, mx = 0; for (int x = x0; x < x0 + 60; ++x) { mn = qMin(mn, qGray(im.pixel(x, 150))); mx = qMax(mx, qGray(im.pixel(x, 150))); } return mx - mn; };
+        check(rng(so2, 200) < rng(skinImg, 200) * 0.7 && rng(so2, 800) == rng(skinImg, 800),
+              QStringLiteral("skin smoothing: skin blotch range %1 -> %2, grey untouched").arg(rng(skinImg, 200)).arg(rng(so2, 200)));
+        // Auto WB neutralises a warm cast; auto tone lifts a dark frame.
+        QImage cast(200, 200, QImage::Format_RGB32); cast.fill(QColor(140, 128, 116));
+        Adjust wb; autoWhiteBalance(wb, cast);
+        const QColor nc = applyAdjust(cast, wb).pixelColor(50, 50);
+        check(wb.warmth < 0 && qAbs(nc.red() - nc.blue()) < 8 && qAbs(nc.green() - nc.red()) < 8,
+              QStringLiteral("auto WB: warmth %1 tint %2 -> rgb %3,%4,%5").arg(wb.warmth).arg(wb.tint).arg(nc.red()).arg(nc.green()).arg(nc.blue()));
+        QImage dark(200, 200, QImage::Format_RGB32);
+        for (int y = 0; y < 200; ++y) for (int x = 0; x < 200; ++x) dark.setPixel(x, y, qRgb(x / 5 + 20, x / 5 + 20, x / 5 + 20));
+        Adjust at; autoTone(at, dark);
+        check(at.exposure > 0.5 && qGray(applyAdjust(dark, at).pixel(100, 100)) > 80, QStringLiteral("auto tone lifts a dark frame (EV %1)").arg(at.exposure));
+        QImage big(2048, 1365, QImage::Format_RGB32); big.fill(QColor(200, 150, 120));
+        Adjust all = pc; all.clarity = 20; all.masks[0].clarity = 30;
+        applyAdjust(big, all);
+        QElapsedTimer tm; tm.start();
+        applyAdjust(big, all);
+        const qint64 ms = tm.elapsed();
+        check(ms < 1500, QStringLiteral("develop with curve, 2 masks, smoothing, 2048 px: %1 ms").arg(ms));
+    }
     // Burst stacks: same camera, <= 2 s apart.
     {
         QVector<Photo> sv;
