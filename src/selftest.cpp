@@ -793,6 +793,18 @@ int runSelfTest(const QString &samplesDir) {
             check(eo == 1 && ec == 2 && none == 0, QStringLiteral("eye check: open %1, closed %2, no face %3 (%4 ms)").arg(eo).arg(ec).arg(none).arg(ems));
         } else std::printf("note  eye check not checked (models or test portraits missing)\n");
     }
+    {   // 0.6 brush speed: a long stroke (2,000 dabs) on a 2048 px develop
+        QImage big(2048, 1365, QImage::Format_RGB32);
+        big.fill(QColor(120, 110, 100));
+        Adjust::Mask bm; bm.type = 3; bm.exposure = .5;
+        for (int i = 0; i < 2000; ++i) bm.dabs << Adjust::Dab{.1 + .8 * i / 2000.0, .5 + .3 * std::sin(i / 90.0), .03, 80, 50, false};
+        Adjust ba; ba.masks << bm;
+        QElapsedTimer bt; bt.start();
+        const QImage bo = applyAdjust(big, ba);
+        const qint64 bms = bt.elapsed();
+        std::printf("note  brush mask, 2000 dabs, 2048 px develop: %lld ms\n", static_cast<long long>(bms));
+        check(!bo.isNull() && bms < 1500, QStringLiteral("brush mask with 2000 dabs develops at 2048 px in %1 ms").arg(bms));
+    }
     {   // 0.6: masks relative to the original image; migrating pre-0.6 masks keeps the look
         QImage flat(400, 200, QImage::Format_RGB32);
         flat.fill(QColor(100, 100, 100));
