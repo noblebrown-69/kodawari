@@ -13,8 +13,10 @@ cmake -S "$ROOT" -B "$ROOT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_IN
 cmake --build "$ROOT/build"
 rm -rf "$CACHE/AppDir"
 DESTDIR="$CACHE/AppDir" cmake --install "$ROOT/build" >/dev/null
-export EXTRA_PLATFORM_PLUGINS="libqoffscreen.so;libqwayland-generic.so" APPIMAGE_EXTRACT_AND_RUN=1 QMAKE=/usr/bin/qmake6 OUTPUT="$ROOT/dist/Kodawari-x86_64.AppImage"
+export EXTRA_PLATFORM_PLUGINS="libqoffscreen.so;libqwayland-generic.so" APPIMAGE_EXTRACT_AND_RUN=1 QMAKE=/usr/bin/qmake6 OUTPUT="$ROOT/dist/.Kodawari-x86_64.AppImage.new"
 ./linuxdeploy-x86_64.AppImage --appdir "$CACHE/AppDir" \
   -d "$ROOT/packaging/kodawari.desktop" -i "$ROOT/assets/kodawari.png" \
   --plugin qt --output appimage
+# Rename into place: a running copy keeps its old file instead of blocking the build.
+mv -f "$ROOT/dist/.Kodawari-x86_64.AppImage.new" "$ROOT/dist/Kodawari-x86_64.AppImage"
 ls -la "$ROOT/dist"
