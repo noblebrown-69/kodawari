@@ -138,7 +138,7 @@ darktable read.
 Analysis (sharpness + hash) takes 0.6 ms per photo. The library run changed 0 files and created 0 `.kodawari`
 folders (checked by a before/after snapshot of every path, size and mtime). Of the 3 files that did not decode,
 an independent check (Pillow) also fails on 2: one damaged JPEG and one that has no image signature. The third
-was a WebP image saved with a `.jpg` name; since 0.6 WebP is detected by content (libwebp), so 2 remain and both are damaged files. A develop pass with a point curve, 2 masks and skin smoothing takes 53 ms at 2048 px (78 ms with the 0.5 mask engine).
+was a WebP image saved with a `.jpg` name; since 0.6 WebP is detected by content (libwebp) and it decodes. Re-run with 0.6.0: 26,776 of 26,778 decode (99.99%); 2 remain undecodable, one a damaged 42 MB JPEG. Thumb median 43 ms (p95 59), loupe preview median 79 ms (p95 114). A develop pass with a point curve, 2 masks and skin smoothing takes 53 ms at 2048 px (78 ms with the 0.5 mask engine).
 
 ## Build and run
 ```
