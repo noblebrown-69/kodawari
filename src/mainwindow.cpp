@@ -344,9 +344,20 @@ QWidget *MainWindow::buildLoupe() {
         syncOverlay();
     });
     connect(m_loupe, &ImageView::spotSelected, this, [this](int i) { m_spotSel = i; syncOverlay(); });
-    connect(m_loupe, &ImageView::spotSourceMoved, this, [this](int i, QPointF src) {
+    m_spotDragTimer = new QTimer(this);
+    m_spotDragTimer->setSingleShot(true);
+    m_spotDragTimer->setInterval(30);
+    connect(m_spotDragTimer, &QTimer::timeout, this, [this] {
+        const int i = m_dragSpot;
+        const QPointF src = m_dragSrc;
         editDevelop([&](Adjust &a) { if (i >= 0 && i < a.spots.size()) { a.spots[i].sx = src.x(); a.spots[i].sy = src.y(); } }, false);
         syncOverlay();
+    });
+    connect(m_loupe, &ImageView::spotSourceMoved, this, [this](int i, QPointF src) {
+        // Mouse moves arrive far faster than renders; keep only the latest position.
+        m_dragSpot = i;
+        m_dragSrc = src;
+        if (!m_spotDragTimer->isActive()) m_spotDragTimer->start();
     });
     connect(m_develop, &DevelopPanel::deleteSpotRequested, this, [this] {
         const int i = m_spotSel;
@@ -1087,8 +1098,10 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
         switch (key) {
         case Qt::Key_Z: undo(); return true;
         case Qt::Key_1: case Qt::Key_2: case Qt::Key_3: setPass(key - Qt::Key_0); return true;
-        case Qt::Key_Equal: case Qt::Key_Plus: m_zoomSlider->setValue(m_zoomSlider->value() + 40); return true;
-        case Qt::Key_Minus: m_zoomSlider->setValue(m_zoomSlider->value() - 40); return true;
+        case Qt::Key_Equal: case Qt::Key_Plus: if (m_view == Loupe) { m_loupe->zoomBy(1.25); return true; }
+            m_zoomSlider->setValue(m_zoomSlider->value() + 40); return true;
+        case Qt::Key_Minus: if (m_view == Loupe) { m_loupe->zoomBy(0.8); return true; }
+            m_zoomSlider->setValue(m_zoomSlider->value() - 40); return true;
         case Qt::Key_K: editKeywords(); return true;
         case Qt::Key_S: if (shift) { syncSettings(); return true; } return false;
         case Qt::Key_F: m_search->setFocus(); m_search->selectAll(); return true;
@@ -1169,6 +1182,10 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_Backslash: m_before = !m_before; refreshViews();
         statusBar()->showMessage(m_before ? QStringLiteral("Before") : QStringLiteral("After"), 1500);
         return true;
+    case Qt::Key_Equal: case Qt::Key_Plus: case Qt::Key_Minus:
+        if (m_view != Loupe) return false;
+        m_loupe->zoomBy(key == Qt::Key_Minus ? 0.8 : 1.25);
+        return true;
     case Qt::Key_Z: case Qt::Key_Space:
         if (m_view != Loupe) showView(Loupe);
         if (currentProxyRow() >= 0 && !m_loupe->zoomed()) {   // jump to the sharpest region
@@ -1208,6 +1225,13 @@ QString MainWindow::timingReport() const {
 bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
     if (m_timing.on && obj == m_grid->viewport() && ev->type() == QEvent::Paint && m_timing.gridMs < 0)
         m_timing.gridMs = m_timing.clock.elapsed();
+    if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) && obj->isWidgetType()
+        && static_cast<QWidget *>(obj)->window() == this && static_cast<QKeyEvent *>(ev)->key() == Qt::Key_Space
+        && m_view == Loupe && m_loupe->zoomed()
+        && (m_loupe->tool() == ImageView::Tool::Brush || m_loupe->tool() == ImageView::Tool::Heal)) {
+        m_loupe->setSpaceHeld(ev->type() == QEvent::KeyPress);   // hold Space and drag to pan
+        return true;
+    }
     if (ev->type() == QEvent::KeyPress && obj->isWidgetType() && static_cast<QWidget *>(obj)->window() == this) {
         auto *k = static_cast<QKeyEvent *>(ev);
         QWidget *focus = QApplication::focusWidget();

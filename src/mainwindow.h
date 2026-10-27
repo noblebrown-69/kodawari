@@ -140,6 +140,9 @@ private:
     void scanFolder(const QString &canon, bool rescan, bool sync);
     void finishScan(const QString &canon, bool rescan, qint64 startedMs, const QVector<struct Catalog_ScanRec> &recs);
     QTimer *m_rescan = nullptr;
+    QTimer *m_spotDragTimer = nullptr;   // coalesces heal source drags to one render per 30 ms
+    int m_dragSpot = -1;
+    QPointF m_dragSrc;
     QString m_folder;
     bool m_cull = false;
     int m_pass = 1;

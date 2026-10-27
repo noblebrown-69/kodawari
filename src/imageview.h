@@ -20,6 +20,16 @@ public:
     void toggleZoom(QPointF at = {-1, -1});
     void zoomToNormalized(QPointF centre);   // 100% centred on an image point (0..1)
     bool zoomed() const { return m_zoomed; }
+    // Zoom in full-resolution pixels per screen pixel (1 = 1:1); fitScale() is the fitted view's.
+    double zoom() const { return m_zoomed ? m_zoom : fitScale(); }
+    double fitScale() const;
+    void zoomAt(double factor, QPointF widgetPt);   // keeps the image point under widgetPt still
+    void zoomBy(double factor) { zoomAt(factor, QPointF(width() / 2.0, height() / 2.0)); }
+    void setSpaceHeld(bool on) { m_spaceHeld = on; }   // Space+drag pans while a tool is active
+    QPointF centre() const { return m_center; }
+    // Widget <-> 0..1 image coordinates at the current zoom (self-tested for drift).
+    QPointF mapToImage(QPointF widgetPt) const { return toNorm(widgetPt); }
+    QPointF mapToView(QPointF norm) const { return toWidget(norm); }
     bool needsFull() const { return m_full.isValid() && m_img.width() < m_full.width(); }
     QSize imageSize() const { return m_img.size(); }
 
@@ -62,6 +72,8 @@ protected:
     void mouseMoveEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void leaveEvent(QEvent *) override;
+    void wheelEvent(QWheelEvent *) override;
+    bool event(QEvent *) override;
 private:
     QRectF fitRect() const;
     QPointF toNorm(QPointF widgetPt) const;
@@ -83,7 +95,9 @@ private:
     QImage m_img;
     QSize m_full;
     QString m_caption;
-    bool m_zoomed = false, m_dragged = false;
+    bool m_zoomed = false, m_dragged = false, m_panning = false, m_spaceHeld = false;
+    double m_zoom = 1.0;
+    QRectF baseFit() const;
     QPointF m_center{.5, .5};   // normalised image coords at view centre
     QPoint m_press;
     QPointF m_pressCenter;

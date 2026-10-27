@@ -1,3 +1,4 @@
+#include <QMouseEvent>
 #include <QColorSpace>
 #include "selftest.h"
 #include "catalog.h"
@@ -793,6 +794,38 @@ int runSelfTest(const QString &samplesDir) {
         int picks = 0, rejects = 0;
         for (const Photo &ph : cc.all()) { picks += ph.flag == Flag::Pick; rejects += ph.flag == Flag::Reject; }
         check(picks == 3 && rejects == 1, QStringLiteral("cull flags saved to catalog (%1 picks, %2 reject)").arg(picks).arg(rejects));
+    }
+    {   // zoom: tools stay pinned to the same original-image point at every zoom level
+        ImageView zv;
+        zv.resize(1000, 700);
+        QImage im(1200, 800, QImage::Format_RGB32);
+        im.fill(Qt::gray);
+        zv.setImage(im, QSize(6000, 4000));
+        zv.setTool(ImageView::Tool::Heal);
+        const QPointF cur(620, 410);
+        const QPointF n0 = zv.mapToImage(cur);
+        double drift = 0, round = 0, spotErr = 0;
+        QPointF placed(-1, -1);
+        QObject::connect(&zv, &ImageView::spotPlaced, &zv, [&](QPointF c, QPointF, bool) { placed = c; });
+        const double zooms[] = {1.6, 2.0, 1.5, 3.0, 0.5, 4.0};
+        for (double zf : zooms) {
+            zv.zoomAt(zf, cur);
+            drift = std::max(drift, QLineF(zv.mapToImage(cur), n0).length() * 6000);
+            for (QPointF q : {QPointF(10, 10), QPointF(500, 350), QPointF(990, 690)})
+                round = std::max(round, QLineF(zv.mapToView(zv.mapToImage(q)), q).length());
+            const QPointF at(300, 200);
+            QMouseEvent pr(QEvent::MouseButtonPress, at, zv.mapToGlobal(at), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent rl(QEvent::MouseButtonRelease, at, zv.mapToGlobal(at), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(&zv, &pr);
+            QApplication::sendEvent(&zv, &rl);
+            spotErr = std::max(spotErr, QLineF(placed, zv.mapToImage(at)).length() * 6000);
+        }
+        const bool zoomedIn = zv.zoomed() && zv.zoom() > 0.9;
+        check(zoomedIn && drift < 0.5 && round < 1e-6 && spotErr < 0.5 && zv.tool() == ImageView::Tool::Heal,
+              QStringLiteral("zoom: %1% at cursor, cursor drift %2 px, round-trip %3 px, heal spot error %4 px over 6 zoom steps")
+                  .arg(qRound(zv.zoom() * 100)).arg(drift, 0, 'f', 3).arg(round, 0, 'g', 2).arg(spotErr, 0, 'f', 3));
+        zv.zoomAt(0.01, cur);
+        check(!zv.zoomed(), QStringLiteral("zoom: zooming out past fit returns to the fitted view"));
     }
     {   // brush stroke spacing and the develop panel keeping spots and brush masks
         const QVector<QPointF> pts = ImageView::strokePoints(QPointF(0, 0), QPointF(1, 0), 0.3);

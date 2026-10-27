@@ -1,4 +1,6 @@
 #include "imageview.h"
+#include <QNativeGestureEvent>
+#include <QWheelEvent>
 #include "theme.h"
 #include <QMouseEvent>
 #include <QPainter>
@@ -37,29 +39,79 @@ void ImageView::upgrade(const QImage &full) {
     update();
 }
 
-QRectF ImageView::fitRect() const {
+QRectF ImageView::baseFit() const {
     if (m_img.isNull()) return {};
     const QSizeF s = QSizeF(m_img.size()).scaled(QSizeF(size()) * 0.98, Qt::KeepAspectRatio);
     return QRectF(QPointF((width() - s.width()) / 2, (height() - s.height()) / 2), s);
 }
 
+double ImageView::fitScale() const {
+    const QRectF r = baseFit();
+    return m_full.width() > 0 && !r.isEmpty() ? r.width() / m_full.width() : 1.0;
+}
+
+// Where the image sits in the widget at the current zoom. Every tool maps through this, so
+// spots, dabs and masks land on the same original-image point at any zoom.
+QRectF ImageView::fitRect() const {
+    if (m_img.isNull()) return {};
+    if (!m_zoomed) return baseFit();
+    const QSizeF shown = QSizeF(m_full.isValid() ? m_full : m_img.size()) * m_zoom;
+    return QRectF(QPointF(width() / 2.0 - m_center.x() * shown.width(), height() / 2.0 - m_center.y() * shown.height()), shown);
+}
+
+void ImageView::zoomAt(double factor, QPointF at) {
+    if (m_img.isNull() || factor <= 0) return;
+    const double fit = fitScale();
+    const QPointF n = toNorm(at);
+    const double next = std::clamp(zoom() * factor, fit, 8.0);
+    if (next <= fit * 1.0001) {   // back to fit
+        if (m_zoomed) { m_zoomed = false; setCursor(m_tool == Tool::None ? Qt::CrossCursor : cursor()); }
+        update();
+        return;
+    }
+    m_zoomed = true;
+    m_zoom = next;
+    const QSizeF shown = QSizeF(m_full.isValid() ? m_full : m_img.size()) * m_zoom;
+    m_center = QPointF(n.x() - (at.x() - width() / 2.0) / shown.width(), n.y() - (at.y() - height() / 2.0) / shown.height());
+    m_center = QPointF(qBound(0.0, m_center.x(), 1.0), qBound(0.0, m_center.y(), 1.0));
+    if (needsFull()) Q_EMIT fullResolutionWanted();
+    update();
+}
+
+void ImageView::wheelEvent(QWheelEvent *e) {
+    const double steps = e->angleDelta().y() / 120.0;
+    if (steps == 0) { e->ignore(); return; }
+    zoomAt(std::pow(1.25, steps), e->position());
+    e->accept();
+}
+
+bool ImageView::event(QEvent *e) {
+    if (e->type() == QEvent::NativeGesture) {   // trackpad pinch
+        auto *g = static_cast<QNativeGestureEvent *>(e);
+        if (g->gestureType() == Qt::ZoomNativeGesture) { zoomAt(1.0 + g->value(), mapFromGlobal(g->globalPosition())); return true; }
+    }
+    return QWidget::event(e);
+}
+
 void ImageView::toggleZoom(QPointF at) {
     if (m_img.isNull()) return;
+    const QRectF r = baseFit();
     m_zoomed = !m_zoomed;
+    m_zoom = 1.0;
     if (m_zoomed) {
-        const QRectF r = fitRect();
         m_center = (at.x() >= 0 && r.contains(at))
             ? QPointF((at.x() - r.left()) / r.width(), (at.y() - r.top()) / r.height())
             : QPointF(.5, .5);
         if (needsFull()) Q_EMIT fullResolutionWanted();
     }
-    setCursor(m_zoomed ? Qt::OpenHandCursor : Qt::CrossCursor);
+    if (m_tool == Tool::None) setCursor(m_zoomed ? Qt::OpenHandCursor : Qt::CrossCursor);
     update();
 }
 
 void ImageView::zoomToNormalized(QPointF c) {
     if (m_img.isNull()) return;
     m_zoomed = true;
+    m_zoom = 1.0;
     m_center = QPointF(qBound(0.0, c.x(), 1.0), qBound(0.0, c.y(), 1.0));
     if (needsFull()) Q_EMIT fullResolutionWanted();
     setCursor(Qt::OpenHandCursor);
@@ -68,7 +120,7 @@ void ImageView::zoomToNormalized(QPointF c) {
 
 void ImageView::setTool(Tool t) {
     m_tool = t;
-    if (t != Tool::None && m_zoomed) toggleZoom();
+    if ((t == Tool::Crop || t == Tool::Mask) && m_zoomed) toggleZoom();   // brush and heal work zoomed
     setMouseTracking(t == Tool::Brush || t == Tool::Heal);
     if (t != Tool::Brush) m_overlay = QImage();
     setCursor(t == Tool::None ? Qt::CrossCursor : t == Tool::Brush || t == Tool::Heal ? Qt::BlankCursor : Qt::ArrowCursor);
@@ -160,21 +212,32 @@ void ImageView::paintContent() {
         p.drawText(rect(), Qt::AlignCenter, QStringLiteral("No photo"));
         return;
     }
-    p.setRenderHint(QPainter::SmoothPixmapTransform, !m_zoomed);
-    if (!m_zoomed) {
-        p.drawImage(fitRect(), m_img);
-    } else {
-        // 100% of the *sensor*: scale the image we have up to the full size.
-        const qreal k = m_full.width() > 0 ? qreal(m_full.width()) / m_img.width() : 1.0;
-        const QSizeF shown = QSizeF(m_img.size()) * k;
-        const QPointF topLeft(width() / 2.0 - m_center.x() * shown.width(),
-                              height() / 2.0 - m_center.y() * shown.height());
-        p.drawImage(QRectF(topLeft, shown), m_img);
+    const QRectF vr = fitRect();
+    p.setRenderHint(QPainter::SmoothPixmapTransform, vr.width() < m_img.width());
+    p.drawImage(vr, m_img);
+    if (m_zoomed) {
         if (needsFull()) {
             p.setPen(theme::kAmber);
             p.drawText(rect().adjusted(10, 10, -10, -10), Qt::AlignRight | Qt::AlignTop,
                        QStringLiteral("decoding full resolution…"));
         }
+        // Navigator: the whole frame with the visible area outlined, plus the zoom level.
+        const QSizeF ms = QSizeF(m_img.size()).scaled(QSizeF(160, 120), Qt::KeepAspectRatio);
+        const QRectF mr(QPointF(width() - ms.width() - 12, height() - ms.height() - 12), ms);
+        p.setOpacity(0.85);
+        p.drawImage(mr, m_img);
+        p.setOpacity(1);
+        const QRectF vis(toNorm(QPointF(0, 0)), toNorm(QPointF(width(), height())));
+        const QRectF box(mr.left() + vis.left() * mr.width(), mr.top() + vis.top() * mr.height(),
+                         vis.width() * mr.width(), vis.height() * mr.height());
+        p.setPen(QPen(Qt::white, 1.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(box.intersected(mr));
+        p.setPen(QPen(theme::kDim, 1));
+        p.drawRect(mr);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(mr.left(), mr.top() - 18, mr.width(), 16), Qt::AlignRight,
+                   QStringLiteral("%1%").arg(qRound(m_zoom * 100)));
     }
     if (m_tool == Tool::Crop && !m_zoomed) {
         const QRectF fr = fitRect(), cr(toWidget(m_crop.topLeft()), toWidget(m_crop.bottomRight()));
@@ -215,7 +278,7 @@ void ImageView::paintContent() {
             p.drawEllipse(c, rx * inner, ry * inner);
         }
     }
-    if (m_tool == Tool::Brush && !m_zoomed) {
+    if (m_tool == Tool::Brush) {
         const QRectF fr = fitRect();
         if (!m_overlay.isNull()) {
             QImage tint(m_overlay.size(), QImage::Format_ARGB32_Premultiplied);
@@ -235,7 +298,7 @@ void ImageView::paintContent() {
             p.setPen(QPen(m_erasing ? theme::kAmber : Qt::white, 1.5)); p.drawEllipse(m_hover, rp, rp);
         }
     }
-    if (m_tool == Tool::Heal && !m_zoomed) {
+    if (m_tool == Tool::Heal) {
         const QRectF fr = fitRect();
         const double se = std::min(fr.width(), fr.height());
         p.setRenderHint(QPainter::Antialiasing);
@@ -295,12 +358,19 @@ double ImageView::levelDeviation(QPointF a, QPointF b, QSizeF px) {
 }
 
 void ImageView::mousePressEvent(QMouseEvent *e) {
+    if (m_zoomed && (e->button() == Qt::MiddleButton || (e->button() == Qt::LeftButton && m_spaceHeld))) {
+        m_panning = true;
+        m_press = e->pos();
+        m_pressCenter = m_center;
+        setCursor(Qt::ClosedHandCursor);
+        return;
+    }
     if (m_tool == Tool::Crop && !m_zoomed && e->button() == Qt::LeftButton && (e->modifiers() & Qt::ControlModifier)) {
         m_leveling = true;
         m_levelA = m_levelB = toNorm(e->position());
         return;
     }
-    if (m_tool == Tool::Brush && !m_zoomed && (e->button() == Qt::LeftButton || e->button() == Qt::RightButton)) {
+    if (m_tool == Tool::Brush && (e->button() == Qt::LeftButton || e->button() == Qt::RightButton)) {
         m_painting = true;
         m_erasing = e->button() == Qt::RightButton || (e->modifiers() & Qt::AltModifier);
         Q_EMIT editBegan();
@@ -308,7 +378,7 @@ void ImageView::mousePressEvent(QMouseEvent *e) {
         Q_EMIT brushDab(m_lastDab, m_erasing);
         return;
     }
-    if (m_tool == Tool::Heal && !m_zoomed && e->button() == Qt::LeftButton) {
+    if (m_tool == Tool::Heal && e->button() == Qt::LeftButton) {
         const QRectF fr = fitRect();
         const double se = std::min(fr.width(), fr.height());
         // Selected spot's source circle drags; any spot circle selects.
@@ -349,8 +419,16 @@ void ImageView::mousePressEvent(QMouseEvent *e) {
 }
 
 void ImageView::mouseMoveEvent(QMouseEvent *e) {
+    if (m_panning) {
+        const QPoint d = e->pos() - m_press;
+        const QSizeF shown = fitRect().size();
+        m_center = m_pressCenter - QPointF(d.x() / shown.width(), d.y() / shown.height());
+        m_center = QPointF(qBound(0.0, m_center.x(), 1.0), qBound(0.0, m_center.y(), 1.0));
+        update();
+        return;
+    }
     if (m_leveling) { m_levelB = toNorm(e->position()); update(); return; }
-    if ((m_tool == Tool::Brush || m_tool == Tool::Heal) && !m_zoomed) {
+    if (m_tool == Tool::Brush || m_tool == Tool::Heal) {
         m_hover = e->position();
         if (m_painting) {
             const QRectF fr = fitRect();
@@ -393,8 +471,8 @@ void ImageView::mouseMoveEvent(QMouseEvent *e) {
     if (!m_zoomed || !(e->buttons() & Qt::LeftButton)) return;
     const QPoint d = e->pos() - m_press;
     if (d.manhattanLength() > 3) m_dragged = true;
-    const qreal k = m_full.width() > 0 ? qreal(m_full.width()) / m_img.width() : 1.0;
-    m_center = m_pressCenter - QPointF(d.x() / (m_img.width() * k), d.y() / (m_img.height() * k));
+    const QSizeF shown = fitRect().size();
+    m_center = m_pressCenter - QPointF(d.x() / shown.width(), d.y() / shown.height());
     m_center.setX(qBound(0.0, m_center.x(), 1.0));
     m_center.setY(qBound(0.0, m_center.y(), 1.0));
     setCursor(Qt::ClosedHandCursor);
@@ -402,6 +480,11 @@ void ImageView::mouseMoveEvent(QMouseEvent *e) {
 }
 
 void ImageView::mouseReleaseEvent(QMouseEvent *e) {
+    if (m_panning) {
+        m_panning = false;
+        setCursor(m_tool == Tool::Brush || m_tool == Tool::Heal ? Qt::BlankCursor : Qt::OpenHandCursor);
+        return;
+    }
     if (m_leveling) {
         m_leveling = false;
         const QSizeF px(m_img.size());
@@ -418,7 +501,7 @@ void ImageView::mouseReleaseEvent(QMouseEvent *e) {
         update();
         return;
     }
-    if (m_tool != Tool::None && !m_zoomed) { m_handle = -1; return; }
+    if (m_tool != Tool::None) { m_handle = -1; return; }
     if (!m_dragged && e->button() == Qt::LeftButton) toggleZoom(e->position());
     else if (m_zoomed) setCursor(Qt::OpenHandCursor);
 }
