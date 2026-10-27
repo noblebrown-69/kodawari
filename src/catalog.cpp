@@ -83,46 +83,72 @@ bool Catalog::migrate() {
 QVector<Photo> Catalog::importFolder(const QString &dirPath) {
     const QString root = QDir(dirPath).canonicalPath();
     if (root.isEmpty()) return {};
+    return commitScan(root, scanFolder(root, knownPaths(root)));
+}
+
+QSet<QString> Catalog::knownPaths(const QString &root) const {
     QSet<QString> known;
     for (const Photo &p : query("WHERE substr(path, 1, length(?1) + 1) = ?1 || '/' AND exif_done = 1", root))
         known.insert(p.path);
-    sqlite3_stmt *ins = nullptr;
-    sqlite3_prepare_v2(m_db,
-        "INSERT INTO photos(path,folder,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,lens,exif_done)"
-        " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1)"
-        " ON CONFLICT(path) DO UPDATE SET taken=?7, subsec=?8, camera=?9, exposure=?10, lens=?13, exif_done=1",
-        -1, &ins, nullptr);
-    exec("BEGIN");
+    return known;
+}
+
+// No database access here: safe on a worker thread. Stops early when *cancel != gen.
+QVector<Catalog::ScanRec> Catalog::scanFolder(const QString &root, const QSet<QString> &known,
+                                              const std::atomic<int> *cancel, int gen) {
+    QVector<ScanRec> out;
     QDirIterator it(root, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (it.hasNext()) {
+        if (cancel && cancel->load() != gen) return {};
         const QFileInfo fi(it.next());
         if (!isSupportedSuffix(fi.suffix()) || fi.fileName().startsWith('.')) continue;
         if (known.contains(fi.absoluteFilePath())) continue;
-        const QByteArray path = fi.absoluteFilePath().toUtf8();
-        const QByteArray folder = fi.absolutePath().toUtf8();
-        const XmpMeta x = readXmp(fi.absoluteFilePath());
-        sqlite3_bind_text(ins, 1, path.constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins, 2, folder.constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(ins, 3, fi.lastModified().toSecsSinceEpoch());
-        sqlite3_bind_int(ins, 4, x.rating);
-        sqlite3_bind_int(ins, 5, x.label);
-        sqlite3_bind_int(ins, 6, static_cast<int>(x.flag));
-        const ExifInfo e = readExif(fi.absoluteFilePath());
-        const QByteArray cam = e.camera.toUtf8(), expo = e.exposure.toUtf8();
-        const QByteArray kw = x.keywords.join(',').toUtf8(), dev = x.develop.toUtf8();
-        sqlite3_bind_int64(ins, 7, e.taken);
-        sqlite3_bind_int(ins, 8, e.subsec);
-        sqlite3_bind_text(ins, 9, cam.constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins, 10, expo.constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins, 11, kw.constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(ins, 12, dev.constData(), -1, SQLITE_TRANSIENT);
-        const QByteArray lens = e.lens.toUtf8();
-        sqlite3_bind_text(ins, 13, lens.constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(ins);
-        sqlite3_reset(ins);
+        ScanRec r;
+        r.path = fi.absoluteFilePath();
+        r.folder = fi.absolutePath();
+        r.mtime = fi.lastModified().toSecsSinceEpoch();
+        const XmpMeta x = readXmp(r.path);
+        r.rating = x.rating; r.label = x.label; r.flag = static_cast<int>(x.flag);
+        r.keywords = x.keywords.join(','); r.develop = x.develop;
+        const ExifInfo e = readExif(r.path);
+        r.taken = e.taken; r.subsec = e.subsec; r.camera = e.camera; r.exposure = e.exposure; r.lens = e.lens;
+        out << r;
     }
-    exec("COMMIT");
-    sqlite3_finalize(ins);
+    return out;
+}
+
+QVector<Photo> Catalog::commitScan(const QString &root, const QVector<ScanRec> &recs) {
+    if (!recs.isEmpty()) {
+        sqlite3_stmt *ins = nullptr;
+        sqlite3_prepare_v2(m_db,
+            "INSERT INTO photos(path,folder,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,lens,exif_done)"
+            " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1)"
+            " ON CONFLICT(path) DO UPDATE SET taken=?7, subsec=?8, camera=?9, exposure=?10, lens=?13, exif_done=1",
+            -1, &ins, nullptr);
+        exec("BEGIN");
+        for (const ScanRec &r : recs) {
+            const QByteArray path = r.path.toUtf8(), folder = r.folder.toUtf8(), cam = r.camera.toUtf8(),
+                             expo = r.exposure.toUtf8(), kw = r.keywords.toUtf8(), dev = r.develop.toUtf8(),
+                             lens = r.lens.toUtf8();
+            sqlite3_bind_text(ins, 1, path.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 2, folder.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(ins, 3, r.mtime);
+            sqlite3_bind_int(ins, 4, r.rating);
+            sqlite3_bind_int(ins, 5, r.label);
+            sqlite3_bind_int(ins, 6, r.flag);
+            sqlite3_bind_int64(ins, 7, r.taken);
+            sqlite3_bind_int(ins, 8, r.subsec);
+            sqlite3_bind_text(ins, 9, cam.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 10, expo.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 11, kw.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 12, dev.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(ins, 13, lens.constData(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(ins);
+            sqlite3_reset(ins);
+        }
+        exec("COMMIT");
+        sqlite3_finalize(ins);
+    }
     return query("WHERE substr(path, 1, length(?1) + 1) = ?1 || '/' ORDER BY path", root);
 }
 

@@ -36,7 +36,7 @@ public:
     enum View { Grid, Loupe, Compare, Survey };
     MainWindow(Catalog &catalog, ThumbCache &thumbs);
     ~MainWindow() override;
-    void importFolder(const QString &dir);
+    void importFolder(const QString &dir, bool sync = false);
     void showView(View v);
     int visibleCount() const;
     QString debugState() const;   // for --script checks
@@ -124,6 +124,9 @@ private:
     QFileSystemModel *m_fs = nullptr;
     QDockWidget *m_sidebar = nullptr;
     QFileSystemWatcher *m_watcher = nullptr;
+    std::atomic<int> m_scanGen{0};   // folder scans run off the GUI thread; a newer one cancels older
+    void scanFolder(const QString &canon, bool rescan, bool sync);
+    void finishScan(const QString &canon, bool rescan, qint64 startedMs, const QVector<struct Catalog_ScanRec> &recs);
     QTimer *m_rescan = nullptr;
     QString m_folder;
     bool m_cull = false;

@@ -661,7 +661,7 @@ int runSelfTest(const QString &samplesDir) {
         Catalog cc; cc.open(ct.filePath("cull.db"));
         ThumbCache cth(ct.filePath("thumbs"));
         MainWindow w(cc, cth);
-        w.importFolder(ct.filePath("cull"));
+        w.importFolder(ct.filePath("cull"), true);
         w.showView(MainWindow::Loupe);
         w.show();
         auto pump = [] { for (int i = 0; i < 5; ++i) QCoreApplication::processEvents(); };

@@ -1,8 +1,16 @@
 #pragma once
 #include "photo.h"
 #include <QVector>
+#include <QSet>
+#include <atomic>
 
 struct sqlite3;
+
+struct Catalog_ScanRec {
+    QString path, folder, camera, exposure, keywords, develop, lens;
+    qint64 mtime = 0, taken = 0;
+    int rating = 0, label = 0, flag = 0, subsec = 0;
+};
 
 // SQLite catalog. Files are referenced in place, never moved or copied.
 class Catalog {
@@ -16,6 +24,13 @@ public:
     // Adds every supported file under dir (recursively); pulls existing XMP
     // metadata for new files. Returns the photos in that folder.
     QVector<Photo> importFolder(const QString &dir);
+    // The same in two halves so the slow part (walking the tree, reading EXIF and XMP) can run
+    // off the GUI thread: knownPaths() and commitScan() use the database, scanFolder() does not.
+    using ScanRec = Catalog_ScanRec;
+    QSet<QString> knownPaths(const QString &root) const;
+    static QVector<ScanRec> scanFolder(const QString &root, const QSet<QString> &known,
+                                       const std::atomic<int> *cancel = nullptr, int gen = 0);
+    QVector<Photo> commitScan(const QString &root, const QVector<ScanRec> &recs);
     QVector<Photo> all() const;
     bool update(const Photo &p);
     bool setEyes(qint64 id, int eyes);

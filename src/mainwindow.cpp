@@ -49,6 +49,7 @@
 #include <QStatusBar>
 #include <QThreadPool>
 #include <QTimer>
+#include <QStyle>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <memory>
@@ -85,7 +86,15 @@ static QThreadPool &fullPool() {
 
 // Background jobs post results back to the window; wait for them so none
 // lands on a destroyed window.
+static QThreadPool &scanPool() {
+    static QThreadPool p;
+    p.setMaxThreadCount(1);
+    return p;
+}
+
 MainWindow::~MainWindow() {
+    ++m_scanGen;
+    scanPool().waitForDone();
     aimask::setModelReadyCallback({});
     QThreadPool::globalInstance()->waitForDone();
     fullPool().waitForDone();
@@ -343,7 +352,8 @@ void MainWindow::buildToolbar() {
     m_recentMenu = new QMenu(importBtn);
     importBtn->setMenu(m_recentMenu);
     connect(importBtn, &QToolButton::clicked, this, [this] {
-        const QString d = QFileDialog::getExistingDirectory(this, QStringLiteral("Import folder (files stay where they are)"), m_folder);
+        const QString d = QFileDialog::getExistingDirectory(this, QStringLiteral("Import folder (files stay where they are)"), m_folder,
+            QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks | QFileDialog::ReadOnly);
         if (!d.isEmpty()) importFolder(d);
     });
     tb->addWidget(importBtn);
@@ -476,6 +486,8 @@ void MainWindow::buildSidebar() {
     heading(QStringLiteral("FOLDERS"));
     m_fs = new QFileSystemModel(this);
     m_fs->setFilter(QDir::AllDirs | QDir::NoDotAndDotDot);
+    m_fs->setOptions(QFileSystemModel::DontWatchForChanges | QFileSystemModel::DontUseCustomDirectoryIcons
+                     | QFileSystemModel::DontResolveSymlinks);
     m_fs->setRootPath(QDir::homePath());
     m_tree = new QTreeView;
     m_tree->setModel(m_fs);
@@ -484,7 +496,11 @@ void MainWindow::buildSidebar() {
     m_tree->setHeaderHidden(true);
     m_tree->setFocusPolicy(Qt::NoFocus);
     l->addWidget(m_tree, 1);
-    connect(m_tree, &QTreeView::activated, this, [this](const QModelIndex &i) { importFolder(m_fs->filePath(i)); });
+    // Only a double-click (or Enter) opens a folder, so clicking through parents to reach a deep
+    // folder never imports a whole tree. (activated fires on a single click in some styles.)
+    connect(m_tree, &QTreeView::activated, this, [this](const QModelIndex &i) {
+        if (!style()->styleHint(QStyle::SH_ItemView_ActivateItemOnSingleClick, nullptr, m_tree)) importFolder(m_fs->filePath(i));
+    });
     connect(m_tree, &QTreeView::doubleClicked, this, [this](const QModelIndex &i) { importFolder(m_fs->filePath(i)); });
     dock->setWidget(w);
     dock->setMinimumWidth(220);
@@ -534,27 +550,61 @@ void MainWindow::highlightSidebar() {
     mark(m_recentList, m_collection ? QVariant() : QVariant(m_folder));
 }
 
-void MainWindow::importFolder(const QString &dir) {
+void MainWindow::importFolder(const QString &dir, bool sync) {
     const QString canon = QDir(dir).canonicalPath();
     if (canon.isEmpty()) return;
+    scanFolder(canon, false, sync);
+}
+
+// Walking a big tree and reading EXIF/XMP of new files runs on a worker; the grid shows the
+// photos already in the catalog at once, then the new ones when the scan is done.
+void MainWindow::scanFolder(const QString &canon, bool rescan, bool sync) {
+    const int gen = ++m_scanGen;
     QElapsedTimer t;
     t.start();
-    m_undo.clear();
-    applyFilterState({});   // filters from the previous folder would hide this one
-    setPhotos(m_catalog.importFolder(canon));
-    m_folder = canon;
+    const QSet<QString> known = m_catalog.knownPaths(canon);
+    if (!rescan) {
+        m_undo.clear();
+        applyFilterState({});   // filters from the previous folder would hide this one
+        m_folder = canon;
+        m_collection = 0;
+        setPhotos(m_catalog.commitScan(canon, {}));   // what the catalog already has, instantly
+        setWindowTitle(QStringLiteral("こだわり Kodawari — ") + QFileInfo(canon).fileName());
+        QStringList recent = QSettings().value("recent").toStringList();
+        recent.removeAll(canon);
+        recent.prepend(canon);
+        while (recent.size() > 10) recent.removeLast();
+        QSettings().setValue("recent", recent);
+        refreshSidebar();
+        if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
+        m_watcher->addPath(canon);
+        statusBar()->showMessage(QStringLiteral("Loading %1…").arg(QFileInfo(canon).fileName()));
+    }
+    if (sync) { finishScan(canon, rescan, t.elapsed(), Catalog::scanFolder(canon, known)); return; }
+    const qint64 started = t.elapsed();
+    scanPool().start([this, canon, rescan, known, gen, started] {
+        QElapsedTimer w;
+        w.start();
+        const QVector<Catalog::ScanRec> recs = Catalog::scanFolder(canon, known, &m_scanGen, gen);
+        if (m_scanGen.load() != gen) return;
+        const qint64 ms = started + w.elapsed();
+        QMetaObject::invokeMethod(this, [this, canon, rescan, recs, gen, ms] {
+            if (m_scanGen.load() == gen) finishScan(canon, rescan, ms, recs);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::finishScan(const QString &canon, bool rescan, qint64 ms, const QVector<Catalog::ScanRec> &recs) {
+    const int before = m_model->rowCount();
+    if (!recs.isEmpty() || !rescan) setPhotos(m_catalog.commitScan(canon, recs));
     m_folderFiles = photoFilesIn(canon);
-    m_collection = 0;
-    setWindowTitle(QStringLiteral("こだわり Kodawari — ") + QFileInfo(canon).fileName());
-    QStringList recent = QSettings().value("recent").toStringList();
-    recent.removeAll(canon);
-    recent.prepend(canon);
-    while (recent.size() > 10) recent.removeLast();
-    QSettings().setValue("recent", recent);
-    refreshSidebar();
-    if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
-    m_watcher->addPath(canon);
-    statusBar()->showMessage(QStringLiteral("Imported %1 photos in %2 ms").arg(m_model->rowCount()).arg(t.elapsed()), 4000);
+    if (rescan) {
+        if (m_model->rowCount() != before)
+            statusBar()->showMessage(QStringLiteral("Watch folder: %1 new photo%2").arg(m_model->rowCount() - before)
+                                         .arg(m_model->rowCount() - before == 1 ? "" : "s"), 5000);
+    } else {
+        statusBar()->showMessage(QStringLiteral("Imported %1 photos in %2 ms").arg(m_model->rowCount()).arg(ms), 4000);
+    }
 }
 
 // Shows a photo set, keeping the current photo when it is still there.
@@ -586,11 +636,7 @@ void MainWindow::rescanFolder() {
     const QStringList now = photoFilesIn(m_folder);
     if (now == m_folderFiles) return;
     m_folderFiles = now;
-    const int before = m_model->rowCount();
-    setPhotos(m_catalog.importFolder(m_folder));
-    if (m_model->rowCount() != before)
-        statusBar()->showMessage(QStringLiteral("Watch folder: %1 new photo%2").arg(m_model->rowCount() - before)
-                                     .arg(m_model->rowCount() - before == 1 ? "" : "s"), 5000);
+    scanFolder(m_folder, true, false);
 }
 
 // Sharpness, focus point and perceptual hash for photos not yet analysed, in
