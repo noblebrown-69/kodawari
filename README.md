@@ -7,6 +7,28 @@ darktable read.
 
 ![grid](docs/screenshots/grid.png)
 
+## 0.7: easier to use
+- **Rate by clicking.** Every grid thumbnail and the single-photo bar show 5 stars: click one to rate,
+  click the same star again to clear (keys 1–5 and 0 still work; a first-run tip says so).
+  **Sort by** Rating (highest first) / Date / Name, and **Show** All / 3★+ / 4★+ / 5★ / Picks
+  (Ctrl+4 toggles 4★+). Both are remembered. Ratings go to the catalog and the sidecar.
+- **Plain buttons.** The toolbar is grouped Browse / Rate / Edit / Export, every control has a
+  one-sentence tooltip, jargon was renamed (Blurry, Best of series, Group series, Look-alikes,
+  Pick from several) and specialist controls hide behind **Advanced**. **Help > Quick tour** (or ?) lists the keys.
+- **Select Person, one click.** In Edit, *Select Person* masks the person (feathered edges; the
+  176 MB model downloads once with a size prompt and progress bar), plus *Select Skin* and
+  *Select Background*. One-click effects with amount sliders: Smooth skin, Brighten, Warm, Sharpen,
+  Blur background. *Show mask* paints a red overlay; *Refine + / −* brush adds or removes areas.
+  Smooth skin is frequency-separated (fine pore texture kept, blotches evened) and only works inside
+  the mask: the self-test shows 0 levels of change outside. Eyes, lips, hair and clothing are left
+  alone by a skin-tone gate (hue and chroma) on top of the person mask, not by a face-parsing model,
+  so very skin-coloured clothing or hair can be smoothed a little; paint it out with Refine −.
+- **Presets with punch.** All presets were strengthened (tone curve, split toning, grain, vignette)
+  and 6 looks added: Golden-hour glow, Clean bright commercial, Dark & dramatic, Soft matte film,
+  Cinematic teal & orange, High-contrast B&W. A **Preset amount** slider (0–150%) re-applies the
+  last preset at any strength; hold **\\** to see the original. A self-test checks every look moves a
+  test scene by at least 6 levels.
+
 ## Phase 1 (culling MVP)
 - **Import in place.** Folders are indexed into a SQLite catalog
   (`$XDG_DATA_HOME/kodawari/catalog.db`). Files are never moved or copied.

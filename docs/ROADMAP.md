@@ -53,7 +53,14 @@ background) from local U²-Net ONNX models on ONNX Runtime (CPU), fetched on fir
 Click-to-select masks (MobileSAM), masks stored in original-image coordinates, WebP by content, blink and
 best-of-burst suggestions (never auto-rating), four portrait/beach presets, brush speed self-test.
 
+## Done in 0.7
+- Click-to-rate stars, Sort by rating, Show 3★+/4★+/5★/Picks, Ctrl+4.
+- Toolbar grouped Browse/Rate/Edit/Export, tooltips everywhere, Advanced toggle, Quick tour (?).
+- Select Person/Skin/Background with one-click Smooth skin, Brighten, Warm, Sharpen, Blur background; red mask overlay; refine brush; model download with progress.
+- Stronger presets (split toning, grain, vignette), 6 new looks, Preset amount 0–150%, hold \\ for before; preset strength self-test.
+
 ## Still open
+- Face parsing (exclude eyes/lips/hair exactly) instead of the skin-tone gate.
 - An on-image curve editor (0.4's point curve lives in the develop panel); not cheap, deferred.
 - Blink hints work on thumbnails, so small faces in group shots are skipped.
 - AI masks run on the CPU; the RTX GPU is unused (the CUDA ONNX Runtime build is 245–450 MB).
