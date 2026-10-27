@@ -75,9 +75,11 @@ private:
 
 // Basic develop sliders + presets, shown beside the loupe.
 class DevelopPanel : public QWidget {
+    QList<QWidget *> m_advanced;
     Q_OBJECT
 public:
     explicit DevelopPanel(QWidget *parent = nullptr);
+    void setAdvanced(bool on);            // shows crop %, point curve and other rarely used controls
     void setAdjust(const Adjust &a);      // no signal
     Adjust adjust() const;
     void reloadPresets();

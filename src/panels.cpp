@@ -1,4 +1,5 @@
 #include "panels.h"
+#include <QHash>
 #include <QFrame>
 #include <QScrollArea>
 #include "photomodel.h"
@@ -272,6 +273,27 @@ const SliderDef kSliders[] = {
     {nullptr, "Crop top %", KREF(cropT), 1, 0, 45}, {nullptr, "Crop right %", KREF(cropR), 1, 0, 45},
     {nullptr, "Crop bottom %", KREF(cropB), 1, 0, 45}};
 #undef KREF
+
+// One plain sentence per control, shown as its tooltip.
+QString plainTip(const QString &label) {
+    static const QHash<QString, QString> tips = {
+        {"Exposure", "Overall brightness, in camera stops."},
+        {"Contrast", "Difference between the dark and bright parts."},
+        {"Highlights", "Bring back (or brighten) the brightest areas, like sky and skin shine."},
+        {"Shadows", "Lift (or deepen) the darkest areas without touching the rest."},
+        {"Blacks", "How deep the darkest tones go."}, {"Darks", "Darker mid-tones."},
+        {"Mids", "Middle tones."}, {"Lights", "Brighter mid-tones."}, {"Whites", "How bright the brightest tones go."},
+        {"Warmth", "Cooler (blue) to warmer (yellow) colour."}, {"Tint", "Green to magenta colour."},
+        {"Vibrance", "Boosts dull colours more than strong ones; gentle on skin."},
+        {"Saturation", "Strength of every colour equally."},
+        {"Skin saturation", "Colour strength of skin tones only."}, {"Skin brightness", "Brightness of skin tones only."},
+        {"Clarity", "Local contrast in mid-tones: punchier (+) or softer (-)."},
+        {"Texture", "Fine detail such as skin pores and fabric: crisper (+) or smoother (-)."},
+        {"Skin smoothing", "Evens out skin while keeping pores; applies to skin tones only."},
+        {"Straighten °", "Rotate to level the horizon."},
+    };
+    return tips.value(label);
+}
 }
 
 DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
@@ -327,6 +349,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
             grid->addWidget(sec, r++, 0, 1, 2);
         }
         auto *name = new QLabel(QString::fromUtf8(d.label));
+        name->setToolTip(plainTip(name->text()));
         auto *val = new QLabel(QStringLiteral("0"));
         val->setAlignment(Qt::AlignRight);
         val->setMinimumWidth(44);
@@ -336,6 +359,8 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         grid->addWidget(name, r, 0);
         grid->addWidget(val, r, 1);
         grid->addWidget(s, r + 1, 0, 1, 2);
+        s->setToolTip(name->toolTip());
+        if (QByteArray(d.label).startsWith("Crop ")) m_advanced << name << val << s;
         r += 2;
         const int idx = int(m_rows.size());
         m_rows.push_back({s, val, d.scale});
@@ -354,8 +379,10 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         grid->addWidget(sec, r++, 0, 1, 2);
     };
     section("POINT CURVE");
+    if (QWidget *w = grid->itemAt(grid->count() - 1)->widget()) m_advanced << w;
     m_curve = new CurveEditor;
     grid->addWidget(m_curve, r++, 0, 1, 2);
+    m_advanced << m_curve;
     connect(m_curve, &CurveEditor::editStarted, this, [this] { Q_EMIT editStarted(); });
     connect(m_curve, &CurveEditor::changed, this, [this] { m_extra.points = m_curve->points(); emitChange(); });
 
@@ -513,6 +540,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     connect(browse, &QPushButton::clicked, this, &DevelopPanel::browsePresetsRequested);
     connect(sync, &QPushButton::clicked, this, &DevelopPanel::syncRequested);
     v->addLayout(buttons);
+    m_advanced << imp;
     auto *hint = new QLabel(QStringLiteral("\\ before/after   Ctrl+Shift+C/V copy/paste\nCtrl+Z undo   Ctrl+Shift+E export"));
     hint->setStyleSheet(QStringLiteral("color:#6e708c; font-size:8pt;"));
     v->addWidget(hint);
@@ -619,4 +647,8 @@ void DevelopPanel::addAiMask(int kind) {
     m_extra.masks << m;
     selectMask(int(m_extra.masks.size()) - 1);
     emitChange();
+}
+
+void DevelopPanel::setAdvanced(bool on) {
+    for (QWidget *w : m_advanced) w->setVisible(on);
 }

@@ -278,6 +278,7 @@ QWidget *MainWindow::buildLoupe() {
     row->setSpacing(0);
     m_loupe = new ImageView;
     m_develop = new DevelopPanel;
+    m_develop->setAdvanced(QSettings().value("ui/advanced", false).toBool());
     row->addWidget(m_loupe, 1);
     row->addWidget(m_develop);
     l->addLayout(row, 1);
@@ -413,8 +414,15 @@ void MainWindow::buildToolbar() {
     auto *mark = new QLabel(QStringLiteral("こだわり"));
     mark->setObjectName("wordmark");
     tb->addWidget(mark);
+    auto groupLabel = [tb](const QString &t) {
+        auto *l = new QLabel(t);
+        l->setStyleSheet(QStringLiteral("color:#8a8cff; font-size:8pt; letter-spacing:1px; margin:0 4px 0 10px;"));
+        tb->addWidget(l);
+    };
+    groupLabel(QStringLiteral("BROWSE"));
     auto *importBtn = new QToolButton;
-    importBtn->setText(QStringLiteral("Import…"));
+    importBtn->setText(QStringLiteral("Open folder…"));
+    importBtn->setToolTip(QStringLiteral("Add a folder of photos to the library. Files stay where they are. The arrow lists recent folders"));
     importBtn->setPopupMode(QToolButton::MenuButtonPopup);
     importBtn->setFocusPolicy(Qt::NoFocus);
     m_recentMenu = new QMenu(importBtn);
@@ -425,24 +433,53 @@ void MainWindow::buildToolbar() {
         if (!d.isEmpty()) importFolder(d);
     });
     tb->addWidget(importBtn);
-    tb->addAction(QStringLiteral("Export…"), this, &MainWindow::exportDialog);
-    tb->addSeparator();
     auto *group = new QActionGroup(this);
-    const QStringList names = {QStringLiteral("Grid  G"), QStringLiteral("Loupe  E"), QStringLiteral("Compare  C"),
-                               QStringLiteral("Survey  N")};
+    const QStringList names = {QStringLiteral("Grid  G"), QStringLiteral("One photo  E"), QStringLiteral("Side by side  C"),
+                               QStringLiteral("Pick from several  N")};
+    const QStringList tips = {QStringLiteral("All photos as thumbnails (G)"),
+                              QStringLiteral("One photo, large. Rate, flag and edit here (E or Enter)"),
+                              QStringLiteral("Two photos next to each other to choose the better one (C)"),
+                              QStringLiteral("The selected photos side by side; click one to drop it (N)")};
     for (int i = 0; i < names.size(); ++i) {
         QAction *a = tb->addAction(names[i], this, [this, i] { showView(View(i)); });
+        a->setToolTip(tips[i]);
         a->setCheckable(true);
         group->addAction(a);
         m_viewActions << a;
     }
     m_viewActions[0]->setChecked(true);
     tb->addSeparator();
-    m_autoAdvance = tb->addAction(QStringLiteral("Auto-advance ⇪"));
+    groupLabel(QStringLiteral("RATE"));
+    m_autoAdvance = tb->addAction(QStringLiteral("Next after rating"));
+    m_autoAdvance->setToolTip(QStringLiteral("Jump to the next photo after each star, pick or reject (Caps Lock)"));
     m_autoAdvance->setCheckable(true);
     connect(m_autoAdvance, &QAction::toggled, this, [this] { updateStatus(); });
-    tb->addAction(QStringLiteral("Sidecars → Lightroom"), this, &MainWindow::sidecarsBeside)
-        ->setToolTip(QStringLiteral("Copy XMP sidecars next to the selected photos (or all in view) for Lightroom/darktable"));
+    tb->addSeparator();
+    groupLabel(QStringLiteral("EDIT"));
+    tb->addAction(QStringLiteral("Edit photo"), this, [this] { showView(Loupe); m_develop->setFocus(); })
+        ->setToolTip(QStringLiteral("Open the current photo with the editing panel (E)"));
+    tb->addSeparator();
+    groupLabel(QStringLiteral("EXPORT"));
+    tb->addAction(QStringLiteral("Export…"), this, &MainWindow::exportDialog)
+        ->setToolTip(QStringLiteral("Save edited copies as JPEG, TIFF or PNG (Ctrl+Shift+E)"));
+    QAction *lr = tb->addAction(QStringLiteral("Share edits with Lightroom"), this, &MainWindow::sidecarsBeside);
+    lr->setToolTip(QStringLiteral("Write .xmp files next to the photos so Lightroom or darktable sees your ratings and edits"));
+    m_advancedActions << lr;
+    tb->addSeparator();
+    QAction *adv = tb->addAction(QStringLiteral("Advanced"));
+    adv->setCheckable(true);
+    adv->setToolTip(QStringLiteral("Show extra filters and rarely used controls"));
+    connect(adv, &QAction::toggled, this, [this](bool on) { setAdvanced(on); QSettings().setValue("ui/advanced", on); });
+    auto *help = new QToolButton;
+    help->setText(QStringLiteral("Help"));
+    help->setPopupMode(QToolButton::InstantPopup);
+    help->setFocusPolicy(Qt::NoFocus);
+    help->setToolTip(QStringLiteral("Quick tour of the main actions and keys (?)"));
+    auto *helpMenu = new QMenu(help);
+    helpMenu->addAction(QStringLiteral("Quick tour  ?"), this, &MainWindow::showQuickTour);
+    helpMenu->addAction(QStringLiteral("Preferences…  Ctrl+,"), this, &MainWindow::preferences);
+    help->setMenu(helpMenu);
+    tb->addWidget(help);
     tb->addAction(QStringLiteral("⚙"), this, &MainWindow::preferences)->setToolTip(QStringLiteral("Preferences (Ctrl+,)"));
 
     // Filter bar (second row).
@@ -459,14 +496,14 @@ void MainWindow::buildToolbar() {
         fb->addWidget(c);
         return c;
     };
-    m_flagBox = combo({"All flags", "Picks", "Unflagged", "Rejected", "Not rejected"}, "Flag");
-    m_ratingBox = combo({"Any rating", "★ 1+", "★ 2+", "★ 3+", "★ 4+", "★ 5"}, "Minimum rating");
-    m_labelBox = combo({"Any label", "Red", "Yellow", "Green", "Blue", "Purple"}, "Colour label");
-    m_keywordBox = combo({"Any keyword"}, "Keyword");
-    m_cameraBox = combo({"Any camera"}, "Camera");
-    m_sharpBox = combo({"Any focus", "Sharp (60+)", "OK (40+)", "Soft (< 40)"}, "Sharpness score from the thumbnail (Laplacian variance)");
-    m_suggestBox = combo({"No cull hints", "Blinks (eyes closed)", "Best of each burst"},
-                         "Cull suggestions from local models (fetched on first use). Suggestions only: ratings are never changed");
+    m_flagBox = combo({"All flags", "Picks", "Unflagged", "Rejected", "Not rejected"}, "Show photos by pick/reject flag (P, X, U)");
+    m_ratingBox = combo({"Any rating", "★ 1+", "★ 2+", "★ 3+", "★ 4+", "★ 5"}, "Show photos with at least this many stars");
+    m_labelBox = combo({"Any label", "Red", "Yellow", "Green", "Blue", "Purple"}, "Show photos with this colour label (keys 6-9)");
+    m_keywordBox = combo({"Any keyword"}, "Show photos tagged with this keyword");
+    m_cameraBox = combo({"Any camera"}, "Show photos from this camera");
+    m_sharpBox = combo({"Any focus", "In focus", "Acceptable focus", "Blurry"}, "Show photos by how sharp they look");
+    m_suggestBox = combo({"No suggestions", "Eyes closed", "Best of each series"},
+                         "Suggestions only, never changes ratings: find blinks, or keep the best frame of each run of similar shots");
     m_showBox = combo({"Show: All", "Show: 3★+", "Show: 4★+", "Show: 5★", "Show: Picks"},
                       "Quick filter by stars or picks. Ctrl+4 toggles 4★ and up");
     m_sortBox = combo({"Sort by: Date", "Sort by: Name", "Sort by: Rating (highest first)", "Sort by: Sharpness"},
@@ -508,18 +545,64 @@ void MainWindow::buildToolbar() {
     m_search = new QLineEdit;
     m_search->setPlaceholderText(QStringLiteral("Search name, keyword, camera, lens  (Ctrl+F)"));
     m_search->setClearButtonEnabled(true);
+    m_search->setToolTip(QStringLiteral("Type part of a file name, keyword, camera or lens (Ctrl+F)"));
     m_search->setMinimumWidth(200);
     fb->addWidget(m_search);
     connect(m_search, &QLineEdit::textChanged, this, [this, refilter](const QString &t) { m_filter->setSearch(t); refilter(); });
-    m_stacks = fb->addAction(QStringLiteral("Stacks  S"));
+    m_stacks = fb->addAction(QStringLiteral("Group series  S"));
     m_stacks->setCheckable(true);
-    m_stacks->setToolTip(QStringLiteral("Collapse bursts to their first frame"));
+    m_stacks->setToolTip(QStringLiteral("Show one thumbnail per run of shots taken seconds apart"));
     connect(m_stacks, &QAction::toggled, this, [this, refilter](bool on) { m_filter->setCollapseStacks(on); refilter(); });
-    m_similar = fb->addAction(QStringLiteral("Similar  F"));
+    m_similar = fb->addAction(QStringLiteral("Look-alikes  F"));
     m_similar->setCheckable(true);
-    m_similar->setToolTip(QStringLiteral("Show near-duplicates of the current photo (perceptual hash)"));
+    m_similar->setToolTip(QStringLiteral("Show only photos that look like the current one"));
     connect(m_similar, &QAction::triggered, this, [this] { findSimilar(); });
-    fb->addAction(QStringLiteral("Save as smart album…"), this, [this] { saveSmartAlbum(); });
+    QAction *smart = fb->addAction(QStringLiteral("Save filter…"), this, [this] { saveSmartAlbum(); });
+    smart->setToolTip(QStringLiteral("Keep the current filters as an album in the sidebar that updates itself"));
+    for (QComboBox *c : {m_flagBox, m_ratingBox, m_labelBox, m_keywordBox, m_cameraBox, m_sharpBox, m_suggestBox})
+        for (QAction *a : fb->actions()) if (fb->widgetForAction(a) == c) m_advancedActions << a;
+    m_advancedActions << m_similar << smart;
+    const bool advOn = QSettings().value("ui/advanced", false).toBool();
+    adv->setChecked(advOn);
+    setAdvanced(advOn);
+}
+
+void MainWindow::setAdvanced(bool on) {
+    for (QAction *a : m_advancedActions) a->setVisible(on);
+    if (m_develop) m_develop->setAdvanced(on);
+}
+
+void MainWindow::showQuickTour() {
+    QDialog d(this);
+    d.setWindowTitle(QStringLiteral("Quick tour"));
+    auto *l = new QVBoxLayout(&d);
+    auto *t = new QLabel(QStringLiteral(
+        "<h3>Kodawari in one screen</h3>"
+        "<table cellspacing=6>"
+        "<tr><td colspan=2><b>Browse</b></td></tr>"
+        "<tr><td>G / E / C / N</td><td>Grid, one photo, side by side, pick from several</td></tr>"
+        "<tr><td>← → Home End</td><td>Previous / next / first / last photo</td></tr>"
+        "<tr><td>F11</td><td>Full-screen culling</td></tr>"
+        "<tr><td colspan=2><b>Rate</b></td></tr>"
+        "<tr><td>1-5, 0</td><td>Stars (or click the stars under a thumbnail); 0 clears</td></tr>"
+        "<tr><td>P / X / U</td><td>Pick, reject, unflag</td></tr>"
+        "<tr><td>Ctrl+4</td><td>Show only 4 stars and up</td></tr>"
+        "<tr><td>Sort by: Rating</td><td>Best-rated first (toolbar, second row)</td></tr>"
+        "<tr><td colspan=2><b>Edit</b></td></tr>"
+        "<tr><td>Select Person</td><td>Mask the model, then Smooth skin, Brighten, Blur background</td></tr>"
+        "<tr><td>H / R</td><td>Spot heal, crop</td></tr>"
+        "<tr><td>Wheel, Z, Space+drag</td><td>Zoom at the cursor, fit/1:1, pan</td></tr>"
+        "<tr><td>\\ (hold)</td><td>Before / after</td></tr>"
+        "<tr><td>Ctrl+Z</td><td>Undo</td></tr>"
+        "<tr><td colspan=2><b>Export</b></td></tr>"
+        "<tr><td>Ctrl+Shift+E</td><td>Export the selection</td></tr>"
+        "</table><p>Press <b>?</b> any time to see this again. <b>Advanced</b> in the toolbar shows extra filters.</p>"));
+    t->setTextFormat(Qt::RichText);
+    l->addWidget(t);
+    auto *ok = new QPushButton(QStringLiteral("Got it"));
+    connect(ok, &QPushButton::clicked, &d, &QDialog::accept);
+    l->addWidget(ok);
+    d.exec();
 }
 
 void MainWindow::refreshFilterChoices() {
@@ -1189,6 +1272,7 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_Home: setCurrentProxyRow(0); return true;
     case Qt::Key_End: setCurrentProxyRow(visibleCount() - 1); return true;
     case Qt::Key_F11: setCullMode(!m_cull); return true;
+    case Qt::Key_Question: case Qt::Key_F1: showQuickTour(); return true;
     case Qt::Key_Escape:
         if (m_cropMode) { setCropMode(false); return true; }
         if (m_healMode) { setHealMode(false); return true; }

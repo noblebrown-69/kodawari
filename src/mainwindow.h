@@ -116,9 +116,14 @@ private:
     ImageView *m_compareA;
     ImageView *m_compareB;
     SurveyView *m_survey;
-    DevelopPanel *m_develop;
+    DevelopPanel *m_develop = nullptr;
     QComboBox *m_flagBox, *m_ratingBox, *m_labelBox, *m_keywordBox, *m_cameraBox, *m_sharpBox, *m_suggestBox = nullptr, *m_sortBox, *m_showBox = nullptr;
-    QList<class QToolButton *> m_starButtons;   // rating strip in the status bar (loupe and cull too)
+    QList<class QToolButton *> m_starButtons;
+    QList<QAction *> m_advancedActions;   // hidden until the Advanced toggle is on
+    void setAdvanced(bool on);
+public:
+    void showQuickTour();
+private:   // rating strip in the status bar (loupe and cull too)
     void rateCurrent(int stars);   // same star again clears
     QAction *m_similar = nullptr;
     QMenu *m_recentMenu = nullptr;

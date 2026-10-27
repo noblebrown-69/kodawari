@@ -292,9 +292,9 @@ void PhotoDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QM
             x += w + 4;
         };
         if (ph.pairId) badge(QStringLiteral("RAW+JPG"), theme::kText);
-        if (ph.sharp >= 0 && ph.sharp < 40) badge(QStringLiteral("SOFT"), theme::kAmber);
+        if (ph.sharp >= 0 && ph.sharp < 40) badge(QStringLiteral("BLURRY"), theme::kAmber);
         if (ph.eyes == 2) badge(QStringLiteral("BLINK"), theme::kAmber);
-        if (pm && pm->bestOfBurst(srow)) badge(QStringLiteral("BEST"), theme::kCyan);   // suggestion only
+        if (pm && pm->bestOfBurst(srow)) badge(QStringLiteral("BEST OF SERIES"), theme::kCyan);   // suggestion only
     }
     if (!m_compact) {
         const QRect foot(cell.left() + 8, cell.bottom() - footer + 2, cell.width() - 16, footer - 4);

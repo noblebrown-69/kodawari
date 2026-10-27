@@ -59,7 +59,7 @@ darktable read.
 - **RAW+JPEG pairs** show as one frame with a `RAW+JPG` badge; ratings, flags, labels and keywords go to both.
 - **Find Similar (F).** A 64-bit perceptual hash (dHash); frames within 12 bits are shown. Esc or F clears.
 - **Sharpness score** (0–100, best 1/25 tile of the thumbnail by Laplacian variance) in the loupe caption,
-  a `SOFT` badge under 40, a focus filter, and **Z** zooms to 100% at the sharpest spot.
+  a `BLURRY` badge under 40, a focus filter, and **Z** zooms to 100% at the sharpest spot.
   Analysis costs about 0.6 ms per photo in the background.
 - **Lens** in the overlay and search. **Watch folder:** new photos in the open folder appear within ~1.5 s,
   keeping your place and undo history.
@@ -148,7 +148,7 @@ was a WebP image saved with a `.jpg` name; since 0.6 WebP is detected by content
 ## Build and run
 ```
 cmake -S . -B build -G Ninja && cmake --build build
-build/kodawari /path/to/shoot          # or use Import…
+build/kodawari /path/to/shoot          # or use Open folder…
 build/kodawari --self-test             # headless checks (+ sample RAWs if present)
 tools/fetch_samples.sh                 # public CC0 RAWs into ~/kodawari-samples
 tools/fetch_onnxruntime.sh             # optional: ONNX Runtime (MIT) for AI masks, into tools/cache

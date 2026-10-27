@@ -1,3 +1,4 @@
+#include <QLabel>
 #include <QSettings>
 #include <QComboBox>
 #include <QListView>
@@ -866,6 +867,23 @@ int runSelfTest(const QString &samplesDir) {
         }
         check(clicked == 4 && cleared == 0, QStringLiteral("rating: clicking the 4th star rates 4 (%1), clicking it again clears (%2)").arg(clicked).arg(cleared));
         check(topAfterSort == 5 && restoredSort == 2, QStringLiteral("sort by rating puts 5 stars first (%1) and persists (%2)").arg(topAfterSort).arg(restoredSort));
+        {   // toolbar audit: every visible button explains itself in a sentence; Advanced hides extras
+            MainWindow w3(rc, rth);
+            w3.show();
+            pump();
+            int buttons = 0, bare = 0, hiddenAdv = 0;
+            for (QToolBar *tb : w3.findChildren<QToolBar *>())
+                for (QAction *a : tb->actions()) {
+                    if (a->isSeparator()) continue;
+                    if (!a->isVisible()) { ++hiddenAdv; continue; }
+                    QWidget *wd = tb->widgetForAction(a);
+                    const QString tip = wd ? wd->toolTip() : a->toolTip();
+                    if (wd && qobject_cast<QLabel *>(wd)) continue;   // group titles and wordmark
+                    ++buttons;
+                    if (tip.isEmpty() || tip == a->text() || !tip.contains(' ')) { ++bare; qInfo().noquote() << "  no tooltip:" << a->text() << (wd ? wd->metaObject()->className() : ""); }
+                }
+            check(bare == 0 && hiddenAdv >= 7, QStringLiteral("toolbar: %1 visible controls all have a plain tooltip (%2 without); %3 extras behind Advanced").arg(buttons).arg(bare).arg(hiddenAdv));
+        }
         check(visible4 == 2, QStringLiteral("Ctrl+4 shows only 4 stars and up (%1 of 6)").arg(visible4));
         check(five == 1 && four == 1 && two == 1 && sidecarRated == 3,
               QStringLiteral("ratings saved to catalog (%1/%2/%3) and to .kodawari sidecars (%4)").arg(five).arg(four).arg(two).arg(sidecarRated));
