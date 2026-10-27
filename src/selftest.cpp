@@ -20,6 +20,9 @@
 #include <QStatusBar>
 #include <QToolBar>
 #include <QDirIterator>
+#include <QPainter>
+#include <QThread>
+#include <sys/resource.h>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -683,6 +686,64 @@ int runSelfTest(const QString &samplesDir) {
         check(openMs < 200, "opening a 30,000-file tree returns at once");
         check(w.photoCount() == 30000, "all 30,000 files listed");
         check(maxGap < 500, "GUI thread never blocked for long while a big tree loads");
+    }
+    // Memory and responsiveness: a 447-photo folder open, then a 50-click heal session on a
+    // 24 MP photo zoomed to 1:1. Peak RSS must stay under 2.5 GB, no GUI stall over 100 ms per click.
+    {
+        QTemporaryDir mt;
+        QDir().mkpath(mt.filePath("shoot"));
+        QElapsedTimer mk; mk.start();
+        QImage small(1200, 800, QImage::Format_RGB32);
+        for (int i = 0; i < 447; ++i) {
+            small.fill(QColor::fromHsv(i % 360, 120, 200));
+            small.save(mt.filePath(QStringLiteral("shoot/f%1.jpg").arg(i, 3, 10, QChar('0'))), "JPEG", 80);
+        }
+        QImage big(6000, 4000, QImage::Format_RGB32);
+        big.fill(QColor(170, 140, 120));
+        { QPainter pt(&big); for (int i = 0; i < 400; ++i) { pt.setBrush(QColor::fromHsv(i * 7 % 360, 90, 120)); pt.setPen(Qt::NoPen); pt.drawEllipse(QPoint(i * 131 % 6000, i * 197 % 4000), 12, 12); } }
+        big.save(mt.filePath("shoot/zz_big24mp.jpg"), "JPEG", 90);
+        const qint64 mkMs = mk.elapsed();
+        Catalog mc; mc.open(mt.filePath("m.db"));
+        ThumbCache mth(mt.filePath("thumbs"));
+        MainWindow w(mc, mth);
+        w.resize(1600, 1000);
+        w.show();
+        QElapsedTimer mt0; mt0.start();
+        w.importFolder(mt.filePath("shoot"));
+        qint64 openStall = 0;
+        QElapsedTimer gap; gap.start();
+        bool seen = false;   // thumbnails requested by the grid, then all done
+        while ((w.photoCount() < 448 || !seen || mth.pending() > 0) && mt0.elapsed() < 60000) {
+            seen |= mth.pending() > 0;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            openStall = qMax(openStall, gap.restart());
+        }
+        const qint64 openMs = mt0.elapsed();
+        w.pressKey(Qt::Key_End);
+        w.showView(MainWindow::Loupe);
+        for (int i = 0; i < 100; ++i) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(20); }
+        w.pressKey(Qt::Key_Z);   // 1:1
+        for (int i = 0; i < 150; ++i) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(20); }
+        w.scriptCommand("heal", "on");
+        qint64 worst = 0, total = 0;
+        for (int i = 0; i < 50; ++i) {
+            QElapsedTimer c; c.start();
+            w.scriptCommand("spot", QStringLiteral("%1,%2").arg(0.1 + 0.016 * i).arg(0.3 + 0.008 * i));
+            QCoreApplication::processEvents();
+            worst = qMax(worst, c.elapsed());
+            total += c.elapsed();
+        }
+        for (int i = 0; i < 50; ++i) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(10); }
+        rusage ru{};
+        getrusage(RUSAGE_SELF, &ru);
+        const double peakGB = double(ru.ru_maxrss) / (1024.0 * 1024.0);
+        std::printf("  memory: 447+1 photos made in %lld ms, open + thumbnails %lld ms (longest stall %lld ms); "
+                    "50 heal clicks at 1:1 on 24 MP: worst %lld ms, mean %lld ms; peak RSS %.2f GB; decode budget peak %d of %d MB\n",
+                    (long long)mkMs, (long long)openMs, (long long)openStall, (long long)worst, (long long)(total / 50), peakGB,
+                    imageio::decodeBudgetPeakMB(), imageio::decodeBudgetMB());
+        check(peakGB < 2.5, "peak RSS under 2.5 GB (447-photo open + 50-click heal on 24 MP)");
+        check(worst < 100, "each heal click blocks the GUI under 100 ms");
+        check(imageio::decodeBudgetPeakMB() <= imageio::decodeBudgetMB(), "decodes stay inside the memory budget");
     }
     // Cull mode (F11) and the three passes, driven through real key events on a MainWindow.
     {

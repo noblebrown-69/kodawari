@@ -43,6 +43,7 @@ public:
     QString flipStats() const;    // loupe flip latency: n, median, p95, preview hit rate
     // --script verbs: collect:NAME, smart:NAME, open:NAME, folder:PATH, filter:STATE, rate:N
     bool scriptCommand(const QString &verb, const QString &arg);
+    bool pressKey(int key) { return handleKey(key, Qt::NoModifier); }   // self-test
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
