@@ -49,6 +49,7 @@
 #include <QStatusBar>
 #include <QThreadPool>
 #include <QTimer>
+#include <QMouseEvent>
 #include <QStyle>
 #include <QToolBar>
 #include <cstdio>
@@ -225,6 +226,16 @@ MainWindow::MainWindow(Catalog &catalog, ThumbCache &thumbs)
     m_zoomSlider->setFixedWidth(140);
     m_zoomSlider->setFocusPolicy(Qt::NoFocus);
     m_zoomSlider->setToolTip(QStringLiteral("Thumbnail size (Ctrl+= / Ctrl+-)"));
+    for (int i = 1; i <= 5; ++i) {
+        auto *b = new QToolButton;
+        b->setAutoRaise(true);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setText(QStringLiteral("☆"));
+        b->setToolTip(QStringLiteral("Rate %1 star%2 (key %1). Click again to clear (key 0)").arg(i).arg(i > 1 ? "s" : ""));
+        connect(b, &QToolButton::clicked, this, [this, i] { rateCurrent(i); });
+        statusBar()->addPermanentWidget(b);
+        m_starButtons << b;
+    }
     statusBar()->addPermanentWidget(new QLabel(QStringLiteral("▫")));
     statusBar()->addPermanentWidget(m_zoomSlider);
     statusBar()->addPermanentWidget(new QLabel(QStringLiteral("◻")));
@@ -456,7 +467,10 @@ void MainWindow::buildToolbar() {
     m_sharpBox = combo({"Any focus", "Sharp (60+)", "OK (40+)", "Soft (< 40)"}, "Sharpness score from the thumbnail (Laplacian variance)");
     m_suggestBox = combo({"No cull hints", "Blinks (eyes closed)", "Best of each burst"},
                          "Cull suggestions from local models (fetched on first use). Suggestions only: ratings are never changed");
-    m_sortBox = combo({"Capture time", "File name", "Rating", "Sharpness"}, "Sort");
+    m_showBox = combo({"Show: All", "Show: 3★+", "Show: 4★+", "Show: 5★", "Show: Picks"},
+                      "Quick filter by stars or picks. Ctrl+4 toggles 4★ and up");
+    m_sortBox = combo({"Sort by: Date", "Sort by: Name", "Sort by: Rating (highest first)", "Sort by: Sharpness"},
+                      "Order of the photos. Rating puts your best-rated photos first");
     auto refilter = [this] { setCurrentProxyRow(qMin(qMax(currentProxyRow(), 0), visibleCount() - 1)); updateStatus(); };
     connect(m_flagBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setFlagFilter(i); refilter(); });
     connect(m_ratingBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setMinRating(i); refilter(); });
@@ -471,7 +485,26 @@ void MainWindow::buildToolbar() {
         m_filter->setSuggest(i); refilter();
         if (i) startEyeCheck();
     });
-    connect(m_sortBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) { m_filter->setSortMode(i); refilter(); });
+    connect(m_sortBox, &QComboBox::currentIndexChanged, this, [this, refilter](int i) {
+        m_filter->setSortMode(i); refilter();
+        QSettings().setValue("grid/sort", i);
+    });
+    connect(m_showBox, &QComboBox::currentIndexChanged, this, [this](int i) {
+        static const int minStars[] = {0, 3, 4, 5, 0};
+        m_ratingBox->setCurrentIndex(minStars[i]);
+        if (i == 4) m_flagBox->setCurrentIndex(PhotoFilter::PicksOnly);
+        else if (m_flagBox->currentIndex() == PhotoFilter::PicksOnly) m_flagBox->setCurrentIndex(PhotoFilter::AllFlags);
+        QSettings().setValue("grid/show", i);
+    });
+    m_sortBox->setCurrentIndex(QSettings().value("grid/sort", 0).toInt());
+    m_showBox->setCurrentIndex(QSettings().value("grid/show", 0).toInt());
+    if (!QSettings().value("hint/ratings").toBool()) {   // first-run hint
+        QSettings().setValue("hint/ratings", true);
+        QTimer::singleShot(1200, this, [this] {
+            statusBar()->showMessage(QStringLiteral("Tip: rate photos with the stars under each thumbnail or keys 1-5 (0 clears). "
+                                                    "Then Sort by: Rating to see your best first. Press ? for all keys."), 20000);
+        });
+    }
     m_search = new QLineEdit;
     m_search->setPlaceholderText(QStringLiteral("Search name, keyword, camera, lens  (Ctrl+F)"));
     m_search->setClearButtonEnabled(true);
@@ -1098,6 +1131,8 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
         switch (key) {
         case Qt::Key_Z: undo(); return true;
         case Qt::Key_1: case Qt::Key_2: case Qt::Key_3: setPass(key - Qt::Key_0); return true;
+        case Qt::Key_4: m_showBox->setCurrentIndex(m_showBox->currentIndex() == 2 ? 0 : 2);
+            statusBar()->showMessage(m_showBox->currentText(), 2000); return true;
         case Qt::Key_Equal: case Qt::Key_Plus: if (m_view == Loupe) { m_loupe->zoomBy(1.25); return true; }
             m_zoomSlider->setValue(m_zoomSlider->value() + 40); return true;
         case Qt::Key_Minus: if (m_view == Loupe) { m_loupe->zoomBy(0.8); return true; }
@@ -1223,6 +1258,15 @@ QString MainWindow::timingReport() const {
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
+    if (obj == m_grid->viewport() && (ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseButtonDblClick)) {
+        auto *me = static_cast<QMouseEvent *>(ev);
+        const QModelIndex idx = m_grid->indexAt(me->pos());
+        const int star = me->button() == Qt::LeftButton && idx.isValid() ? m_gridDelegate->starAt(m_grid->visualRect(idx), me->pos()) : 0;
+        if (star) {
+            if (ev->type() == QEvent::MouseButtonPress) { setCurrentProxyRow(idx.row()); rateCurrent(star); }
+            return true;   // a star click never opens the loupe
+        }
+    }
     if (m_timing.on && obj == m_grid->viewport() && ev->type() == QEvent::Paint && m_timing.gridMs < 0)
         m_timing.gridMs = m_timing.clock.elapsed();
     if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) && obj->isWidgetType()
@@ -1793,10 +1837,25 @@ void MainWindow::sidecarsBeside() {
     statusBar()->showMessage(QStringLiteral("Wrote sidecars next to %1 of %2 photos").arg(ok).arg(rows.size()), 6000);
 }
 
+void MainWindow::rateCurrent(int stars) {
+    const int row = currentProxyRow();
+    if (row < 0 || row >= visibleCount()) return;
+    const int was = m_model->photo(sourceRow(row)).rating;
+    const int r = was == stars ? 0 : stars;
+    edit([r](Photo &p) { p.rating = r; }, false);
+}
+
 void MainWindow::updateStatus() {
     if (!m_status) return;
     const int n = visibleCount();
     const int row = currentProxyRow();
+    {
+        const int r = row >= 0 && row < n ? m_model->photo(sourceRow(row)).rating : 0;
+        for (int i = 0; i < m_starButtons.size(); ++i) {
+            m_starButtons[i]->setText(i < r ? QStringLiteral("★") : QStringLiteral("☆"));
+            m_starButtons[i]->setStyleSheet(i < r ? QStringLiteral("color:#f0b429;font-size:16px") : QStringLiteral("font-size:16px"));
+        }
+    }
     QString s = QStringLiteral("%1 of %2 photos").arg(n).arg(m_model->rowCount());
     const QVector<int> rows = targetRows();
     if (rows.size() > 1) s += QStringLiteral("   ·   %1 selected").arg(rows.size());

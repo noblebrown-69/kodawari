@@ -117,7 +117,9 @@ private:
     ImageView *m_compareB;
     SurveyView *m_survey;
     DevelopPanel *m_develop;
-    QComboBox *m_flagBox, *m_ratingBox, *m_labelBox, *m_keywordBox, *m_cameraBox, *m_sharpBox, *m_suggestBox = nullptr, *m_sortBox;
+    QComboBox *m_flagBox, *m_ratingBox, *m_labelBox, *m_keywordBox, *m_cameraBox, *m_sharpBox, *m_suggestBox = nullptr, *m_sortBox, *m_showBox = nullptr;
+    QList<class QToolButton *> m_starButtons;   // rating strip in the status bar (loupe and cull too)
+    void rateCurrent(int stars);   // same star again clears
     QAction *m_similar = nullptr;
     QMenu *m_recentMenu = nullptr;
     QListWidget *m_recentList = nullptr, *m_collectionList = nullptr;

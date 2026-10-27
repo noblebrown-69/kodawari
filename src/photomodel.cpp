@@ -197,6 +197,23 @@ bool PhotoFilter::lessThan(const QModelIndex &a, const QModelIndex &b) const {
     return a.row() < b.row();   // capture-time order from the source
 }
 
+QRect PhotoDelegate::starRect(const QRect &itemRect, int i) const {
+    const QRect cell = itemRect.adjusted(3, 3, -3, -3);
+    const int sz = m_compact ? 14 : 18;
+    if (m_compact) {
+        const int x0 = cell.center().x() - 5 * sz / 2;
+        return QRect(x0 + i * sz, cell.bottom() - 6 - sz, sz, sz);
+    }
+    const int foot = 34;
+    return QRect(cell.left() + 6 + i * sz, cell.bottom() - foot + 14, sz, sz);
+}
+
+int PhotoDelegate::starAt(const QRect &itemRect, QPoint pos) const {
+    for (int i = 0; i < 5; ++i)
+        if (starRect(itemRect, i).adjusted(-1, -2, 1, 2).contains(pos)) return i + 1;
+    return 0;
+}
+
 void PhotoDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const {
     const Photo ph = idx.data(PhotoModel::PhotoRole).value<Photo>();
     const QPixmap pix = idx.data(PhotoModel::ThumbRole).value<QPixmap>();
@@ -285,13 +302,22 @@ void PhotoDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const QM
         p->setPen(theme::kText);
         p->drawText(foot, Qt::AlignLeft | Qt::AlignTop,
                     p->fontMetrics().elidedText(idx.data().toString(), Qt::ElideMiddle, foot.width()));
-        QString stars;
-        for (int i = 0; i < 5; ++i) stars += i < ph.rating ? QStringLiteral("★") : QStringLiteral("·");
-        p->setPen(ph.rating ? theme::kAmber : theme::kDim);
-        p->drawText(foot, Qt::AlignLeft | Qt::AlignBottom, stars);
-    } else if (ph.rating) {
-        p->setPen(theme::kAmber);
-        p->drawText(imgArea, Qt::AlignHCenter | Qt::AlignBottom, QString(ph.rating, QChar(0x2605)));
+    }
+    // Five-star strip on every cell: click a star to rate, click it again to clear.
+    {
+        p->save();
+        QFont f = p->font(); f.setPixelSize(m_compact ? 13 : 16); p->setFont(f);
+        if (m_compact) {
+            const QRect strip = starRect(opt.rect, 0).united(starRect(opt.rect, 4)).adjusted(-3, 0, 3, 0);
+            QPainterPath c; c.addRoundedRect(strip, 4, 4);
+            p->fillPath(c, QColor(0, 0, 0, 140));
+        }
+        for (int i = 0; i < 5; ++i) {
+            const bool on = i < ph.rating;
+            p->setPen(on ? theme::kAmber : QColor(150, 150, 150, 150));
+            p->drawText(starRect(opt.rect, i), Qt::AlignCenter, on ? QStringLiteral("★") : QStringLiteral("☆"));
+        }
+        p->restore();
     }
     p->restore();
 }

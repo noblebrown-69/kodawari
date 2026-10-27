@@ -1,3 +1,6 @@
+#include <QSettings>
+#include <QComboBox>
+#include <QListView>
 #include <QMouseEvent>
 #include <QColorSpace>
 #include "selftest.h"
@@ -794,6 +797,78 @@ int runSelfTest(const QString &samplesDir) {
         int picks = 0, rejects = 0;
         for (const Photo &ph : cc.all()) { picks += ph.flag == Flag::Pick; rejects += ph.flag == Flag::Reject; }
         check(picks == 3 && rejects == 1, QStringLiteral("cull flags saved to catalog (%1 picks, %2 reject)").arg(picks).arg(rejects));
+    }
+    {   // ratings: star strip clicks, keys, sort highest first, quick filter, persistence, sidecar + catalog
+        QSettings().remove(QStringLiteral("grid"));
+        QTemporaryDir rt;
+        makeSamples(rt.filePath("rate"), 6);
+        Catalog rc; rc.open(rt.filePath("rate.db"));
+        ThumbCache rth(rt.filePath("thumbs"));
+        auto pump = [] { for (int i = 0; i < 5; ++i) QCoreApplication::processEvents(); };
+        auto findCombo = [](QWidget &win, const QString &prefix) -> QComboBox * {
+            for (QComboBox *c : win.findChildren<QComboBox *>()) if (c->count() && c->itemText(0).startsWith(prefix)) return c;
+            return nullptr;
+        };
+        int topAfterSort = -1, visible4 = -1, clicked = -1, cleared = -1, restoredSort = -1;
+        {
+            MainWindow w(rc, rth);
+            w.importFolder(rt.filePath("rate"), true);
+            w.showView(MainWindow::Grid);
+            w.resize(1200, 800);
+            w.show();
+            pump();
+            QListView *grid = nullptr;
+            for (QListView *lv : w.findChildren<QListView *>()) if (lv->isVisible() && qobject_cast<PhotoDelegate *>(lv->itemDelegate())) { grid = lv; break; }
+            auto *dg = grid ? qobject_cast<PhotoDelegate *>(grid->itemDelegate()) : nullptr;
+            auto clickStar = [&](int row, int star) {
+                const QRect vr = grid->visualRect(grid->model()->index(row, 0));
+                const QPoint at = dg->starRect(vr, star - 1).center();
+                QMouseEvent pr(QEvent::MouseButtonPress, at, grid->viewport()->mapToGlobal(at), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(grid->viewport(), &pr);
+                QMouseEvent rl(QEvent::MouseButtonRelease, at, grid->viewport()->mapToGlobal(at), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(grid->viewport(), &rl);
+                pump();
+            };
+            auto field = [&](const QString &name) {
+                const QRegularExpressionMatch mm = QRegularExpression(QStringLiteral("\\b%1=(-?\\d+)").arg(name)).match(w.debugState());
+                return mm.hasMatch() ? mm.captured(1).toInt() : -99;
+            };
+            if (grid && dg) {
+                clickStar(1, 4); clicked = field("rating");
+                clickStar(1, 4); cleared = field("rating");
+                clickStar(1, 4);
+                clickStar(3, 2);
+                w.pressKey(Qt::Key_Home); w.pressKey(Qt::Key_5); pump();
+                if (QComboBox *sort = findCombo(w, "Sort by:")) sort->setCurrentIndex(2);
+                pump();
+                w.pressKey(Qt::Key_Home); pump();
+                topAfterSort = field("rating");
+                QKeyEvent k4(QEvent::KeyPress, Qt::Key_4, Qt::ControlModifier);
+                QApplication::sendEvent(grid, &k4);
+                pump();
+                visible4 = w.visibleCount();
+                QApplication::sendEvent(grid, &k4);
+                pump();
+            }
+        }
+        {
+            MainWindow w2(rc, rth);
+            if (QComboBox *sort = findCombo(w2, "Sort by:")) restoredSort = sort->currentIndex();
+        }
+        int five = 0, four = 0, two = 0;
+        for (const Photo &ph : rc.all()) { five += ph.rating == 5; four += ph.rating == 4; two += ph.rating == 2; }
+        int sidecarRated = 0;
+        QDirIterator it(rt.filePath("rate"), {QStringLiteral("*.xmp")}, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            QFile sf(it.next());
+            if (sf.open(QIODevice::ReadOnly) && it.filePath().contains(QStringLiteral(".kodawari"))
+                && QRegularExpression(QStringLiteral("Rating[=>\"]+[245]")).match(QString::fromUtf8(sf.readAll())).hasMatch()) ++sidecarRated;
+        }
+        check(clicked == 4 && cleared == 0, QStringLiteral("rating: clicking the 4th star rates 4 (%1), clicking it again clears (%2)").arg(clicked).arg(cleared));
+        check(topAfterSort == 5 && restoredSort == 2, QStringLiteral("sort by rating puts 5 stars first (%1) and persists (%2)").arg(topAfterSort).arg(restoredSort));
+        check(visible4 == 2, QStringLiteral("Ctrl+4 shows only 4 stars and up (%1 of 6)").arg(visible4));
+        check(five == 1 && four == 1 && two == 1 && sidecarRated == 3,
+              QStringLiteral("ratings saved to catalog (%1/%2/%3) and to .kodawari sidecars (%4)").arg(five).arg(four).arg(two).arg(sidecarRated));
     }
     {   // zoom: tools stay pinned to the same original-image point at every zoom level
         ImageView zv;

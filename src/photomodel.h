@@ -90,6 +90,9 @@ public:
     void setCell(QSize s) { m_cell = s; }
     void paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &idx) const override;
     QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override { return m_cell; }
+    // Clickable star i (0..4) inside an item rect; starAt returns 1..5 or 0 when pos misses the strip.
+    QRect starRect(const QRect &itemRect, int i) const;
+    int starAt(const QRect &itemRect, QPoint pos) const;
 private:
     QSize m_cell;
     bool m_compact;

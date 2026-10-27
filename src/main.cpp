@@ -13,6 +13,7 @@
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QSettings>
+#include <QTemporaryDir>
 #include <QStandardPaths>
 #include <QThreadPool>
 #include <QTimer>
@@ -58,7 +59,12 @@ int main(int argc, char **argv) {
     cli.process(app);
 
     if (cli.isSet(bench)) return runBench(cli.positionalArguments());
-    if (cli.isSet(selfTest)) return runSelfTest(cli.value(samples));
+    if (cli.isSet(selfTest)) {   // never touch the user's real settings
+        static QTemporaryDir settingsDir;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+        return runSelfTest(cli.value(samples));
+    }
     if (cli.isSet(makeSamplesOpt)) return makeSamples(cli.value(makeSamplesOpt), 12);
     if (cli.isSet(icon)) return theme::renderIcon(512).save(cli.value(icon)) ? 0 : 1;
 
