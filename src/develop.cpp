@@ -496,25 +496,30 @@ void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
     QImage work = img.convertToFormat(QImage::Format_RGBX64);
     const double W = work.width(), H = work.height(), shortEdge = std::min(W, H);
     for (const Adjust::Spot &sp : spots) {
-        const QImage before = work.copy();   // sources read the image as it was before this spot
         const double rp = std::max(1.0, sp.r * shortEdge), cx = sp.x * W, cy = sp.y * H, sx = sp.sx * W, sy = sp.sy * H;
         const double inner = 1 - sp.feather / 100, op = sp.opacity / 100;
         // Heal: shift the source's colour so its surroundings match the destination's (seamless low-frequency match).
         std::array<double, 3> off{0, 0, 0};
         if (!sp.clone) {
-            const auto d = ringMean(before, cx, cy, rp), s = ringMean(before, sx, sy, rp);
+            const auto d = ringMean(work, cx, cy, rp), s = ringMean(work, sx, sy, rp);
             for (int i = 0; i < 3; ++i) off[size_t(i)] = d[size_t(i)] - s[size_t(i)];
         }
         const int x0 = std::max(0, int(cx - rp)), x1 = std::min(int(W) - 1, int(cx + rp) + 1);
         const int y0 = std::max(0, int(cy - rp)), y1 = std::min(int(H) - 1, int(cy + rp) + 1);
+        if (x0 > x1 || y0 > y1) continue;
+        // Sources read the image as it was before this spot: copy only the source disc's box
+        // (bounded by the spot size), never the whole frame.
+        const int qx0 = std::clamp(int(x0 + sx - cx), 0, int(W) - 1), qx1 = std::clamp(int(x1 + sx - cx), 0, int(W) - 1);
+        const int qy0 = std::clamp(int(y0 + sy - cy), 0, int(H) - 1), qy1 = std::clamp(int(y1 + sy - cy), 0, int(H) - 1);
+        const QImage before = work.copy(qx0, qy0, qx1 - qx0 + 1, qy1 - qy0 + 1);
         for (int y = y0; y <= y1; ++y) {
             auto *row = reinterpret_cast<QRgba64 *>(work.scanLine(y));
             for (int x = x0; x <= x1; ++x) {
                 const double dist = std::hypot(x + 0.5 - cx, y + 0.5 - cy) / rp;
                 if (dist >= 1) continue;
                 const double a = op * (dist <= inner ? 1 : 1 - smoothStep((dist - inner) / std::max(1e-6, 1 - inner)));
-                const int qx = std::clamp(int(x + sx - cx), 0, int(W) - 1), qy = std::clamp(int(y + sy - cy), 0, int(H) - 1);
-                const QRgba64 s = reinterpret_cast<const QRgba64 *>(before.constScanLine(qy))[qx];
+                const int qx = std::clamp(int(x + sx - cx), qx0, qx1), qy = std::clamp(int(y + sy - cy), qy0, qy1);
+                const QRgba64 s = reinterpret_cast<const QRgba64 *>(before.constScanLine(qy - qy0))[qx - qx0];
                 const double v[3] = {s.red() + off[0], s.green() + off[1], s.blue() + off[2]};
                 row[x] = QRgba64::fromRgba64(to16(row[x].red() * (1 - a) + v[0] * a), to16(row[x].green() * (1 - a) + v[1] * a),
                                              to16(row[x].blue() * (1 - a) + v[2] * a), 65535);

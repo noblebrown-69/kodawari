@@ -87,15 +87,27 @@ static QThreadPool &fullPool() {
 
 // Background jobs post results back to the window; wait for them so none
 // lands on a destroyed window.
-// Background analysis (sharpness, hash): half the cores at low priority, so thumbnails and the
+// Background analysis (sharpness, hash): two workers at low priority, so thumbnails and the
 // loupe stay ahead of it.
 static QThreadPool &analysisPool() {
     static QThreadPool *p = [] {
         auto *q = new QThreadPool;
-        q->setMaxThreadCount(qMax(1, QThread::idealThreadCount() / 2));
+        q->setMaxThreadCount(2);
         q->setThreadPriority(QThread::LowPriority);
         return q;
     }();
+    return *p;
+}
+
+// Loupe previews and other one-off decodes: 3 workers, not one per core.
+static QThreadPool &previewPool() {
+    static QThreadPool *p = [] { auto *q = new QThreadPool; q->setMaxThreadCount(3); return q; }();
+    return *p;
+}
+
+// Export: each job holds a full-resolution develop (~1 GB at 24 MP), so two at a time.
+static QThreadPool &exportPool() {
+    static QThreadPool *p = [] { auto *q = new QThreadPool; q->setMaxThreadCount(2); return q; }();
     return *p;
 }
 
@@ -111,6 +123,9 @@ MainWindow::~MainWindow() {
     ++m_analysisGen;
     scanPool().waitForDone();
     analysisPool().clear();
+    previewPool().clear();
+    previewPool().waitForDone();
+    exportPool().waitForDone();
     analysisPool().waitForDone();
     aimask::setModelReadyCallback({});
     QThreadPool::globalInstance()->waitForDone();
@@ -1487,7 +1502,7 @@ void MainWindow::requestPreview(qint64 id, const QString &path) {
     if (m_previews.contains(id) || m_previewPending.contains(id)) return;
     m_previewPending.insert(id, 1);
     const int edge = m_previewEdge;
-    QThreadPool::globalInstance()->start([this, id, path, edge] {
+    previewPool().start([this, id, path, edge] {
         imageio::Preview pv = imageio::loadPreview(path, edge);
         QMetaObject::invokeMethod(this, [this, id, pv] {
             m_previewPending.remove(id);
@@ -1695,7 +1710,7 @@ void MainWindow::exportDialog() {
     int seq = 0;
     for (const Photo &p : photos) {
         ++seq;
-        QThreadPool::globalInstance()->start([this, p, prof, outDir, done, total, seq] {
+        exportPool().start([this, p, prof, outDir, done, total, seq] {
             exportPhoto(p, prof, outDir, nullptr, seq);
             QMetaObject::invokeMethod(this, [this, done, total, outDir] {
                 ++*done;
@@ -1790,6 +1805,22 @@ bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
     if (verb == "sync") { syncSettings(arg.toInt()); return true; }
     if (verb == "presetshot") { browsePresets(arg.section(',', 0, 0).toInt(), arg.section(',', 1)); return true; }
     if (verb == "mask") { m_develop->selectMask(arg.toInt()); return true; }
+    if (verb == "drag") {   // drag:x0,y0,x1,y1,steps  real mouse events on the loupe (0..1 of the widget)
+        const QStringList f = arg.split(',');
+        if (f.size() < 5) return false;
+        auto *vp = m_loupe;
+        auto at = [&](double u, double v) { return QPointF(u * vp->width(), v * vp->height()); };
+        const QPointF a = at(f[0].toDouble(), f[1].toDouble()), b = at(f[2].toDouble(), f[3].toDouble());
+        const int n = qMax(1, f[4].toInt());
+        auto send = [&](QEvent::Type t, QPointF pt, Qt::MouseButtons bs) {
+            QMouseEvent ev(t, pt, vp->mapToGlobal(pt), t == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton, bs, Qt::NoModifier);
+            QApplication::sendEvent(vp, &ev);
+        };
+        send(QEvent::MouseButtonPress, a, Qt::LeftButton);
+        for (int i = 1; i <= n; ++i) { send(QEvent::MouseMove, a + (b - a) * (double(i) / n), Qt::LeftButton); QCoreApplication::processEvents(); }
+        send(QEvent::MouseButtonRelease, b, Qt::NoButton);
+        return true;
+    }
     if (verb == "heal") { setHealMode(arg != "off"); return true; }
     if (verb == "spot") {   // spot:x,y  (0..1 of the original frame, automatic source)
         Adjust::Spot sp = m_develop->spotTemplate();

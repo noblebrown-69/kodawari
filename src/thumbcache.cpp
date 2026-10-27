@@ -8,8 +8,8 @@
 
 ThumbCache::ThumbCache(const QString &dir, QObject *parent) : QObject(parent), m_dir(dir) {
     QDir().mkpath(m_dir);
-    // Leave two cores for the GUI and the loupe; newest requests (what is on screen now) run first.
-    m_pool.setMaxThreadCount(qMax(2, QThread::idealThreadCount() - 2));
+    // Four workers (decodes are memory-heavy; see imageio's budget); newest requests (on screen now) run first.
+    m_pool.setMaxThreadCount(4);
 }
 
 ThumbCache::~ThumbCache() { m_pool.clear(); m_pool.waitForDone(); }

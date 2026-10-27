@@ -3,9 +3,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QSemaphore>
 #include <QTransform>
 #include <libraw/libraw.h>
+#include <algorithm>
+#include <atomic>
 #include <memory>
+#include <optional>
 #ifdef KODAWARI_HAVE_WEBP
 #include <webp/decode.h>
 #endif
@@ -47,12 +51,34 @@ static QImage fromProcessed(libraw_processed_image_t *t) {
     return img;
 }
 
+// Process-wide budget for decoded pixels in flight (all pools together): a decode waits
+// until its estimated size fits, so a burst of jobs can never take the machine's memory.
+static constexpr int kBudgetMB = 1536;
+static QSemaphore &budget() { static QSemaphore s(kBudgetMB); return s; }
+static std::atomic<int> g_inFlightMB{0}, g_peakMB{0};
+struct BudgetLease {
+    int mb;
+    explicit BudgetLease(qint64 bytes) : mb(int(std::clamp<qint64>(bytes >> 20, 1, kBudgetMB))) {
+        budget().acquire(mb);
+        const int now = g_inFlightMB += mb;
+        int peak = g_peakMB.load();
+        while (now > peak && !g_peakMB.compare_exchange_weak(peak, now)) {}
+    }
+    ~BudgetLease() { g_inFlightMB -= mb; budget().release(mb); }
+    BudgetLease(const BudgetLease &) = delete;
+    BudgetLease &operator=(const BudgetLease &) = delete;
+};
+int decodeBudgetPeakMB() { return g_peakMB.load(); }
+int decodeBudgetMB() { return kBudgetMB; }
+
 static QImage scaled(const QImage &img, int maxEdge) {
     if (img.isNull() || maxEdge <= 0 || qMax(img.width(), img.height()) <= maxEdge) return img;
     return img.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 }
 
 QImage decodeFull(const QString &path, bool halfSize, bool bits16) {
+    // LibRaw working buffers are ~3x the 16-bit image; 24 MP full is ~600 MB peak.
+    const BudgetLease lease(halfSize ? (160LL << 20) : (640LL << 20));
     auto raw = std::make_unique<LibRaw>();   // LibRaw is large; keep it off the stack
     if (raw->open_file(QFile::encodeName(path).constData()) != LIBRAW_SUCCESS) return {};
     auto &p = raw->imgdata.params;
@@ -97,6 +123,9 @@ Preview loadPreview(const QString &path, int maxEdge) {
         QImageReader r(path);
         r.setAutoTransform(true);
         out.fullSize = r.size();
+        QSize dec = out.fullSize.isValid() ? out.fullSize : QSize(6000, 4000);
+        if (maxEdge > 0) dec = dec.scaled(qMin(dec.width(), maxEdge * 2), qMin(dec.height(), maxEdge * 2), Qt::KeepAspectRatio);
+        const BudgetLease lease(qint64(dec.width()) * dec.height() * 8);   // decode + scale buffers
         if (maxEdge > 0 && out.fullSize.isValid() && qMax(out.fullSize.width(), out.fullSize.height()) > maxEdge)
             r.setScaledSize(out.fullSize.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio));
         out.image = r.read();
@@ -108,6 +137,7 @@ Preview loadPreview(const QString &path, int maxEdge) {
         }
         return out;
     }
+    std::optional<BudgetLease> lease(std::in_place, 96LL << 20);   // embedded JPEG preview
     auto raw = std::make_unique<LibRaw>();
     if (raw->open_file(QFile::encodeName(path).constData()) != LIBRAW_SUCCESS) return out;
     const auto &s = raw->imgdata.sizes;
@@ -120,8 +150,10 @@ Preview loadPreview(const QString &path, int maxEdge) {
     }
     raw.reset();
     const int want = maxEdge > 0 ? qMin(maxEdge, 640) : 1024;
-    if (out.image.isNull() || qMax(out.image.width(), out.image.height()) < want / 2)
+    if (out.image.isNull() || qMax(out.image.width(), out.image.height()) < want / 2) {
+        lease.reset();
         out.image = decodeFull(path, true);
+    }
     out.image = scaled(out.image, maxEdge);
     return out;
 }

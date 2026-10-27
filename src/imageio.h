@@ -11,6 +11,9 @@ struct Preview {
 // scaled so its long edge is <= maxEdge (0 = native size). Falls back to a
 // half-size LibRaw decode when a RAW carries no usable preview.
 Preview loadPreview(const QString &path, int maxEdge);
+// Decoded-pixel memory budget shared by every decode (MB), and the most ever in flight.
+int decodeBudgetMB();
+int decodeBudgetPeakMB();
 // Full-resolution LibRaw decode (camera white balance, sRGB, 8-bit).
 // bits16: 16 bits per channel (Format_RGBX64) for export precision.
 QImage decodeFull(const QString &path, bool halfSize = false, bool bits16 = false);
