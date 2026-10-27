@@ -25,5 +25,6 @@ Q_SIGNALS:
 private:
     QString m_dir;
     QThreadPool m_pool;
+    int m_seq = 0;   // pool priority: later requests first
     QSet<qint64> m_pending;
 };

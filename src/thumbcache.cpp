@@ -8,7 +8,8 @@
 
 ThumbCache::ThumbCache(const QString &dir, QObject *parent) : QObject(parent), m_dir(dir) {
     QDir().mkpath(m_dir);
-    m_pool.setMaxThreadCount(qMax(2, QThread::idealThreadCount() - 1));
+    // Leave two cores for the GUI and the loupe; newest requests (what is on screen now) run first.
+    m_pool.setMaxThreadCount(qMax(2, QThread::idealThreadCount() - 2));
 }
 
 ThumbCache::~ThumbCache() { m_pool.clear(); m_pool.waitForDone(); }
@@ -40,5 +41,5 @@ void ThumbCache::request(qint64 id, const QString &path, qint64 mtime) {
             m_pending.remove(id);
             Q_EMIT ready(id, img);
         }, Qt::QueuedConnection);
-    });
+    }, ++m_seq);
 }

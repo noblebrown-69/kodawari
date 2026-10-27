@@ -24,6 +24,7 @@ public:
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
     QPixmap thumb(int row) const;
+    bool hasThumb(int row) const { return row >= 0 && row < m_photos.size() && m_pix.contains(m_photos[row].id); }
     // Bursts: consecutive frames from one camera <= 2 s apart form a stack.
     int stackIndex(int row) const { return m_stackIndex.value(row); }
     int stackSize(int row) const { return m_stackSize.value(row, 1); }

@@ -654,6 +654,36 @@ int runSelfTest(const QString &samplesDir) {
             }
         }
     }
+    // Big tree (30,000 files in 400 nested folders): opening it must not block the GUI thread;
+    // the walk runs on a worker and the grid fills when it is done.
+    {
+        QTemporaryDir bt;
+        QElapsedTimer mk; mk.start();
+        for (int d = 0; d < 400; ++d) {
+            const QString dir = bt.filePath(QStringLiteral("lib/%1/%2/%3").arg(2000 + d / 100).arg(d / 10 % 10).arg(d % 10));
+            QDir().mkpath(dir);
+            for (int n = 0; n < 75; ++n) { QFile x(dir + QStringLiteral("/f%1.jpg").arg(n)); x.open(QIODevice::WriteOnly); }
+        }
+        const qint64 mkMs = mk.elapsed();
+        Catalog bc; bc.open(bt.filePath("big.db"));
+        ThumbCache bth(bt.filePath("thumbs"));
+        MainWindow w(bc, bth);
+        w.show();
+        QElapsedTimer bt0; bt0.start();
+        w.importFolder(bt.filePath("lib"));
+        const qint64 openMs = bt0.elapsed();
+        qint64 maxGap = 0;
+        QElapsedTimer gap; gap.start();
+        while (w.photoCount() < 30000 && bt0.elapsed() < 60000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            maxGap = qMax(maxGap, gap.restart());
+        }
+        std::printf("  big tree: 30,000 files / 400 folders (made in %lld ms): open returns in %lld ms, all listed in %lld ms, longest GUI stall %lld ms\n",
+                    (long long)mkMs, (long long)openMs, (long long)bt0.elapsed(), (long long)maxGap);
+        check(openMs < 200, "opening a 30,000-file tree returns at once");
+        check(w.photoCount() == 30000, "all 30,000 files listed");
+        check(maxGap < 500, "GUI thread never blocked for long while a big tree loads");
+    }
     // Cull mode (F11) and the three passes, driven through real key events on a MainWindow.
     {
         QTemporaryDir ct;

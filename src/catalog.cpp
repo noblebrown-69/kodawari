@@ -15,7 +15,7 @@ static const QSet<QString> kImage = {"jpg", "jpeg", "png", "tif", "tiff", "webp"
 bool isRawSuffix(const QString &s) { return kRaw.contains(s.toLower()); }
 bool isSupportedSuffix(const QString &s) { return isRawSuffix(s) || kImage.contains(s.toLower()); }
 
-Catalog::~Catalog() { if (m_db) sqlite3_close(m_db); }
+Catalog::~Catalog() { if (m_db) { endBatch(); sqlite3_close(m_db); } }
 
 bool Catalog::exec(const char *sql) {
     char *err = nullptr;
@@ -119,6 +119,7 @@ QVector<Catalog::ScanRec> Catalog::scanFolder(const QString &root, const QSet<QS
 
 QVector<Photo> Catalog::commitScan(const QString &root, const QVector<ScanRec> &recs) {
     if (!recs.isEmpty()) {
+        endBatch();
         sqlite3_stmt *ins = nullptr;
         sqlite3_prepare_v2(m_db,
             "INSERT INTO photos(path,folder,mtime,rating,label,flag,taken,subsec,camera,exposure,keywords,develop,lens,exif_done)"

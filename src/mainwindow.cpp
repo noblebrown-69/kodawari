@@ -51,6 +51,7 @@
 #include <QTimer>
 #include <QStyle>
 #include <QToolBar>
+#include <cstdio>
 #include <QVBoxLayout>
 #include <memory>
 
@@ -86,6 +87,18 @@ static QThreadPool &fullPool() {
 
 // Background jobs post results back to the window; wait for them so none
 // lands on a destroyed window.
+// Background analysis (sharpness, hash): half the cores at low priority, so thumbnails and the
+// loupe stay ahead of it.
+static QThreadPool &analysisPool() {
+    static QThreadPool *p = [] {
+        auto *q = new QThreadPool;
+        q->setMaxThreadCount(qMax(1, QThread::idealThreadCount() / 2));
+        q->setThreadPriority(QThread::LowPriority);
+        return q;
+    }();
+    return *p;
+}
+
 static QThreadPool &scanPool() {
     static QThreadPool p;
     p.setMaxThreadCount(1);
@@ -93,8 +106,12 @@ static QThreadPool &scanPool() {
 }
 
 MainWindow::~MainWindow() {
+    if (m_timing.on && qEnvironmentVariableIsSet("KODAWARI_TIMING")) std::printf("unfinished %s\n", qPrintable(timingReport()));
     ++m_scanGen;
+    ++m_analysisGen;
     scanPool().waitForDone();
+    analysisPool().clear();
+    analysisPool().waitForDone();
     aimask::setModelReadyCallback({});
     QThreadPool::globalInstance()->waitForDone();
     fullPool().waitForDone();
@@ -128,6 +145,20 @@ MainWindow::MainWindow(Catalog &catalog, ThumbCache &thumbs)
     m_grid->setResizeMode(QListView::Adjust);
     m_grid->setMovement(QListView::Static);
     m_grid->setUniformItemSizes(true);
+    m_grid->viewport()->installEventFilter(this);
+    {
+        auto *tick = m_timingTick = new QTimer(this);
+        tick->setInterval(5);
+        connect(tick, &QTimer::timeout, this, [this] {
+            timingCheck();
+            if (m_timing.on && timingDone()) {
+                if (qEnvironmentVariableIsSet("KODAWARI_TIMING")) std::printf("%s\n", qPrintable(timingReport()));
+                std::fflush(stdout);
+                m_timing.on = false;
+                m_timingTick->stop();
+            }
+        });
+    }
     m_grid->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_grid->setModel(m_filter);
     m_gridDelegate = new PhotoDelegate(QSize(232, 236), false, m_grid);
@@ -564,6 +595,11 @@ void MainWindow::scanFolder(const QString &canon, bool rescan, bool sync) {
     t.start();
     const QSet<QString> known = m_catalog.knownPaths(canon);
     if (!rescan) {
+        m_timing = {};
+        m_timing.on = true;
+        m_timing.clock.start();
+        m_timing.tick.start();
+        m_timingTick->start();
         m_undo.clear();
         applyFilterState({});   // filters from the previous folder would hide this one
         m_folder = canon;
@@ -595,6 +631,7 @@ void MainWindow::scanFolder(const QString &canon, bool rescan, bool sync) {
 }
 
 void MainWindow::finishScan(const QString &canon, bool rescan, qint64 ms, const QVector<Catalog::ScanRec> &recs) {
+    if (!rescan && m_timing.on) m_timing.scanMs = m_timing.clock.elapsed();
     const int before = m_model->rowCount();
     if (!recs.isEmpty() || !rescan) setPhotos(m_catalog.commitScan(canon, recs));
     m_folderFiles = photoFilesIn(canon);
@@ -664,7 +701,9 @@ void MainWindow::startEyeCheck() {
             ++done; blinks += e == 2;
             QMetaObject::invokeMethod(this, [this, gen, id = it.first, e] {
                 if (gen != m_eyeGen.load()) return;
+                m_catalog.beginBatch();
                 m_catalog.setEyes(id, e);
+                QTimer::singleShot(250, this, [this] { m_catalog.endBatch(); });
                 const int row = m_model->rowOfId(id);
                 if (row >= 0) { Photo q = m_model->photo(row); q.eyes = e; m_model->setPhoto(row, q); }
             }, Qt::QueuedConnection);
@@ -684,19 +723,22 @@ void MainWindow::startAnalysis() {
     const int gen = ++m_analysisGen;
     QVector<Photo> todo;
     for (const Photo &p : m_model->photos()) if (p.sharp < 0) todo << p;
-    if (todo.isEmpty()) return;
+    if (todo.isEmpty()) { if (m_timing.on && m_timing.scanMs >= 0) m_timing.analysedMs = m_timing.clock.elapsed(); return; }
     auto remaining = std::make_shared<std::atomic<int>>(int(todo.size()));
     const int total = int(todo.size());
     for (const Photo &p : todo) {
         const QString cacheFile = m_thumbs.cacheFile(p.path, p.mtime);
-        QThreadPool::globalInstance()->start([this, gen, p, cacheFile, remaining, total] {
+        analysisPool().start([this, gen, p, cacheFile, remaining, total] {
             if (gen != m_analysisGen.load()) return;
             const Analysis a = analyze(ThumbCache::loadOrMake(cacheFile, p.path));
             const int left = --*remaining;
             // (tasks of a superseded set return above without counting, so no stale "done" message)
             QMetaObject::invokeMethod(this, [this, gen, id = p.id, a, left, total] {
                 if (gen != m_analysisGen.load()) return;
+                m_catalog.beginBatch();
                 m_catalog.setAnalysis(id, a.dhash, a.sharp, a.focusX, a.focusY);
+                if (left == 0) m_catalog.endBatch();
+                else QTimer::singleShot(250, this, [this] { m_catalog.endBatch(); });
                 const int row = m_model->rowOfId(id);
                 if (row >= 0) {
                     Photo q = m_model->photo(row);
@@ -704,6 +746,7 @@ void MainWindow::startAnalysis() {
                     m_model->setPhoto(row, q);
                 }
                 if (left == 0) {
+                    if (m_timing.on && m_timing.analysedMs < 0) m_timing.analysedMs = m_timing.clock.elapsed();
                     if (m_sharpBox->currentIndex() || m_sortBox->currentIndex() == 3 || m_filter->similarActive()) {
                         m_filter->refilter();
                         if (m_sortBox->currentIndex() == 3) m_filter->setSortMode(3);
@@ -1124,7 +1167,32 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     }
 }
 
+void MainWindow::timingCheck() {
+    if (!m_timing.on) return;
+    m_timing.maxStall = qMax(m_timing.maxStall, m_timing.tick.restart());
+    if (m_timing.gridMs < 0 && m_grid->isVisible()) return;   // waits for the paint event
+    if (m_timing.thumbsMs < 0) {
+        const QRect r = m_grid->viewport()->rect();
+        const QModelIndex a = m_grid->indexAt(r.topLeft() + QPoint(4, 4));
+        if (!a.isValid()) return;
+        for (int row = a.row(); row < m_filter->rowCount(); ++row) {
+            if (!m_grid->visualRect(m_filter->index(row, 0)).intersects(r)) break;
+            if (!m_model->hasThumb(sourceRow(row))) return;
+        }
+        m_timing.thumbsMs = m_timing.clock.elapsed();
+    }
+}
+
+int MainWindow::photoCount() const { return m_model->rowCount(); }
+
+QString MainWindow::timingReport() const {
+    return QStringLiteral("open-timing: photos %1, grid painted %2 ms, visible thumbnails %3 ms, scan done %4 ms, analysis done %5 ms, longest GUI stall %6 ms")
+        .arg(m_model->rowCount()).arg(m_timing.gridMs).arg(m_timing.thumbsMs).arg(m_timing.scanMs).arg(m_timing.analysedMs).arg(m_timing.maxStall);
+}
+
 bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
+    if (m_timing.on && obj == m_grid->viewport() && ev->type() == QEvent::Paint && m_timing.gridMs < 0)
+        m_timing.gridMs = m_timing.clock.elapsed();
     if (ev->type() == QEvent::KeyPress && obj->isWidgetType() && static_cast<QWidget *>(obj)->window() == this) {
         auto *k = static_cast<QKeyEvent *>(ev);
         QWidget *focus = QApplication::focusWidget();

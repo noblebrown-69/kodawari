@@ -124,6 +124,17 @@ private:
     QFileSystemModel *m_fs = nullptr;
     QDockWidget *m_sidebar = nullptr;
     QFileSystemWatcher *m_watcher = nullptr;
+    // Open-folder timing (KODAWARI_TIMING=1, or the perf self-test): open -> grid painted ->
+    // visible thumbnails -> analysis done, plus the longest GUI-thread stall in between.
+    struct OpenTiming { QElapsedTimer clock, tick; qint64 gridMs = -1, thumbsMs = -1, scanMs = -1, analysedMs = -1, maxStall = 0; bool on = false; };
+    OpenTiming m_timing;
+    class QTimer *m_timingTick = nullptr;
+    void timingCheck();
+public:
+    QString timingReport() const;
+    int photoCount() const;
+    bool timingDone() const { return m_timing.thumbsMs >= 0 && m_timing.scanMs >= 0 && m_timing.analysedMs >= 0; }
+private:
     std::atomic<int> m_scanGen{0};   // folder scans run off the GUI thread; a newer one cancels older
     void scanFolder(const QString &canon, bool rescan, bool sync);
     void finishScan(const QString &canon, bool rescan, qint64 startedMs, const QVector<struct Catalog_ScanRec> &recs);

@@ -34,6 +34,9 @@ public:
     QVector<Photo> all() const;
     bool update(const Photo &p);
     bool setEyes(qint64 id, int eyes);
+    // Groups many small writes (analysis results) into one transaction: one fsync, not hundreds.
+    void beginBatch() { if (!m_batch) m_batch = exec("BEGIN"); }
+    void endBatch() { if (m_batch) { exec("COMMIT"); m_batch = false; } }
     bool setAnalysis(qint64 id, quint64 phash, float sharp, float fx, float fy);
     // Collections: static (photo ids) or smart (a saved filter string).
     struct Collection { qint64 id = 0; QString name; QString smart; };
@@ -49,6 +52,7 @@ public:
 
 private:
     bool exec(const char *sql);
+    bool m_batch = false;
     bool migrate();
     QVector<Photo> query(const QString &where, const QString &arg) const;
     sqlite3 *m_db = nullptr;
