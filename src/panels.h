@@ -114,6 +114,7 @@ Q_SIGNALS:
     void editStarted();                   // slider pressed: one undo step per drag
     void adjustChanged(const Adjust &a);
     void presetChosen(const Preset &p);
+    void presetAmountChanged(int pct);
     void importPresetRequested();
     void browsePresetsRequested();
     void syncRequested();
@@ -136,6 +137,11 @@ private:
     bool ensurePersonModel();
     int m_maskIndex = -1;
     QComboBox *m_presets;
+    QSlider *m_presetAmount = nullptr;
+    QLabel *m_presetAmountLabel = nullptr;
+public:
+    void setPresetAmount(int pct);
+private:
     QVector<Preset> m_presetList;
     bool m_quiet = false;
 };

@@ -9,6 +9,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QHBoxLayout>
+#include <QSignalBlocker>
+#include <QTimer>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QLabel>
@@ -314,6 +316,26 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         if (i > 0 && i <= m_presetList.size()) Q_EMIT presetChosen(m_presetList[i - 1]);
         m_presets->setCurrentIndex(0);
     });
+    {
+        auto *row = new QHBoxLayout;
+        m_presetAmountLabel = new QLabel(QStringLiteral("Preset amount 100%"));
+        m_presetAmount = new QSlider(Qt::Horizontal);
+        m_presetAmount->setRange(0, 150);
+        m_presetAmount->setValue(100);
+        m_presetAmount->setFocusPolicy(Qt::NoFocus);
+        m_presetAmount->setEnabled(false);
+        const QString tip = QStringLiteral("How strong the last preset is: 0% = off, 100% = as designed, 150% = stronger. Hold \\ to compare with the original.");
+        m_presetAmount->setToolTip(tip); m_presetAmountLabel->setToolTip(tip);
+        row->addWidget(m_presetAmountLabel); row->addWidget(m_presetAmount, 1);
+        v->addLayout(row);
+        connect(m_presetAmount, &QSlider::valueChanged, this, [this](int pct) {
+            m_presetAmountLabel->setText(QStringLiteral("Preset amount %1%").arg(pct));
+        });
+        connect(m_presetAmount, &QSlider::sliderReleased, this, [this] { Q_EMIT presetAmountChanged(m_presetAmount->value()); });
+        connect(m_presetAmount, &QSlider::actionTriggered, this, [this](int act) {
+            if (act != QAbstractSlider::SliderMove) QTimer::singleShot(0, this, [this] { Q_EMIT presetAmountChanged(m_presetAmount->value()); });
+        });
+    }
 
     auto *tools = new QGridLayout;
     auto mkBtn = [](const QString &t, const QString &tip) { auto *b = new QPushButton(t); b->setFocusPolicy(Qt::NoFocus); b->setToolTip(tip); return b; };
@@ -741,4 +763,11 @@ int DevelopPanel::personEffect(int ai, bool invert, double Adjust::Mask::*field,
 
 void DevelopPanel::setAdvanced(bool on) {
     for (QWidget *w : m_advanced) w->setVisible(on);
+}
+
+void DevelopPanel::setPresetAmount(int pct) {
+    const QSignalBlocker b(m_presetAmount);
+    m_presetAmount->setEnabled(true);
+    m_presetAmount->setValue(pct);
+    m_presetAmountLabel->setText(QStringLiteral("Preset amount %1%").arg(pct));
 }

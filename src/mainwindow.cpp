@@ -296,6 +296,7 @@ QWidget *MainWindow::buildLoupe() {
         edit([s](Photo &p) { p.develop = s; }, false, false);
     });
     connect(m_develop, &DevelopPanel::presetChosen, this, &MainWindow::applyPreset);
+    connect(m_develop, &DevelopPanel::presetAmountChanged, this, &MainWindow::applyPresetAmount);
     connect(m_develop, &DevelopPanel::browsePresetsRequested, this, [this] { browsePresets(); });
     connect(m_develop, &DevelopPanel::syncRequested, this, [this] { syncSettings(); });
     connect(m_develop, &DevelopPanel::cropToolToggled, this, [this](bool on) { if (on != m_cropMode) setCropMode(on); });
@@ -1300,8 +1301,8 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_N: showView(Survey); return true;
     case Qt::Key_S: m_stacks->setChecked(!m_stacks->isChecked()); return true;
     case Qt::Key_I: m_info = !m_info; refreshViews(); return true;
-    case Qt::Key_Backslash: m_before = !m_before; refreshViews();
-        statusBar()->showMessage(m_before ? QStringLiteral("Before") : QStringLiteral("After"), 1500);
+    case Qt::Key_Backslash:   // hold to see the original; release to go back to the edit
+        if (!m_before) { m_before = true; refreshViews(); statusBar()->showMessage(QStringLiteral("Before (release \\ for after)"), 1500); }
         return true;
     case Qt::Key_Equal: case Qt::Key_Plus: case Qt::Key_Minus:
         if (m_view != Loupe) return false;
@@ -1352,6 +1353,12 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
             if (ev->type() == QEvent::MouseButtonPress) { setCurrentProxyRow(idx.row()); rateCurrent(star); }
             return true;   // a star click never opens the loupe
         }
+    }
+    if (ev->type() == QEvent::KeyRelease && m_before && static_cast<QKeyEvent *>(ev)->key() == Qt::Key_Backslash
+        && !static_cast<QKeyEvent *>(ev)->isAutoRepeat() && obj->isWidgetType() && static_cast<QWidget *>(obj)->window() == this) {
+        m_before = false; refreshViews();
+        statusBar()->showMessage(QStringLiteral("After"), 1000);
+        return true;
     }
     if (m_timing.on && obj == m_grid->viewport() && ev->type() == QEvent::Paint && m_timing.gridMs < 0)
         m_timing.gridMs = m_timing.clock.elapsed();
@@ -1447,10 +1454,25 @@ QImage MainWindow::currentBase() const {
 
 // A preset replaces the look but keeps each photo's own crop and straighten.
 void MainWindow::applyPreset(const Preset &pr) {
-    const Adjust look = pr.adjust;
-    edit([look](Photo &ph) { ph.develop = syncAdjust(Adjust::parse(ph.develop), look, SyncAll & ~SyncCrop).serialize(); }, false);
+    // Remember each photo's look before the preset so the Amount slider can re-apply it at any strength.
+    m_presetBefore.clear();
+    for (int r : targetRows()) { const Photo &ph = m_model->photo(r); m_presetBefore.insert(ph.id, ph.develop); }
+    m_lastPreset = pr;
+    m_develop->setPresetAmount(100);
+    applyPresetAmount(100);
+}
+
+void MainWindow::applyPresetAmount(int pct) {
+    if (m_lastPreset.name.isEmpty()) return;
+    const Preset &pr = m_lastPreset;
+    const Adjust look = scaleAdjust(pr.adjust, pct / 100.0);
+    const QHash<qint64, QString> before = m_presetBefore;
+    edit([look, before](Photo &ph) {
+        const QString base = before.contains(ph.id) ? before.value(ph.id) : ph.develop;
+        ph.develop = syncAdjust(Adjust::parse(base), look, SyncAll & ~SyncCrop).serialize();
+    }, false);
     if (currentProxyRow() >= 0) m_develop->setAdjust(Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop));
-    statusBar()->showMessage(QStringLiteral("Preset: %1 (%2 photo%3)").arg(pr.name).arg(targetRows().size()).arg(targetRows().size() == 1 ? "" : "s"), 2500);
+    statusBar()->showMessage(QStringLiteral("Preset: %1 at %4% (%2 photo%3)").arg(pr.name).arg(pct).arg(targetRows().size()).arg(targetRows().size() == 1 ? "" : "s"), 2500);
 }
 
 void MainWindow::browsePresets(int hoverForShot, const QString &shot) {

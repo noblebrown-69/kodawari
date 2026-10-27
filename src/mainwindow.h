@@ -69,6 +69,7 @@ private:
     void editDevelop(const std::function<void(Adjust &)> &fn, bool newUndoStep);
     void autoAdjust(bool whiteBalance);
     void applyPreset(const Preset &p);
+    void applyPresetAmount(int pct);
     void browsePresets(int hoverForShot = -1, const QString &shot = {});
     void syncSettings(int groups = -1);   // -1: ask
     QImage currentBase() const;
@@ -190,4 +191,6 @@ private:
     QList<qint64> m_fullOrder;
     QHash<qint64, int> m_fullPending;
     QString m_exportDir;
+    Preset m_lastPreset;
+    QHash<qint64, QString> m_presetBefore;
 };

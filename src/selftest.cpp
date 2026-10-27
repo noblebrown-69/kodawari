@@ -523,6 +523,42 @@ int runSelfTest(const QString &samplesDir) {
         bool allRender = true;
         for (const Preset &bp : bi) allRender &= applyAdjust(sw, bp.adjust) != sw;
         check(allRender, "every built-in preset changes the image");
+        // Strength: mean change per preset on a scene with shadows, skin, sky and highlights.
+        QImage scene(240, 160, QImage::Format_RGB32);
+        for (int y = 0; y < 160; ++y)
+            for (int x = 0; x < 240; ++x) {
+                const int band = x / 60;   // shadows / skin / sky / highlights, vertical luminance ramp
+                const double lv = 0.35 + 0.65 * y / 159.0;
+                const QColor cl = band == 0 ? QColor(int(60 * lv), int(50 * lv), int(45 * lv)) : band == 1 ? QColor(int(220 * lv), int(165 * lv), int(130 * lv))
+                                : band == 2 ? QColor(int(110 * lv), int(160 * lv), int(225 * lv)) : QColor(int(250 * lv), int(245 * lv), int(235 * lv));
+                scene.setPixel(x, y, cl.rgb());
+            }
+        auto meanDelta = [&scene](const Adjust &ad) {
+            const QImage o = applyAdjust(scene, ad);
+            double s = 0;
+            for (int y = 0; y < scene.height(); ++y)
+                for (int x = 0; x < scene.width(); ++x) {
+                    const QRgb pa = scene.pixel(x, y), q = o.pixel(x, y);
+                    s += (std::abs(qRed(pa) - qRed(q)) + std::abs(qGreen(pa) - qGreen(q)) + std::abs(qBlue(pa) - qBlue(q))) / 3.0;
+                }
+            return s / (scene.width() * scene.height());
+        };
+        double weakest = 1e9, strongest = 0; QString weakName; QStringList deltas;
+        bool scales = true;
+        for (const Preset &bp : bi) {
+            const double d = meanDelta(bp.adjust);
+            deltas << QString::number(d, 'f', 1);
+            if (bp.name != QStringLiteral("Skin retouch") && d < weakest) { weakest = d; weakName = bp.name; }
+            strongest = std::max(strongest, d);
+            if (bp.adjust.smooth < 50) scales &= meanDelta(scaleAdjust(bp.adjust, 1.5)) > d && meanDelta(scaleAdjust(bp.adjust, 0.5)) < d;
+        }
+        qInfo().noquote() << QStringLiteral("  preset mean change (levels): %1").arg(deltas.join(' '));
+        // "Skin retouch" only smooths texture, so flat test tones barely move by design; every other look must be obvious.
+        check(weakest >= 6, QStringLiteral("every look preset moves the image >= 6 levels (weakest %1 = %2, strongest %3)").arg(weakest, 0, 'f', 1).arg(weakName).arg(strongest, 0, 'f', 1));
+        check(scaleAdjust(bi[0].adjust, 0).isIdentity() || meanDelta(scaleAdjust(bi[0].adjust, 0)) < 0.5, "preset amount 0% leaves the photo alone");
+        check(scales, "preset amount: 150% is stronger and 50% weaker than 100% for every preset");
+        for (const char *nm : {"Golden-hour glow", "Clean bright commercial", "Dark & dramatic", "Soft matte film", "Cinematic teal & orange", "High-contrast B&W"})
+            check(names.contains(QString::fromUtf8(nm)), QStringLiteral("preset present: %1").arg(QString::fromUtf8(nm)));
         Adjust src; src.exposure = 0.5; src.warmth = 20; src.cropL = 10; src.clarity = 30; src.masks << Adjust::Mask{};
         Adjust dst; dst.exposure = -1; dst.cropT = 5; dst.texture = 40;
         const Adjust light = syncAdjust(dst, src, SyncLight);

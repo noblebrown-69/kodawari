@@ -14,12 +14,13 @@
 
 namespace {
 struct Field { const char *key; double Adjust::*member; };
-const std::array<Field, 18> kFields{{
+const std::array<Field, 22> kFields{{
     {"ev", &Adjust::exposure}, {"con", &Adjust::contrast}, {"hi", &Adjust::highlights},
     {"sh", &Adjust::shadows}, {"warm", &Adjust::warmth}, {"tint", &Adjust::tint},
     {"sat", &Adjust::saturation}, {"vib", &Adjust::vibrance}, {"skinsat", &Adjust::skinSat},
     {"skinlum", &Adjust::skinLum}, {"clar", &Adjust::clarity}, {"tex", &Adjust::texture},
-    {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB}, {"sm", &Adjust::smooth}}};
+    {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB}, {"sm", &Adjust::smooth},
+    {"grain", &Adjust::grain}, {"vig", &Adjust::vignette}, {"ssh", &Adjust::splitSh}, {"shi", &Adjust::splitHi}}};
 const char *const kCurveKeys[5] = {"c0", "c25", "c50", "c75", "c100"};
 
 double toLinear(double x) { return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4); }
@@ -710,6 +711,41 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
             }
         }
     }
+    // Finishing: split toning, vignette, grain (after masks, like a print).
+    if (a.splitSh != 0 || a.splitHi != 0 || a.vignette != 0 || a.grain > 0) {
+        const int W = img.width(), H = img.height();
+        const double gs = a.grain / 100.0 * 0.07 * 65535.0, vg = a.vignette / 100.0 * 0.75;
+        const double ss = a.splitSh / 100.0 * 0.12, sh = a.splitHi / 100.0 * 0.12;
+        const int cell = std::max(1, std::min(W, H) / 1200);   // grain size grows a little with resolution
+        uchar *fbase = img.bits();
+        const qsizetype fstride = img.bytesPerLine();
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < H; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(fbase + y * fstride);
+            const double dy = (y + 0.5) / H - 0.5;
+            for (int x = 0; x < W; ++x) {
+                double r = row[x].red(), g = row[x].green(), b = row[x].blue();
+                const double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 65535.0;
+                const double ws = ss * (1 - lum) * (1 - lum), wh = sh * lum * lum;   // + = orange (R up, B down), - = teal
+                const double t = (ws + wh) * 65535.0;
+                r += t; g += 0.25 * t; b -= t;
+                if (vg != 0) {
+                    const double dx = (x + 0.5) / W - 0.5;
+                    const double d2 = std::min(1.0, (dx * dx + dy * dy) * 2.0);
+                    const double f = vg > 0 ? 1 - vg * d2 * d2 : 1 - vg * d2 * d2 * 0.6;
+                    r *= f; g *= f; b *= f;
+                }
+                if (gs > 0) {
+                    uint32_t hsh = uint32_t(x / cell) * 73856093u ^ uint32_t(y / cell) * 19349663u;
+                    hsh ^= hsh >> 13; hsh *= 0x5bd1e995u; hsh ^= hsh >> 15;
+                    const double n = (double(hsh & 0xffff) / 65535.0 - 0.5) * 2 * gs * (1 - 0.6 * std::abs(lum - 0.5) * 2);
+                    r += n; g += n; b += n;
+                }
+                row[x] = QRgba64::fromRgba64(quint16(std::clamp(r, 0.0, 65535.0)), quint16(std::clamp(g, 0.0, 65535.0)),
+                                             quint16(std::clamp(b, 0.0, 65535.0)), 65535);
+            }
+        }
+    }
     return deep ? img : img.convertToFormat(QImage::Format_RGB32);
 }
 
@@ -831,23 +867,41 @@ bool savePreset(const Preset &p) {
 
 QVector<Preset> builtinPresets() {
     auto mk = [](const char *name, const char *s) { return Preset{QString::fromUtf8(name), Adjust::parse(QString::fromLatin1(s)), {}}; };
+    // Each look is meant to be obvious at 100%: tone curve, contrast, colour and finishing. The self-test
+    // checks every one moves a test image by a clear mean amount, so they cannot silently go weak.
     return {
-        mk("Bright & airy", "ev=0.35;con=-15;hi=-40;sh=35;warm=2;vib=10;sat=-8;skinlum=8;c0=6"),
-        mk("Warm skin", "warm=6;tint=3;vib=8;skinsat=-8;skinlum=6;sm=15"),
-        mk("Moody low-key", "ev=-0.25;con=20;hi=-30;sh=-10;warm=4;sat=-15;clar=10;c0=8;c100=-4;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0,0,0,100,0,0,1"),
-        mk("Clean beach", "ev=0.15;con=10;hi=-50;sh=20;warm=-2;vib=25;skinsat=-10;tex=10"),
-        mk("Soft glow", "con=-20;hi=-20;sh=15;clar=-25;skinlum=5;sm=25"),
-        mk("Golden hour", "warm=11;tint=2;vib=15;hi=-20;c0=5;skinsat=-5"),
-        mk("Film matte", "con=-10;sat=-20;warm=2;c0=10;c25=3;c100=-6"),
-        mk("Pool blue", "warm=-5;vib=30;skinsat=-15;skinlum=5;hi=-25;con=8"),
-        mk("Classic B&W", "sat=-100;con=25;clar=15;c0=-3"),
-        mk("Skin retouch", "sm=45;tex=-10;skinsat=-6;skinlum=4"),
-        // 0.6 swim / intimate-portrait looks: gentle on skin (hue-protected, light smoothing, no plastic texture loss)
-        mk("Sun-kissed swim", "ev=0.2;con=8;hi=-45;sh=25;warm=5;tint=1;vib=18;skinsat=-6;skinlum=6;sm=12;c0=3"),
-        mk("Bright beach high-key", "ev=0.45;con=-8;hi=-60;sh=40;warm=1;vib=22;sat=-4;skinsat=-10;skinlum=8;c0=4;c100=-3"),
-        mk("Window-light glow", "ev=0.1;con=-18;hi=-35;sh=20;warm=4;clar=-20;skinlum=6;sm=22;c0=5;mask=1,0.5,0.45,0.5,0.55,80,1,-0.35,0,0,0,0,100,0,0,1"),
-        mk("Low-key portrait", "ev=-0.35;con=22;hi=-25;sh=-15;warm=6;sat=-20;skinsat=-4;skinlum=4;sm=18;clar=8;c0=10;c100=-6;mask=1,0.5,0.45,0.38,0.42,75,1,-0.8,0,0,0,0,100,0,0,1"),
+        mk("Bright & airy", "ev=0.5;con=-20;hi=-55;sh=45;warm=4;vib=15;sat=-12;skinlum=10;c0=12;c25=6;c100=-4;shi=10;vig=-15"),
+        mk("Warm skin", "warm=22;tint=5;vib=15;skinsat=-8;skinlum=8;sm=20;ssh=20;shi=28;c0=6;vig=10"),
+        mk("Moody low-key", "ev=-0.45;con=35;hi=-40;sh=-25;warm=4;sat=-30;clar=18;c0=10;c25=-6;c100=-8;ssh=-25;shi=10;vig=45;grain=12;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0,0,0,100,0,0,1"),
+        mk("Clean beach", "ev=0.25;con=15;hi=-60;sh=25;warm=-4;vib=35;skinsat=-10;tex=12;c25=-3;c75=4"),
+        mk("Soft glow", "ev=0.15;con=-28;hi=-30;sh=25;clar=-40;skinlum=8;sm=30;c0=10;shi=15;vig=15"),
+        mk("Golden hour", "warm=24;tint=4;vib=22;hi=-30;sh=15;c0=8;skinsat=-5;ssh=20;shi=35;vig=20"),
+        mk("Film matte", "con=-15;sat=-28;warm=4;c0=18;c25=6;c75=-3;c100=-12;ssh=-10;shi=12;grain=30;vig=12"),
+        mk("Pool blue", "warm=-14;vib=40;skinsat=-15;skinlum=6;hi=-35;con=14;ssh=-25;c25=-3;c75=3"),
+        mk("Classic B&W", "sat=-100;con=35;clar=20;c0=-4;c25=-4;c75=4;grain=15;vig=20"),
+        mk("Skin retouch", "sm=60;tex=-15;skinsat=-8;skinlum=6"),
+        mk("Sun-kissed swim", "ev=0.3;con=12;hi=-55;sh=30;warm=12;tint=2;vib=25;skinsat=-6;skinlum=8;sm=15;c0=6;shi=25;vig=10"),
+        mk("Bright beach high-key", "ev=0.65;con=-12;hi=-75;sh=50;warm=2;vib=28;sat=-6;skinsat=-10;skinlum=10;c0=10;c100=-5"),
+        mk("Window-light glow", "ev=0.15;con=-22;hi=-45;sh=25;warm=8;clar=-28;skinlum=8;sm=25;c0=10;shi=15;mask=1,0.5,0.45,0.5,0.55,80,1,-0.5,0,0,0,0,100,0,0,1"),
+        mk("Low-key portrait", "ev=-0.5;con=30;hi=-30;sh=-22;warm=8;sat=-25;skinsat=-4;skinlum=5;sm=20;clar=10;c0=12;c100=-8;ssh=-12;shi=18;vig=35;mask=1,0.5,0.45,0.38,0.42,75,1,-0.9,0,0,0,0,100,0,0,1"),
+        // 0.7: distinct popular looks
+        mk("Golden-hour glow", "ev=0.15;warm=30;tint=6;vib=20;con=-8;hi=-40;sh=20;clar=-15;c0=12;ssh=25;shi=45;vig=25;sm=10"),
+        mk("Clean bright commercial", "ev=0.45;con=18;hi=-50;sh=35;warm=-2;vib=18;sat=4;tex=15;clar=10;c25=-3;c75=5;skinlum=6"),
+        mk("Dark & dramatic", "ev=-0.6;con=45;hi=-50;sh=-35;sat=-35;clar=30;c0=4;c25=-10;c75=4;c100=-6;ssh=-15;vig=60;grain=10"),
+        mk("Soft matte film", "ev=0.1;con=-25;sat=-20;warm=6;c0=24;c25=8;c75=-4;c100=-16;ssh=-15;shi=20;grain=40;vig=15;clar=-10"),
+        mk("Cinematic teal & orange", "con=25;sat=-10;vib=25;warm=4;hi=-25;sh=10;c0=6;c100=-6;ssh=-55;shi=45;vig=30;skinsat=5"),
+        mk("High-contrast B&W", "sat=-100;con=60;clar=35;hi=-20;sh=-20;c0=-6;c25=-8;c75=8;c100=4;grain=25;vig=30"),
     };
+}
+
+Adjust scaleAdjust(const Adjust &look, double k) {
+    Adjust o = look;
+    for (const Field &f : kFields) o.*(f.member) = look.*(f.member) * k;
+    for (int i = 0; i < 5; ++i) o.curve[i] = look.curve[i] * k;
+    o.saturation = std::max(-100.0, o.saturation);
+    o.smooth = std::clamp(o.smooth, 0.0, 100.0); o.grain = std::clamp(o.grain, 0.0, 100.0);
+    for (Adjust::Mask &m : o.masks) { m.exposure *= k; m.shadows *= k; m.clarity *= k; m.warmth *= k; m.saturation *= k; m.smooth *= k; m.sharpen *= k; m.blur *= k; }
+    return o;
 }
 
 Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
@@ -855,9 +909,9 @@ Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
     if (g & SyncCurve) { for (int i = 0; i < 5; ++i) dst.curve[i] = src.curve[i]; dst.points = src.points; }
     if (g & SyncColour) {
         dst.warmth = src.warmth; dst.tint = src.tint; dst.saturation = src.saturation; dst.vibrance = src.vibrance;
-        dst.skinSat = src.skinSat; dst.skinLum = src.skinLum;
+        dst.skinSat = src.skinSat; dst.skinLum = src.skinLum; dst.splitSh = src.splitSh; dst.splitHi = src.splitHi;
     }
-    if (g & SyncPresence) { dst.clarity = src.clarity; dst.texture = src.texture; dst.smooth = src.smooth; }
+    if (g & SyncPresence) { dst.clarity = src.clarity; dst.texture = src.texture; dst.smooth = src.smooth; dst.grain = src.grain; dst.vignette = src.vignette; }
     if (g & SyncCrop) { dst.angle = src.angle; dst.cropL = src.cropL; dst.cropT = src.cropT; dst.cropR = src.cropR; dst.cropB = src.cropB; }
     if (g & SyncMasks) dst.masks = src.masks;   // spots are per photo and never synced
     return dst;

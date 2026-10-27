@@ -19,6 +19,8 @@ struct Adjust {
     double curve[5] = {0, 0, 0, 0, 0};                     // tone curve: output offsets (-50..50) at 0,25,50,75,100%
     double angle = 0;                                      // straighten, degrees (auto-crops)
     double cropL = 0, cropT = 0, cropR = 0, cropB = 0;     // crop, percent per side (0..45)
+    double grain = 0, vignette = 0;                        // film grain 0..100; vignette -100..100 (+ darkens edges)
+    double splitSh = 0, splitHi = 0;                       // split toning -100..100: + warm/orange, - cool/teal (shadows, highlights)
     double smooth = 0;                                     // skin smoothing 0..100 (mid-frequency, skin hues only)
     struct CurvePt { double x, y; };                       // 0..1
     QVector<CurvePt> points;                               // point curve (2..8 points, ends included); empty = off
@@ -101,6 +103,7 @@ Preset parseAcrPreset(const QString &xml, const QString &fallbackName);
 QString presetDir();
 // Starter looks for swim and intimate portrait work (built in, never written to disk).
 QVector<Preset> builtinPresets();
+Adjust scaleAdjust(const Adjust &look, double amount);   // preset strength: 0 = nothing, 1 = as designed, 1.5 = stronger
 // Sync: copies the chosen groups of `src` onto `dst`; other settings stay.
 enum SyncGroup { SyncLight = 1, SyncCurve = 2, SyncColour = 4, SyncPresence = 8, SyncCrop = 16, SyncMasks = 32, SyncAll = 63 };
 Adjust syncAdjust(Adjust dst, const Adjust &src, int groups);
