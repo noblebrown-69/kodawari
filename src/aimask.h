@@ -11,6 +11,11 @@ namespace aimask {
 bool available();                       // built with ONNX Runtime
 QString modelDir();                     // <cache>/kodawari/models
 bool modelPresent(int kind);
+int modelSizeMB(int kind);              // download size of the model a kind needs
+void downloadModel(int kind);           // starts the one-time download (no-op if present or running)
+bool downloading(int kind);
+// Called on the GUI thread while a model downloads: bytes received / total (total may be 0 early on).
+void setProgressCallback(std::function<void(qint64 received, qint64 total)> fn);
 // Installs the provider into develop (maskMap type 4). Call once at start-up.
 void install();
 // Called on the GUI thread when a model finishes downloading (ok) or fails.

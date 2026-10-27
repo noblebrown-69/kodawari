@@ -42,6 +42,7 @@ constexpr int kSide = 320;
 
 std::mutex g_mu;
 std::function<void(bool, const QString &)> g_ready;
+std::function<void(qint64, qint64)> g_progress;
 std::set<QString> g_downloading;
 std::map<std::pair<QString, QByteArray>, std::vector<float>> g_cache;   // (model, image hash) -> 320x320
 std::vector<std::pair<QString, QByteArray>> g_order;
@@ -70,6 +71,11 @@ void startDownload(const Model &m) {
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         QNetworkReply *reply = nam->get(req);
         auto *hash = new QCryptographicHash(QCryptographicHash::Sha256);
+        QObject::connect(reply, &QNetworkReply::downloadProgress, reply, [](qint64 got, qint64 total) {
+            std::function<void(qint64, qint64)> cb;
+            { std::lock_guard<std::mutex> lk(g_mu); cb = g_progress; }
+            if (cb) cb(got, total);
+        });
         QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply, file, hash] {
             const QByteArray chunk = reply->readAll();
             hash->addData(chunk);
@@ -318,6 +324,14 @@ bool available() {
 QString modelDir() { return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/kodawari/models"); }
 bool modelPresent(int kind) { return present(modelFor(kind)) && (kind != 5 || present(kSamDec)); }
 void install() { setAiMaskProvider(&provider); }
+int modelSizeMB(int kind) { return kind == 2 || kind == 3 ? 176 : kind == 5 ? 37 : 5; }
+void downloadModel(int kind) {
+    if (!available()) return;
+    if (!present(modelFor(kind))) startDownload(modelFor(kind));
+    if (kind == 5 && !present(kSamDec)) startDownload(kSamDec);
+}
+bool downloading(int kind) { std::lock_guard<std::mutex> lk(g_mu); return g_downloading.count(QString::fromLatin1(modelFor(kind).file)) > 0; }
+void setProgressCallback(std::function<void(qint64, qint64)> fn) { std::lock_guard<std::mutex> lk(g_mu); g_progress = std::move(fn); }
 void setModelReadyCallback(std::function<void(bool, const QString &)> fn) { std::lock_guard<std::mutex> lk(g_mu); g_ready = std::move(fn); }
 
 bool eyeModelsPresent() { return present(kFace) && present(kEye); }

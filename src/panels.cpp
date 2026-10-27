@@ -1,5 +1,7 @@
 #include "panels.h"
 #include <QHash>
+#include <QMessageBox>
+#include <QProgressBar>
 #include <QFrame>
 #include <QScrollArea>
 #include "photomodel.h"
@@ -342,6 +344,56 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     grid->setContentsMargins(0, 0, 8, 0);
     grid->setVerticalSpacing(3);
     int r = 0;
+    {   // PERSON: one-click subject mask and the effects people reach for first
+        auto *sec = new QLabel(QStringLiteral("PERSON (mask the model, then pick an effect)"));
+        sec->setStyleSheet(QStringLiteral("color:#8a8cff; font-size:8pt; letter-spacing:1px; margin-top:2px;"));
+        grid->addWidget(sec, r++, 0, 1, 2);
+        QPushButton *person = mkBtn(QStringLiteral("Select Person"),
+            aimask::available() ? QStringLiteral("Find the person in the photo and make a soft-edged mask (local model, %1 MB once)").arg(aimask::modelSizeMB(2))
+                                : QStringLiteral("Needs ONNX Runtime, which this build does not include"));
+        person->setStyleSheet(QStringLiteral("QPushButton{background:#ff2bd6;color:black;font-weight:600;padding:6px;}"));
+        person->setEnabled(aimask::available());
+        grid->addWidget(person, r++, 0, 1, 2);
+        auto *srow = new QHBoxLayout;
+        QPushButton *skin = mkBtn(QStringLiteral("Select Skin"), QStringLiteral("Mask only the skin of the person (not hair, eyes, lips or clothing)")),
+                    *bg = mkBtn(QStringLiteral("Select Background"), QStringLiteral("Mask everything except the person"));
+        skin->setEnabled(aimask::available()); bg->setEnabled(aimask::available());
+        srow->addWidget(skin); srow->addWidget(bg);
+        grid->addLayout(srow, r++, 0, 1, 2);
+        m_dlBar = new QProgressBar;
+        m_dlBar->setFormat(QStringLiteral("Downloading person model… %p%"));
+        m_dlBar->hide();
+        grid->addWidget(m_dlBar, r++, 0, 1, 2);
+        auto *erow = new QHBoxLayout;
+        auto *erow2 = new QHBoxLayout;
+        QPushButton *eSmooth = mkBtn(QStringLiteral("Smooth skin"), QStringLiteral("Even out skin inside the mask; pores and texture stay")),
+                    *eBright = mkBtn(QStringLiteral("Brighten"), QStringLiteral("Lift the person a little")),
+                    *eWarm = mkBtn(QStringLiteral("Warm"), QStringLiteral("Warmer skin tones on the person only")),
+                    *eSharp = mkBtn(QStringLiteral("Sharpen"), QStringLiteral("Crisper detail on the person only")),
+                    *eBlur = mkBtn(QStringLiteral("Blur background"), QStringLiteral("Soften everything behind the person"));
+        for (QPushButton *b : {eSmooth, eBright, eWarm}) { b->setEnabled(aimask::available()); erow->addWidget(b); }
+        for (QPushButton *b : {eSharp, eBlur}) { b->setEnabled(aimask::available()); erow2->addWidget(b); }
+        grid->addLayout(erow, r++, 0, 1, 2);
+        grid->addLayout(erow2, r++, 0, 1, 2);
+        auto *rrow = new QHBoxLayout;
+        QPushButton *rAdd = mkBtn(QStringLiteral("Refine +"), QStringLiteral("Paint on the photo to add to the selected mask")),
+                    *rSub = mkBtn(QStringLiteral("Refine −"), QStringLiteral("Paint on the photo to remove from the selected mask")),
+                    *rShow = mkBtn(QStringLiteral("Show mask"), QStringLiteral("Red tint over the masked area (O)"));
+        rShow->setCheckable(true);
+        rrow->addWidget(rAdd); rrow->addWidget(rSub); rrow->addWidget(rShow);
+        grid->addLayout(rrow, r++, 0, 1, 2);
+        connect(person, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, nullptr, 0); });
+        connect(skin, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(3, false, nullptr, 0); });
+        connect(bg, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, true, nullptr, 0); });
+        connect(eSmooth, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(3, false, &Adjust::Mask::smooth, 60); });
+        connect(eBright, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &Adjust::Mask::exposure, 0.35); });
+        connect(eWarm, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &Adjust::Mask::warmth, 20); });
+        connect(eSharp, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &Adjust::Mask::sharpen, 40); });
+        connect(eBlur, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, true, &Adjust::Mask::blur, 50); });
+        connect(rAdd, &QPushButton::clicked, this, [this, rShow] { m_erase->setChecked(false); if (!m_overlay->isChecked()) { rShow->setChecked(true); toggleOverlay(); } });
+        connect(rSub, &QPushButton::clicked, this, [this, rShow] { m_erase->setChecked(true); if (!m_overlay->isChecked()) { rShow->setChecked(true); toggleOverlay(); } });
+        connect(rShow, &QPushButton::clicked, this, [this, rShow](bool on) { if (on != m_overlay->isChecked()) toggleOverlay(); rShow->setChecked(m_overlay->isChecked()); });
+    }
     for (const SliderDef &d : kSliders) {
         if (d.section) {
             auto *sec = new QLabel(QString::fromUtf8(d.section));
@@ -435,7 +487,9 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     static const MaskDef kMaskDefs[] = {{"Mask exposure", &Adjust::Mask::exposure, 100, -300, 300},
         {"Mask shadows", &Adjust::Mask::shadows, 1, -100, 100}, {"Mask clarity", &Adjust::Mask::clarity, 1, -100, 100},
         {"Mask warmth", &Adjust::Mask::warmth, 1, -100, 100}, {"Mask saturation", &Adjust::Mask::saturation, 1, -100, 100},
-        {"Density (brush/AI)", &Adjust::Mask::density, 1, 0, 100}, {"Feather (radial)", &Adjust::Mask::feather, 1, 0, 100}};
+        {"Mask skin smoothing", &Adjust::Mask::smooth, 1, 0, 100}, {"Mask sharpen", &Adjust::Mask::sharpen, 1, 0, 100},
+        {"Mask blur", &Adjust::Mask::blur, 1, 0, 100},
+        {"Density (brush/AI)", &Adjust::Mask::density, 1, 0, 100}, {"Feather (edge softness)", &Adjust::Mask::feather, 1, 0, 100}};
     for (const MaskDef &d : kMaskDefs) {
         auto *name = new QLabel(QString::fromUtf8(d.label));
         auto *val = new QLabel(QStringLiteral("0"));
@@ -647,6 +701,42 @@ void DevelopPanel::addAiMask(int kind) {
     m_extra.masks << m;
     selectMask(int(m_extra.masks.size()) - 1);
     emitChange();
+}
+
+bool DevelopPanel::ensurePersonModel() {
+    if (!aimask::available()) return false;
+    if (aimask::modelPresent(2) || aimask::downloading(2)) return true;
+    if (QMessageBox::question(this, QStringLiteral("Download person model"),
+            QStringLiteral("Select Person uses a local model that runs on this computer. Download it now (%1 MB, once)?")
+                .arg(aimask::modelSizeMB(2))) != QMessageBox::Yes) return false;
+    aimask::downloadModel(2);
+    m_dlBar->setRange(0, 0);
+    m_dlBar->show();
+    return true;   // the mask is added now and appears when the model is ready
+}
+
+void DevelopPanel::setDownloadProgress(qint64 got, qint64 total) {
+    if (!m_dlBar) return;
+    if (total > 0) { m_dlBar->setRange(0, 1000); m_dlBar->setValue(int(got * 1000 / total)); }
+    m_dlBar->setVisible(total <= 0 || got < total);
+}
+
+int DevelopPanel::personEffect(int ai, bool invert, double Adjust::Mask::*field, double value) {
+    int idx = -1;
+    for (int i = 0; i < m_extra.masks.size(); ++i)
+        if (m_extra.masks[i].type == 4 && m_extra.masks[i].ai == ai && m_extra.masks[i].invert == invert) { idx = i; break; }
+    Q_EMIT editStarted();
+    if (idx < 0) {
+        if (m_extra.masks.size() >= 16) return -1;
+        Adjust::Mask m;
+        m.type = 4; m.ai = ai; m.invert = invert; m.exposure = 0; m.feather = 40;
+        m_extra.masks << m;
+        idx = int(m_extra.masks.size()) - 1;
+    }
+    if (field) m_extra.masks[idx].*field = value;
+    selectMask(idx);
+    emitChange();
+    return idx;
 }
 
 void DevelopPanel::setAdvanced(bool on) {

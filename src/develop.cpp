@@ -46,12 +46,14 @@ QString Adjust::serialize() const {
         QStringList ml;
         for (double v : {double(m.type), m.a, m.b, m.c, m.d, m.feather, m.invert ? 1.0 : 0.0, m.exposure, m.shadows, m.clarity})
             ml << QString::number(v, 'g', 4);
-        const bool ext = m.type >= 3 || m.warmth != 0 || m.saturation != 0 || m.src;
+        const bool fx = m.smooth != 0 || m.sharpen != 0 || m.blur != 0;
+        const bool ext = m.type >= 3 || m.warmth != 0 || m.saturation != 0 || m.src || fx;
         if (ext)
             for (double v : {m.warmth, m.saturation, m.density, m.autoMask ? 1.0 : 0.0, double(m.ai)}) ml << QString::number(v, 'g', 4);
-        if (m.src) ml << QStringLiteral("1");
+        if (m.src || (ext && fx)) ml << QString::number(m.src ? 1 : 0);
+        if (ext && fx) for (double v : {m.smooth, m.sharpen, m.blur}) ml << QString::number(v, 'g', 4);
         QString item = QStringLiteral("mask=") + ml.join(',');
-        if (m.type == 3) {
+        if (m.type == 3 || (m.type == 4 && !m.dabs.isEmpty())) {
             QStringList dl;
             for (const Dab &d : m.dabs)
                 dl << QString::number(d.x, 'f', 4) + ':' + QString::number(d.y, 'f', 4) + ':' + QString::number(d.r, 'f', 4) + ':'
@@ -87,9 +89,14 @@ Adjust Adjust::parse(const QString &s) {
         if (k == QLatin1String("mask")) {
             const QString body = kv.section('=', 1);
             const QStringList f = body.section('|', 0, 0).split(',');
-            if ((f.size() == 10 || f.size() == 15 || f.size() == 16) && a.masks.size() < 16) {
+            if ((f.size() == 10 || f.size() == 15 || f.size() == 16 || f.size() == 19) && a.masks.size() < 16) {
                 Mask m;
-                m.src = f.size() == 16 && f[15].toInt() == 1;   // older masks are in cropped-frame coordinates
+                m.src = f.size() >= 16 && f[15].toInt() == 1;
+                if (f.size() == 19) {
+                    m.smooth = std::clamp(f[16].toDouble(), 0.0, 100.0);
+                    m.sharpen = std::clamp(f[17].toDouble(), 0.0, 100.0);
+                    m.blur = std::clamp(f[18].toDouble(), 0.0, 100.0);
+                }   // older masks are in cropped-frame coordinates
                 m.type = std::clamp(f[0].toInt(), 1, 4);
                 m.a = f[1].toDouble(); m.b = f[2].toDouble(); m.c = f[3].toDouble(); m.d = f[4].toDouble();
                 m.feather = std::clamp(f[5].toDouble(), 0.0, 100.0); m.invert = f[6].toInt() != 0;
@@ -99,7 +106,7 @@ Adjust Adjust::parse(const QString &s) {
                     m.density = std::clamp(f[12].toDouble(), 0.0, 100.0); m.autoMask = f[13].toInt() != 0;
                     m.ai = std::clamp(f[14].toInt(), 0, 5);
                 }
-                if (m.type == 3)
+                if (m.type == 3 || m.type == 4)
                     for (const QString &ds : body.section('|', 1).split('/', Qt::SkipEmptyParts)) {
                         const QStringList d = ds.split(':');
                         if (d.size() == 6 && m.dabs.size() < 20000)
@@ -286,9 +293,10 @@ QImage blurred(const QImage &img, int divisor) {
 
 // Frequency-separation style skin smoothing: removes the mid band
 // (blur(small) - blur(large)) on skin only; pores and fine texture stay.
-void skinSmooth(QImage &img, double k) {
+// coarseFrac: blotch scale as a fraction of the short edge (bigger = stronger evening-out).
+void skinSmooth(QImage &img, double k, const float *map = nullptr, double coarseFrac = 1.0 / 90) {
     const int w = img.width(), h = img.height(), shortEdge = qMin(w, h);
-    const QImage fine = blurred(img, 2), coarse = blurred(img, qMax(3, shortEdge / 90));
+    const QImage fine = blurred(img, qMax(2, shortEdge / 1500)), coarse = blurred(img, qMax(3, int(shortEdge * coarseFrac)));
     uchar *const base = img.bits();
     const qsizetype stride = img.bytesPerLine();
 #pragma omp parallel for schedule(static)
@@ -297,9 +305,11 @@ void skinSmooth(QImage &img, double k) {
         const auto *f = reinterpret_cast<const QRgba64 *>(fine.constScanLine(y));
         const auto *c = reinterpret_cast<const QRgba64 *>(coarse.constScanLine(y));
         for (int x = 0; x < w; ++x) {
+            const double mw = map ? double(map[size_t(y) * size_t(w) + size_t(x)]) : 1.0;
+            if (mw < 1e-4) continue;   // outside the mask: untouched
             const double sk = skinWeight(c[x].red(), c[x].green(), c[x].blue());
             if (sk < 0.02) continue;
-            const double kk = k * sk;
+            const double kk = k * sk * mw;
             row[x] = QRgba64::fromRgba64(to16(row[x].red() - kk * (f[x].red() - c[x].red())),
                                          to16(row[x].green() - kk * (f[x].green() - c[x].green())),
                                          to16(row[x].blue() - kk * (f[x].blue() - c[x].blue())), 65535);
@@ -348,7 +358,32 @@ std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &re
             std::vector<float> ai = g_ai(m.ai, ref, w, h, m.a, m.b);
             if (ai.size() == map.size()) map = std::move(ai);
         }
-    } else {
+        // Feather the model's edge a little (two box passes, radius from the feather setting).
+        const int rad = std::max(0, int(std::lround(std::min(w, h) * m.feather / 100 * 0.01)));
+        if (rad > 0) {
+            std::vector<float> tmp(map.size());
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int y = 0; y < h; ++y) {
+                    double acc = 0; int n = 0;
+                    const float *src = map.data() + size_t(y) * size_t(w);
+                    for (int x = -rad; x < w; ++x) {
+                        if (x + rad < w) { acc += src[x + rad]; ++n; }
+                        if (x - rad - 1 >= 0) { acc -= src[x - rad - 1]; --n; }
+                        if (x >= 0) tmp[size_t(y) * size_t(w) + size_t(x)] = float(acc / std::max(1, n));
+                    }
+                }
+                for (int x = 0; x < w; ++x) {
+                    double acc = 0; int n = 0;
+                    for (int y = -rad; y < h; ++y) {
+                        if (y + rad < h) { acc += tmp[size_t(y + rad) * size_t(w) + size_t(x)]; ++n; }
+                        if (y - rad - 1 >= 0) { acc -= tmp[size_t(y - rad - 1) * size_t(w) + size_t(x)]; --n; }
+                        if (y >= 0) map[size_t(y) * size_t(w) + size_t(x)] = float(acc / std::max(1, n));
+                    }
+                }
+            }
+        }
+    }
+    if (m.type == 3 || (m.type == 4 && !m.dabs.isEmpty())) {   // brush strokes, or refine strokes on an AI mask
         QImage rr;
         if (m.autoMask && !ref.isNull()) rr = ref.scaled(w, h).convertToFormat(QImage::Format_RGBX64);
         const double shortEdge = std::min(w, h);
@@ -656,6 +691,24 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
             }
         }
         if (std::abs(m.clarity) > 1e-6) localContrast(img, m.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true, M);
+        if (m.smooth > 1e-6) skinSmooth(img, std::clamp(m.smooth, 0.0, 100.0) / 100, M, 1.0 / 25);
+        if (m.sharpen > 1e-6) localContrast(img, m.sharpen / 100 * 1.5, qMax(2, shortEdge / 300), false, M);
+        if (m.blur > 1e-6) {   // background blur: blend toward a blurred copy, radius grows with the amount
+            const QImage soft = blurred(img, qMax(2, int(2 + m.blur / 100 * shortEdge / 40)));
+            const double mix = std::min(1.0, m.blur / 25);
+#pragma omp parallel for schedule(static)
+            for (int y = 0; y < height; ++y) {
+                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+                const auto *b = reinterpret_cast<const QRgba64 *>(soft.constScanLine(y));
+                for (int x = 0; x < width; ++x) {
+                    const double t = mix * M[size_t(y) * size_t(width) + size_t(x)];
+                    if (t < 1e-4) continue;
+                    row[x] = QRgba64::fromRgba64(to16(row[x].red() + t * (b[x].red() - row[x].red())),
+                                                 to16(row[x].green() + t * (b[x].green() - row[x].green())),
+                                                 to16(row[x].blue() + t * (b[x].blue() - row[x].blue())), 65535);
+                }
+            }
+        }
     }
     return deep ? img : img.convertToFormat(QImage::Format_RGB32);
 }

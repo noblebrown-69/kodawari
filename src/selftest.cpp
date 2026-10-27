@@ -888,6 +888,82 @@ int runSelfTest(const QString &samplesDir) {
         check(five == 1 && four == 1 && two == 1 && sidecarRated == 3,
               QStringLiteral("ratings saved to catalog (%1/%2/%3) and to .kodawari sidecars (%4)").arg(five).arg(four).arg(two).arg(sidecarRated));
     }
+    {   // person mask + skin smoothing: only inside the mask, texture kept (frequency separation, not a blur)
+        const int W = 600, H = 400;
+        QImage skinImg(W, H, QImage::Format_RGB32);
+        quint32 seed = 7;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return int((seed >> 24) % 21) - 10; };
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const double blotch = 18 * std::sin(x / 3.5) * std::cos(y / 4.0);   // mid-band unevenness
+                const int pore = rnd();                                                // fine texture
+                skinImg.setPixel(x, y, qRgb(std::clamp(int(205 + blotch + pore), 0, 255), std::clamp(int(150 + blotch * .8 + pore), 0, 255),
+                                            std::clamp(int(120 + blotch * .6 + pore), 0, 255)));
+            }
+        // Stand-in for the person model: a soft disc in the middle (the real model needs a download).
+        setAiMaskProvider([](int, const QImage &, int w, int h, double, double) {
+            std::vector<float> disc(size_t(w) * size_t(h));
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const double d = std::hypot((x + .5) / w - .5, (y + .5) / h - .5);
+                    disc[size_t(y) * size_t(w) + size_t(x)] = float(std::clamp((0.25 - d) / 0.03, 0.0, 1.0));
+                }
+            return disc;
+        });
+        Adjust off, on;
+        Adjust::Mask pm; pm.type = 4; pm.ai = 2; pm.exposure = 0; pm.feather = 40;
+        off.masks << pm;
+        pm.smooth = 80;
+        on.masks << pm;
+        QElapsedTimer st; st.start();
+        const QImage a0 = applyAdjust(skinImg, off), a1 = applyAdjust(skinImg, on);
+        const qint64 ms = st.elapsed() / 2;
+        auto lum = [](const QImage &im, int x, int y) { const QRgb c = im.pixel(x, y); return 0.299 * qRed(c) + 0.587 * qGreen(c) + 0.114 * qBlue(c); };
+        auto box = [&](const QImage &im, int x, int y, int rad) {
+            double tot = 0; int n = 0;
+            for (int j = -rad; j <= rad; ++j)
+                for (int i = -rad; i <= rad; ++i) { tot += lum(im, x + i, y + j); ++n; }
+            return tot / n;
+        };
+        int outsideMax = 0; double insideMean = 0, fine0 = 0, fine1 = 0, mid0 = 0, mid1 = 0; int nIn = 0;
+        for (int y = 12; y < H - 12; y += 3)
+            for (int x = 12; x < W - 12; x += 3) {
+                const double d = std::hypot((x + .5) / W - .5, (y + .5) / H - .5);
+                const QRgb p0 = a0.pixel(x, y), p1 = a1.pixel(x, y);
+                const int diff = std::max({std::abs(qRed(p0) - qRed(p1)), std::abs(qGreen(p0) - qGreen(p1)), std::abs(qBlue(p0) - qBlue(p1))});
+                if (d > 0.32) outsideMax = std::max(outsideMax, diff);
+                if (d < 0.18) {
+                    insideMean += diff; ++nIn;
+                    const double b1a = box(a0, x, y, 1), b1b = box(a1, x, y, 1);
+                    fine0 += std::abs(lum(a0, x, y) - b1a); fine1 += std::abs(lum(a1, x, y) - b1b);
+                    mid0 += std::abs(b1a - box(a0, x, y, 10)); mid1 += std::abs(b1b - box(a1, x, y, 10));
+                }
+            }
+        insideMean /= std::max(1, nIn);
+        const double fineKept = fine1 / std::max(1e-9, fine0), midLeft = mid1 / std::max(1e-9, mid0);
+        // Full-size timing: 24 MP with the same mask.
+        QImage big(6000, 4000, QImage::Format_RGB32);
+        big.fill(qRgb(205, 150, 120));
+        QElapsedTimer bt; bt.start();
+        (void)applyAdjust(big, on);
+        const qint64 bigMs = bt.elapsed();
+        aimask::install();
+        if (aimask::available() && aimask::modelPresent(2)) {   // real person model, when already downloaded
+            QElapsedTimer mt; mt.start();
+            const std::vector<float> pmap = aimask::segment(2, big, 1500, 1000);
+            qInfo().noquote() << QStringLiteral("  person model on 24 MP: %1 ms (first run, includes loading)").arg(mt.elapsed());
+            mt.restart();
+            (void)aimask::segment(2, skinImg, 600, 400);
+            qInfo().noquote() << QStringLiteral("  person model on 600x400: %1 ms").arg(mt.elapsed());
+            (void)pmap;
+        }
+        qInfo().noquote() << QStringLiteral("  skin smoothing: inside mean change %1 levels, outside max %2, fine texture kept %3%, blotches left %4%, %5 ms at 600x400, %6 ms at 24 MP")
+                                 .arg(insideMean, 0, 'f', 1).arg(outsideMax).arg(qRound(fineKept * 100)).arg(qRound(midLeft * 100)).arg(ms).arg(bigMs);
+        check(outsideMax <= 1 && insideMean > 1.5, "skin smoothing changes pixels inside the person mask only (outside within 1 level)");
+        check(fineKept > 0.6 && midLeft < 0.75, "skin smoothing keeps pore-scale texture and removes blotches (frequency separation)");
+        Adjust rt = Adjust::parse(on.serialize());
+        check(rt.masks.size() == 1 && rt.masks[0].smooth == 80, "mask skin smoothing survives save and load");
+    }
     {   // zoom: tools stay pinned to the same original-image point at every zoom level
         ImageView zv;
         zv.resize(1000, 700);

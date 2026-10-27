@@ -282,7 +282,7 @@ void ImageView::paintContent() {
         const QRectF fr = fitRect();
         if (!m_overlay.isNull()) {
             QImage tint(m_overlay.size(), QImage::Format_ARGB32_Premultiplied);
-            tint.fill(QColor(255, 40, 120));
+            tint.fill(QColor(255, 30, 30));   // red quick-mask tint
             QPainter tp(&tint);
             tp.setCompositionMode(QPainter::CompositionMode_DestinationIn);
             tp.drawImage(0, 0, m_overlay);

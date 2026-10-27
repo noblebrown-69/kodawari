@@ -35,8 +35,9 @@ struct Adjust {
         double exposure = 0, shadows = 0, clarity = 0;     // EV, -100..100, -100..100
         double warmth = 0, saturation = 0;                 // -100..100
         double density = 100;                              // brush/AI: maximum weight 0..100
+        double smooth = 0, sharpen = 0, blur = 0;          // 0..100: skin smoothing, sharpening, blur inside the mask
         bool autoMask = false;                             // brush: edge-aware (only colours like the dab centre)
-        QVector<Dab> dabs;
+        QVector<Dab> dabs;                                 // brush strokes; on AI masks, refine add/subtract strokes
         int ai = 0;                                        // 1 subject, 2 person, 3 skin, 4 background
         bool src = true;                                   // coordinates relative to the original image
     };

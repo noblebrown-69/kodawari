@@ -97,6 +97,10 @@ public:
     void setHealTool(bool on);
     Adjust::Spot spotTemplate() const;    // size, feather, opacity, clone from the panel
     void addAiMask(int kind);             // 1 subject, 2 person, 3 skin, 4 background
+    // One-click person flow: finds or adds the AI mask (person, skin or background = inverted person)
+    // and sets one effect on it. Returns the mask index (-1 if 16 masks already).
+    int personEffect(int ai, bool invert, double Adjust::Mask::*field, double value);
+    void setDownloadProgress(qint64 got, qint64 total);   // model download bar
 Q_SIGNALS:
     void healToolToggled(bool on);
     void overlayToggled(bool on);
@@ -128,6 +132,8 @@ private:
     QComboBox *m_healMode;
     QSlider *m_brushSize, *m_brushFeather, *m_brushFlow, *m_healSize, *m_healFeather, *m_healOpacity;
     QVector<Row> m_maskRows;
+    class QProgressBar *m_dlBar = nullptr;
+    bool ensurePersonModel();
     int m_maskIndex = -1;
     QComboBox *m_presets;
     QVector<Preset> m_presetList;
