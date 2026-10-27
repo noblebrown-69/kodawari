@@ -69,7 +69,9 @@ darktable read.
 - **Export:** long edge, JPEG quality, output sharpening and a file-name template
   (`{name} {date} {seq} {profile} {rating}`) are editable and remembered per profile.
 - **Memory:** preview and full-resolution caches have byte budgets (192 MB and 256 MB) and full RAW
-  decodes run one at a time.
+  decodes run one at a time. All decodes share a 1.5 GB budget; worker pools are fixed (thumbnails 4,
+  analysis 2, previews 3, export 2), and heal copies only the box around each spot. The self-test opens
+  447 photos and makes 50 heal clicks on a 24 MP image, and fails if peak RSS reaches 2.5 GB.
 
 ![library](docs/screenshots/library.png)
 ![develop](docs/screenshots/develop.png)
@@ -102,6 +104,9 @@ darktable read.
   to pick the source yourself. Heal matches the surrounding colour, Clone copies exactly. Size, feather and opacity;
   click a spot to select it, drag its dashed source circle, Delete spot / Clear spots. Up to 500 spots per photo,
   stored in original-image coordinates, so crop and straighten don't move them.
+- **Zoom while healing or brushing.** Wheel or pinch zooms at the cursor, +/- zoom in steps, Z toggles fit and 1:1.
+  Pan with middle-drag, or hold Space and drag. A navigator shows the visible area. The brush circle stays the
+  same size in image pixels, and a zoomed view renders from the full-resolution decode.
 - **AI masks** (+ AI): Select subject, Select person, Select skin, Select background. Small local U²-Net models run by
   ONNX Runtime on the CPU (about 0.1 s for subject, 0.2 s for person at 320 px); nothing is uploaded. The models are
   fetched on first use into `~/.cache/kodawari/models` (4.6 MB subject, 176 MB person) and checked by SHA-256.
