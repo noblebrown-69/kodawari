@@ -1655,6 +1655,55 @@ int runSelfTest(const QString &samplesDir) {
         check(!lowWarn && highWarn, "0.8.3 skin-hue warning appears above 3 degrees");
     }
 
+    {   // 0.8.4: background lens blur v2
+        Adjust lb;
+        lb.lensBlur = 45; lb.lensFocus = -1; lb.lensFocusX = 0.42; lb.lensFocusY = 0.35; lb.lensBokeh = 60;
+        const Adjust lb2 = Adjust::parse(lb.serialize());
+        check(lb2.lensBlur == 45 && std::abs(lb2.lensFocusX - 0.42) < 1e-3 && std::abs(lb2.lensFocusY - 0.35) < 1e-3 && lb2.lensBokeh == 60,
+              "0.8.4 lens blur settings survive serialize/parse");
+
+        QImage flat(320, 240, QImage::Format_RGB32);
+        flat.fill(qRgb(42, 48, 56));
+        {
+            QPainter pp(&flat);
+            pp.setBrush(QColor(195, 145, 115)); pp.setPen(Qt::NoPen);
+            pp.drawEllipse(110, 40, 100, 160);
+        }
+        Adjust fadj; fadj.lensBlur = 50;
+        const QImage fblur = applyAdjust(flat, fadj, 1);
+        int maxFlatDiff = 0;
+        for (int y = 5; y < 55; ++y)
+            for (int x = 5; x < 55; ++x) {
+                const QRgb p0 = flat.pixel(x, y), p1 = fblur.pixel(x, y);
+                maxFlatDiff = std::max({maxFlatDiff, std::abs(qRed(p0) - qRed(p1)), std::abs(qGreen(p0) - qGreen(p1)), std::abs(qBlue(p0) - qBlue(p1))});
+            }
+        check(maxFlatDiff <= 1, QStringLiteral("0.8.4 flat background stays flat under lens blur (max diff %1)").arg(maxFlatDiff));
+
+        const QImage expEq = renderDeveloped(flat, fadj, flat.size(), 1);
+        int maxPipeDiff = 0;
+        for (int y = 0; y < flat.height(); y += 4)
+            for (int x = 0; x < flat.width(); x += 4) {
+                const QRgb p0 = fblur.pixel(x, y), p1 = expEq.pixel(x, y);
+                maxPipeDiff = std::max({maxPipeDiff, std::abs(qRed(p0) - qRed(p1)), std::abs(qGreen(p0) - qGreen(p1)), std::abs(qBlue(p0) - qBlue(p1))});
+            }
+        check(maxPipeDiff == 0, QStringLiteral("0.8.4 preview and export share one lens-blur pipeline (max diff %1)").arg(maxPipeDiff));
+
+        if (aimask::depthPresent()) {
+            const QString photoC = QDir::homePath() + QStringLiteral("/.cache/kodawari-audit/full/C_orig.jpg");
+            if (QFileInfo::exists(photoC)) {
+                QImageReader rd(photoC); rd.setAutoTransform(true);
+                const QImage cSmall = rd.read().scaled(600, 900, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                const std::vector<float> dm = aimask::depthMap(cSmall, cSmall.width(), cSmall.height());
+                double cSum = 0, bgSum = 0; int cN = 0, bgN = 0;
+                for (int y = int(0.35 * cSmall.height()); y < int(0.75 * cSmall.height()); ++y)
+                    for (int x = int(0.35 * cSmall.width()); x < int(0.65 * cSmall.width()); ++x) { cSum += dm[size_t(y) * cSmall.width() + x]; ++cN; }
+                for (int y = 0; y < int(0.18 * cSmall.height()); ++y)
+                    for (int x = 0; x < int(0.18 * cSmall.width()); ++x) { bgSum += dm[size_t(y) * cSmall.width() + x]; ++bgN; }
+                check(dm.size() == size_t(cSmall.width()) * cSmall.height() && (cSum / cN) > (bgSum / bgN) + 0.1,
+                      QStringLiteral("0.8.4 Depth Anything V2 Small sign convention: near subject (%1) > far sky (%2)").arg(cSum / cN, 0, 'f', 2).arg(bgSum / bgN, 0, 'f', 2));
+            }
+        }
+    }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;

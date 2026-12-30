@@ -132,3 +132,7 @@ The LUT Amount slider blends an imported .cube look back toward the ungraded pho
 ### Known skin limitations
 At the default settings, six of the seven Dec 24 body regions retain a mid band of **0.78–0.86** (the overhead glutes retain 0.965), against the target of about **0.55**. Fine detail stays above 0.85 on body defaults. Cellulite is on target on pure skin regions: **0.46** on the décolletage and **0.56** on the belly side at default (target about 0.50), and 0.28 and 0.40 at Heavy. Regions near boundaries between skin and other surfaces retain more cellulite-band texture. Median freckle survival on the décolletage is **92%** at default and 89% at Heavy.
 
+## Revision 6 (0.8.4)
+- **Matting**: MODNet photographic portrait matting (onnx-community/modnet-webnn, Apache-2.0, 25 MB) + trimap-band 3-channel RGB guided-filter refinement (guidedRefineTrimap).
+- **Depth**: Depth Anything V2 Small ONNX (onnx-community/depth-anything-v2-small, Apache-2.0, 95 MB). Sign convention verified on C_orig.jpg: higher = closer (disparity), normalized to 1 = near, 0 = far.
+- **Lens blur v2**: push-pull background fill under the dilated subject mask, per-pixel CoC anchored at median subject depth (or click-to-focus), 49-tap Vogel disk gather in linear RGB with specular highlight boost (> 0.88), foreground-decontaminated soft-alpha composite. Preview and export share applyLensBlur.

@@ -186,6 +186,9 @@ private:
     class QCheckBox *m_bw = nullptr;
     QPushButton *m_tat = nullptr;
     QPushButton *m_wbPick = nullptr;
+    QSlider *m_lensBlur = nullptr, *m_lensBokeh = nullptr;
+    QLabel *m_lensBlurVal = nullptr, *m_lensBokehVal = nullptr, *m_lensFocusInfo = nullptr;
+    QPushButton *m_lensFocusPick = nullptr, *m_lensFocusAuto = nullptr;
     QVector<Preset> m_presetList;
     bool m_quiet = false;
     HistogramWidget *m_hist = nullptr;

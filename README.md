@@ -7,6 +7,12 @@ darktable read.
 
 ![grid](docs/screenshots/grid.png)
 
+## 0.8.4: background blur v2
+- **Portrait matting.** Replaces 320 px U2-Net upscale with **MODNet** (modnet_photographic_portrait_matting.onnx, Apache-2.0, 25 MB) plus trimap-band 3-channel RGB guided-filter refinement for hair strands and lace.
+- **Depth-aware lens blur.** Uses **Depth Anything V2 Small** (depth_anything_v2_small.onnx, Apache-2.0, 95 MB; normalized 1 = near, 0 = far) with focus anchored at median subject depth (or click-to-focus on the photo).
+- **No-halo push-pull fill + disk bokeh.** Fills the background behind the dilated subject mask before blurring so subject colours never bleed into the halo; gathers with a 49-tap Vogel disk kernel in linear RGB with specular bokeh boost (> 0.88), composited with foreground colour decontamination. Preview and export share one exact pipeline.
+- **Gates & timings.** Halo width 0-1 px at 100% across backlit hair (C), Dec 24 lace (d1, d3), and rim-lit Oct 24 thighs (o390, o420) against the <= 3 px target; flat backgrounds stay pixel-exact flat; 24 MP full-res renders in ~1.36 s (1400 px preview ~445 ms cold on CPU).
+
 ## 0.8.3: portable models, skin and LUTs
 - **Portable AI models.** Put the seven ONNX models in a `models/` folder beside the AppImage (for example `dist/models/`). They travel with the AppImage in Dropbox, so nothing has to be downloaded on a fresh machine. The app names any missing model and where to put it. The Qt OpenSSL TLS backend is included in the AppImage.
 - **Skin smoothing.** Four bands with per-pixel protection of fine detail. Heavy is stronger than the default instead of being clamped to it. Hard-sun skin with cool sky fill is now detected, and freckles detected on the original are blended back after smoothing.

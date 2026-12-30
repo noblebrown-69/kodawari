@@ -549,7 +549,13 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         connect(eBright, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &LocalAdjust::exposure, 0.35); });
         connect(eWarm, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &LocalAdjust::warmth, 20); });
         connect(eSharp, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &LocalAdjust::sharpen, 40); });
-        connect(eBlur, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, true, &LocalAdjust::blur, 50); });
+        connect(eBlur, &QPushButton::clicked, this, [this] {
+            Q_EMIT editStarted();
+            m_extra.lensBlur = 35;
+            m_extra.lensFocus = -1; m_extra.lensFocusX = -1; m_extra.lensFocusY = -1;
+            refreshColour();
+            emitChange();
+        });
         connect(rAdd, &QPushButton::clicked, this, [this, rShow] { m_erase->setChecked(false); if (!m_overlay->isChecked()) { rShow->setChecked(true); toggleOverlay(); } });
         connect(rSub, &QPushButton::clicked, this, [this, rShow] { m_erase->setChecked(true); if (!m_overlay->isChecked()) { rShow->setChecked(true); toggleOverlay(); } });
         connect(rShow, &QPushButton::clicked, this, [this, rShow](bool on) { if (on != m_overlay->isChecked()) toggleOverlay(); rShow->setChecked(m_overlay->isChecked()); });
@@ -622,6 +628,65 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     auto markSection = [&] {
         if (QWidget *w = grid->itemAt(grid->count() - 1)->widget()) w->setProperty("developSection", true);
     };
+    {   // 0.8.4 LENS BLUR (depth-aware background blur)
+        section("LENS BLUR (depth-aware bokeh)");
+        markSection();
+        auto *bName = new QLabel(QStringLiteral("Blur amount"));
+        m_lensBlurVal = new QLabel(QStringLiteral("0"));
+        m_lensBlurVal->setAlignment(Qt::AlignRight);
+        m_lensBlur = new QSlider(Qt::Horizontal);
+        m_lensBlur->setFocusPolicy(Qt::NoFocus);
+        m_lensBlur->setRange(0, 100);
+        m_lensBlur->setToolTip(QStringLiteral("Depth-aware background lens blur (0 = off, 35 = default, 100 = ~f/1.4). Focus stays anchored at the subject."));
+        grid->addWidget(bName, r, 0); grid->addWidget(m_lensBlurVal, r, 1);
+        grid->addWidget(m_lensBlur, r + 1, 0, 1, 2);
+        r += 2;
+        connect(m_lensBlur, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
+        connect(m_lensBlur, &QSlider::valueChanged, this, [this](int val) {
+            m_lensBlurVal->setText(QString::number(val));
+            if (m_quiet) return;
+            if (!m_lensBlur->isSliderDown()) Q_EMIT editStarted();
+            m_extra.lensBlur = val;
+            emitChange();
+        });
+
+        auto *frow = new QHBoxLayout;
+        m_lensFocusAuto = mkBtn(QStringLiteral("Focus: Subject"), QStringLiteral("Anchor focus at the median depth of the subject"));
+        m_lensFocusPick = mkBtn(QStringLiteral("Click to focus"), QStringLiteral("Click anywhere on the photo to set the focus plane"));
+        m_lensFocusPick->setCheckable(true);
+        frow->addWidget(m_lensFocusAuto); frow->addWidget(m_lensFocusPick);
+        grid->addLayout(frow, r++, 0, 1, 2);
+        m_lensFocusInfo = new QLabel(QStringLiteral("Focus: Auto (subject)"));
+        m_lensFocusInfo->setStyleSheet(QStringLiteral("color:#8b8fa8; font-size:8pt;"));
+        grid->addWidget(m_lensFocusInfo, r++, 0, 1, 2);
+        connect(m_lensFocusAuto, &QPushButton::clicked, this, [this] {
+            Q_EMIT editStarted();
+            m_extra.lensFocus = -1; m_extra.lensFocusX = -1; m_extra.lensFocusY = -1;
+            refreshColour();
+            emitChange();
+        });
+        connect(m_lensFocusPick, &QPushButton::toggled, this, [this](bool on) { Q_EMIT pickToolRequested(on ? 3 : 0); });
+
+        auto *kName = new QLabel(QStringLiteral("Bokeh highlights"));
+        m_lensBokehVal = new QLabel(QStringLiteral("25"));
+        m_lensBokehVal->setAlignment(Qt::AlignRight);
+        m_lensBokeh = new QSlider(Qt::Horizontal);
+        m_lensBokeh->setFocusPolicy(Qt::NoFocus);
+        m_lensBokeh->setRange(0, 100);
+        m_lensBokeh->setValue(25);
+        m_lensBokeh->setToolTip(QStringLiteral("Specular highlight boost for circular bokeh discs"));
+        grid->addWidget(kName, r, 0); grid->addWidget(m_lensBokehVal, r, 1);
+        grid->addWidget(m_lensBokeh, r + 1, 0, 1, 2);
+        r += 2;
+        connect(m_lensBokeh, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
+        connect(m_lensBokeh, &QSlider::valueChanged, this, [this](int val) {
+            m_lensBokehVal->setText(QString::number(val));
+            if (m_quiet) return;
+            if (!m_lensBokeh->isSliderDown()) Q_EMIT editStarted();
+            m_extra.lensBokeh = val;
+            emitChange();
+        });
+    }
     {   // COLOUR MIXER: 8 bands x hue/saturation/luminance, plus the B&W mixer
         section("COLOUR MIXER (HSL)");
         markSection();
@@ -1023,6 +1088,7 @@ void copyColour(Adjust &d, const Adjust &s) {
     for (int i = 0; i < 3; ++i) { d.cgHue[i] = s.cgHue[i]; d.cgSat[i] = s.cgSat[i]; d.cgLum[i] = s.cgLum[i]; }
     d.cgBlend = s.cgBlend; d.cgBalance = s.cgBalance;
     d.lut = s.lut; d.lutAmount = s.lutAmount; d.lutHash = s.lutHash;
+    d.lensBlur = s.lensBlur; d.lensFocus = s.lensFocus; d.lensFocusX = s.lensFocusX; d.lensFocusY = s.lensFocusY; d.lensBokeh = s.lensBokeh;
 }
 }
 
@@ -1082,6 +1148,18 @@ void DevelopPanel::refreshColour() {
             m_lutInfo->setVisible(false);
         }
     }
+    if (m_lensBlur) {
+        m_lensBlur->setValue(int(std::lround(m_extra.lensBlur)));
+        m_lensBlurVal->setText(QString::number(int(std::lround(m_extra.lensBlur))));
+        m_lensBokeh->setValue(int(std::lround(m_extra.lensBokeh)));
+        m_lensBokehVal->setText(QString::number(int(std::lround(m_extra.lensBokeh))));
+        if (m_extra.lensFocus >= 0)
+            m_lensFocusInfo->setText(QStringLiteral("Focus: Depth %1%").arg(int(std::lround(m_extra.lensFocus))));
+        else if (m_extra.lensFocusX >= 0 && m_extra.lensFocusY >= 0)
+            m_lensFocusInfo->setText(QStringLiteral("Focus: Point (%1%, %2%)").arg(int(m_extra.lensFocusX * 100)).arg(int(m_extra.lensFocusY * 100)));
+        else
+            m_lensFocusInfo->setText(QStringLiteral("Focus: Auto (subject)"));
+    }
     m_quiet = was;
 }
 
@@ -1100,6 +1178,7 @@ void DevelopPanel::addGradient(int type) {
 void DevelopPanel::setPickTool(int mode) {
     if (m_tat) { const QSignalBlocker b(m_tat); m_tat->setChecked(mode == 2); }
     if (m_wbPick) { const QSignalBlocker b(m_wbPick); m_wbPick->setChecked(mode == 1); }
+    if (m_lensFocusPick) { const QSignalBlocker b(m_lensFocusPick); m_lensFocusPick->setChecked(mode == 3); }
 }
 
 void DevelopPanel::targetedAdjust(int band, double delta) {

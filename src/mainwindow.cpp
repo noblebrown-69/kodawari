@@ -1479,6 +1479,16 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
                         statusBar()->showMessage(QStringLiteral("White balance set from the picked spot"), 2500);
                         setPickMode(0);
                         m_pickSwallowRelease = true;
+                    } else if (m_pickMode == 3) {
+                        editDevelop([&](Adjust &a) {
+                            a.lensFocus = -1;
+                            a.lensFocusX = std::clamp(n.x(), 0.0, 1.0);
+                            a.lensFocusY = std::clamp(n.y(), 0.0, 1.0);
+                            if (a.lensBlur <= 1e-3) a.lensBlur = 35;
+                        }, true);
+                        statusBar()->showMessage(QStringLiteral("Lens blur focus set at (%1%, %2%)").arg(int(n.x() * 100)).arg(int(n.y() * 100)), 2500);
+                        setPickMode(0);
+                        m_pickSwallowRelease = true;
                     } else {
                         const double mx = std::max({sr, sg, sb}), mn = std::min({sr, sg, sb}), d = mx - mn;
                         double hue = 0;

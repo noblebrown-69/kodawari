@@ -1226,8 +1226,8 @@ void applyLensBlur(QImage &img, const Adjust &a) {
 
     // Dilate subject mask before push-pull fill so subject colour never enters the background layer.
     std::vector<float> hole0(bN), hole;
-    for (size_t i = 0; i < bN; ++i) hole0[i] = bAlpha[i] > 0.05f ? 1.f : 0.f;
-    const int rDil = std::max(3, std::min(bw, bh) / 140);
+    for (size_t i = 0; i < bN; ++i) hole0[i] = bAlpha[i] > 0.02f ? 1.f : 0.f;
+    const int rDil = std::max(4, std::min(bw, bh) / 110);
     dilateMax(hole0, hole, bw, bh, rDil);
     std::vector<float> bgValid(bN);
     for (size_t i = 0; i < bN; ++i) bgValid[i] = 1.f - hole[i];
@@ -1282,8 +1282,8 @@ void applyLensBlur(QImage &img, const Adjust &a) {
                 const float r = bgFill[3 * si + 0], g = bgFill[3 * si + 1], b = bgFill[3 * si + 2];
                 const float mx = std::max({r, g, b});
                 float wt = 1.f;
-                if (bokehGain > 1e-4f && mx > 0.65f) {
-                    const float ht = std::clamp((mx - 0.65f) / 0.35f, 0.f, 1.f);
+                if (bokehGain > 1e-4f && mx > 0.88f) {
+                    const float ht = std::clamp((mx - 0.88f) / 0.12f, 0.f, 1.f);
                     wt += bokehGain * ht * ht * (3.f - 2.f * ht);
                 }
                 sr += r * wt; sg += g * wt; sb += b * wt; sw += wt;
