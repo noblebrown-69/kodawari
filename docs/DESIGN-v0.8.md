@@ -94,3 +94,6 @@ Review: render sheets never leave Aegis. Russell reviews from written measuremen
 | BiSeNet face parsing | face protection | MIT | CelebAMask-HQ: non-commercial | allowed for now |
 | MODNet | matting | Apache-2.0 | check weights | 0.8.4 |
 | Depth Anything V2 Small | depth | Apache-2.0 | Apache-2.0 (Small only) | 0.8.4 |
+
+## Revision 3
+- Colour grading inside masks is deferred to 0.8.3; 0.8.1 provides colour grading globally only.

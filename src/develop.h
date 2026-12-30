@@ -11,17 +11,31 @@
 // Slider ranges follow Lightroom: exposure in EV (-5..5), the rest -100..100.
 // The skin sliders act only on skin hues (orange, ~25 deg), the way Lightroom's
 // HSL Orange is used for swim and boudoir work; vibrance spares skin too.
-struct Adjust {
+// Every adjustment slider, stored once: the global edit and each mask both hold one of these.
+struct LocalAdjust {
     double exposure = 0, contrast = 0, highlights = 0, shadows = 0;
     double warmth = 0, tint = 0, saturation = 0, vibrance = 0;
     double skinSat = 0, skinLum = 0;
     double clarity = 0, texture = 0;                       // -100..100 local contrast
+    double smooth = 0;                                     // skin smoothing 0..100 (mid-frequency, skin hues only)
+    double sharpen = 0, blur = 0;                          // 0..100: sharpening, blur
+    double whites = 0, blacks = 0;                         // -100..100, the ends of the tone range
+    double dehaze = 0;                                     // -100..100 (dark-channel-lite)
+    double hslHue[8] = {}, hslSat[8] = {}, hslLum[8] = {}; // Red Orange Yellow Green Aqua Blue Purple Magenta, -100..100
+
+    QStringList write(bool legacyMaskSlots = false) const; // key=value for non-default values
+    bool read(const QString &key, const QString &value);   // true if key belongs to LocalAdjust
+    void scale(double k, double smoothMax = 100);          // preset Amount
+    bool hasTone() const;
+};
+
+struct Adjust {
+    LocalAdjust local;
     double curve[5] = {0, 0, 0, 0, 0};                     // tone curve: output offsets (-50..50) at 0,25,50,75,100%
     double angle = 0;                                      // straighten, degrees (auto-crops)
     double cropL = 0, cropT = 0, cropR = 0, cropB = 0;     // crop, percent per side (0..45)
     double grain = 0, vignette = 0;                        // film grain 0..100; vignette -100..100 (+ darkens edges)
     double splitSh = 0, splitHi = 0;                       // split toning -100..100: + warm/orange, - cool/teal (shadows, highlights)
-    double smooth = 0;                                     // skin smoothing 0..100 (mid-frequency, skin hues only)
     struct CurvePt { double x, y; };                       // 0..1
     QVector<CurvePt> points;                               // point curve (2..8 points, ends included); empty = off
     // Local adjustment. Coordinates are 0..1 of the original image (src = true, 0.6+), or of the
@@ -30,21 +44,16 @@ struct Adjust {
     // Brush: dabs in paint order (erase dabs remove weight); weight capped by density.
     struct Dab { double x, y, r, flow, feather; bool erase; };   // r: fraction of the short edge; flow, feather 0..100
     struct Mask {
+        LocalAdjust local;
         int type = 1;                                      // 1 radial, 2 linear, 3 brush, 4 AI (kind in `ai`)
         double a = .5, b = .5, c = .25, d = .3;
         double feather = 50;                               // radial only, 0..100
         bool invert = false;                               // affect the outside / everything not painted
-        double exposure = 0, shadows = 0, clarity = 0;     // EV, -100..100, -100..100
-        double warmth = 0, saturation = 0;                 // -100..100
         double density = 100;                              // brush/AI: maximum weight 0..100
-        double smooth = 0, sharpen = 0, blur = 0;          // 0..100: skin smoothing, sharpening, blur inside the mask
         bool autoMask = false;                             // brush: edge-aware (only colours like the dab centre)
         QVector<Dab> dabs;                                 // brush strokes; on AI masks, refine add/subtract strokes
         int ai = 0;                                        // 1 subject, 2 person, 3 skin, 4 background
         bool src = true;                                   // coordinates relative to the original image
-        // 0.8.1: the rest of the develop sliders, inside the mask (0 = no change).
-        double contrast = 0, highlights = 0, whites = 0, blacks = 0, tint = 0, vibrance = 0, texture = 0, dehaze = 0;
-        double hslHue[8] = {}, hslSat[8] = {}, hslLum[8] = {};
     };
     QVector<Mask> masks;
     // Spot heal / clone, in 0..1 coordinates of the original (unstraightened, uncropped) image.
@@ -66,9 +75,6 @@ struct Adjust {
     quint32 seed = 0;          // grain seed, set per photo by the renderer (not stored)
 
     // 0.8.1 colour. Defaults leave 0.8.0 results unchanged.
-    double whites = 0, blacks = 0;          // -100..100, the ends of the tone range
-    double dehaze = 0;                     // -100..100 (dark-channel-lite)
-    double hslHue[8] = {}, hslSat[8] = {}, hslLum[8] = {};   // Red Orange Yellow Green Aqua Blue Purple Magenta, -100..100
     bool bw = false;                       // black and white, using the B&W mixer
     double bwMix[8] = {};                  // B&W mixer, -100..100 per colour
     double cgHue[3] = {}, cgSat[3] = {};   // colour grading wheels: shadows, midtones, highlights (hue 0..360, sat 0..100)

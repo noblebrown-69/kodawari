@@ -264,18 +264,18 @@ namespace {
 struct SliderDef { const char *section; const char *label; double &(*ref)(Adjust &); double scale; int lo, hi; };
 #define KREF(expr) [](Adjust &a) -> double & { return a.expr; }
 const SliderDef kSliders[] = {
-    {"LIGHT", "Exposure", KREF(exposure), 100, -500, 500}, {nullptr, "Contrast", KREF(contrast), 1, -100, 100},
-    {nullptr, "Highlights", KREF(highlights), 1, -100, 100}, {nullptr, "Shadows", KREF(shadows), 1, -100, 100},
-    {nullptr, "Whites level", KREF(whites), 1, -100, 100}, {nullptr, "Blacks level", KREF(blacks), 1, -100, 100},
+    {"LIGHT", "Exposure", KREF(local.exposure), 100, -500, 500}, {nullptr, "Contrast", KREF(local.contrast), 1, -100, 100},
+    {nullptr, "Highlights", KREF(local.highlights), 1, -100, 100}, {nullptr, "Shadows", KREF(local.shadows), 1, -100, 100},
+    {nullptr, "Whites level", KREF(local.whites), 1, -100, 100}, {nullptr, "Blacks level", KREF(local.blacks), 1, -100, 100},
     {"TONE CURVE", "Blacks", KREF(curve[0]), 1, -50, 50}, {nullptr, "Darks", KREF(curve[1]), 1, -50, 50},
     {nullptr, "Mids", KREF(curve[2]), 1, -50, 50}, {nullptr, "Lights", KREF(curve[3]), 1, -50, 50},
     {nullptr, "Whites", KREF(curve[4]), 1, -50, 50},
-    {"COLOUR", "Warmth", KREF(warmth), 1, -100, 100}, {nullptr, "Tint", KREF(tint), 1, -100, 100},
-    {nullptr, "Vibrance", KREF(vibrance), 1, -100, 100}, {nullptr, "Saturation", KREF(saturation), 1, -100, 100},
-    {nullptr, "Skin saturation", KREF(skinSat), 1, -100, 100}, {nullptr, "Skin brightness", KREF(skinLum), 1, -100, 100},
-    {"PRESENCE", "Clarity", KREF(clarity), 1, -100, 100}, {nullptr, "Texture", KREF(texture), 1, -100, 100},
-    {nullptr, "Dehaze", KREF(dehaze), 1, -100, 100},
-    {nullptr, "Skin smoothing", KREF(smooth), 1, 0, 100},
+    {"COLOUR", "Warmth", KREF(local.warmth), 1, -100, 100}, {nullptr, "Tint", KREF(local.tint), 1, -100, 100},
+    {nullptr, "Vibrance", KREF(local.vibrance), 1, -100, 100}, {nullptr, "Saturation", KREF(local.saturation), 1, -100, 100},
+    {nullptr, "Skin saturation", KREF(local.skinSat), 1, -100, 100}, {nullptr, "Skin brightness", KREF(local.skinLum), 1, -100, 100},
+    {"PRESENCE", "Clarity", KREF(local.clarity), 1, -100, 100}, {nullptr, "Texture", KREF(local.texture), 1, -100, 100},
+    {nullptr, "Dehaze", KREF(local.dehaze), 1, -100, 100},
+    {nullptr, "Skin smoothing", KREF(local.smooth), 1, 0, 100},
     {"EFFECTS · VIGNETTE", "Vignette", KREF(vignette), 1, -100, 100},
     {nullptr, "Midpoint", KREF(vigMid), 1, 0, 100}, {nullptr, "Roundness", KREF(vigRound), 1, -100, 100},
     {nullptr, "Feather", KREF(vigFeather), 1, 0, 100}, {nullptr, "Highlight priority", KREF(vigHilite), 1, 0, 100},
@@ -382,7 +382,6 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     tools->addWidget(m_aspectBox, 0, 1);
     m_wbPick = mkBtn(QStringLiteral("WB picker"), QStringLiteral("White-balance eyedropper: click a neutral spot (grey card or white) on the photo"));
     m_wbPick->setCheckable(true);
-    tools->addWidget(m_wbPick, 2, 0, 1, 2);
     connect(m_wbPick, &QPushButton::toggled, this, [this](bool on) { Q_EMIT pickToolRequested(on ? 1 : 0); });
     tools->addWidget(awb, 1, 0);
     tools->addWidget(atone, 1, 1);
@@ -406,6 +405,8 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
                 ++k;
             }
             for (int c = 0; c < 3; ++c) cr->setColumnStretch(c, 1);
+            m_wbPick->setObjectName(QStringLiteral("wbPicker"));
+            cr->addWidget(m_wbPick, 1, 2);   // the free cell beside Flip H and Flip V
         }
         v->addLayout(cr);
         connect(rl, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(0); });
@@ -480,11 +481,11 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         connect(person, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, nullptr, 0); });
         connect(skin, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(3, false, nullptr, 0); });
         connect(bg, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, true, nullptr, 0); });
-        connect(eSmooth, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(3, false, &Adjust::Mask::smooth, 60); });
-        connect(eBright, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &Adjust::Mask::exposure, 0.35); });
-        connect(eWarm, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &Adjust::Mask::warmth, 20); });
-        connect(eSharp, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &Adjust::Mask::sharpen, 40); });
-        connect(eBlur, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, true, &Adjust::Mask::blur, 50); });
+        connect(eSmooth, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(3, false, &LocalAdjust::smooth, 60); });
+        connect(eBright, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &LocalAdjust::exposure, 0.35); });
+        connect(eWarm, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &LocalAdjust::warmth, 20); });
+        connect(eSharp, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, false, &LocalAdjust::sharpen, 40); });
+        connect(eBlur, &QPushButton::clicked, this, [this] { if (ensurePersonModel()) personEffect(2, true, &LocalAdjust::blur, 50); });
         connect(rAdd, &QPushButton::clicked, this, [this, rShow] { m_erase->setChecked(false); if (!m_overlay->isChecked()) { rShow->setChecked(true); toggleOverlay(); } });
         connect(rSub, &QPushButton::clicked, this, [this, rShow] { m_erase->setChecked(true); if (!m_overlay->isChecked()) { rShow->setChecked(true); toggleOverlay(); } });
         connect(rShow, &QPushButton::clicked, this, [this, rShow](bool on) { if (on != m_overlay->isChecked()) toggleOverlay(); rShow->setChecked(m_overlay->isChecked()); });
@@ -584,7 +585,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
                 if (!m_hsl[k]->isSliderDown()) Q_EMIT editStarted();
                 const int b = m_hslBand->currentIndex();
                 if (m_bw->isChecked()) { if (k == 2) m_extra.bwMix[b] = v; }
-                else (k == 0 ? m_extra.hslHue : k == 1 ? m_extra.hslSat : m_extra.hslLum)[b] = v;
+                else (k == 0 ? m_extra.local.hslHue : k == 1 ? m_extra.local.hslSat : m_extra.local.hslLum)[b] = v;
                 emitChange();
             });
         connect(m_bw, &QCheckBox::toggled, this, [this](bool on) {
@@ -634,7 +635,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
                 if (m_quiet || m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size()) return;
                 if (!m_maskHsl[k]->isSliderDown()) Q_EMIT editStarted();
                 Adjust::Mask &m = m_extra.masks[m_maskIndex];
-                (k == 0 ? m.hslHue : k == 1 ? m.hslSat : m.hslLum)[m_maskBand->currentIndex()] = v;
+                (k == 0 ? m.local.hslHue : k == 1 ? m.local.hslSat : m.local.hslLum)[m_maskBand->currentIndex()] = v;
                 emitChange();
             });
     }
@@ -667,7 +668,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         Adjust::Mask m;
         m.type = type;
         if (type == 2) { m.a = .5; m.b = 0; m.c = .5; m.d = .45; }
-        m.exposure = type == 2 ? -0.5 : 0.3;
+        m.local.exposure = type == 2 ? -0.5 : 0.3;
         if (type == 3) m.autoMask = m_autoMask->isChecked();
         m_extra.masks << m;
         selectMask(int(m_extra.masks.size()) - 1);
@@ -683,17 +684,17 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         selectMask(-1);
         emitChange();
     });
-    struct MaskDef { const char *label; double Adjust::Mask::*member; double scale; int lo, hi; };
-    static const MaskDef kMaskDefs[] = {{"Mask exposure", &Adjust::Mask::exposure, 100, -300, 300},
-        {"Mask shadows", &Adjust::Mask::shadows, 1, -100, 100}, {"Mask clarity", &Adjust::Mask::clarity, 1, -100, 100},
-        {"Mask warmth", &Adjust::Mask::warmth, 1, -100, 100}, {"Mask saturation", &Adjust::Mask::saturation, 1, -100, 100},
-        {"Mask skin smoothing", &Adjust::Mask::smooth, 1, 0, 100}, {"Mask sharpen", &Adjust::Mask::sharpen, 1, 0, 100},
-        {"Mask blur", &Adjust::Mask::blur, 1, 0, 100},
-        {"Density (brush/AI)", &Adjust::Mask::density, 1, 0, 100}, {"Feather (edge softness)", &Adjust::Mask::feather, 1, 0, 100},
-        {"Mask contrast", &Adjust::Mask::contrast, 1, -100, 100}, {"Mask highlights", &Adjust::Mask::highlights, 1, -100, 100},
-        {"Mask whites", &Adjust::Mask::whites, 1, -100, 100}, {"Mask blacks", &Adjust::Mask::blacks, 1, -100, 100},
-        {"Mask tint", &Adjust::Mask::tint, 1, -100, 100}, {"Mask vibrance", &Adjust::Mask::vibrance, 1, -100, 100},
-        {"Mask texture", &Adjust::Mask::texture, 1, -100, 100}, {"Mask dehaze", &Adjust::Mask::dehaze, 1, -100, 100}};
+    struct MaskDef { const char *label; double LocalAdjust::*member; double scale; int lo, hi; double Adjust::Mask::*extra = nullptr; };
+    static const MaskDef kMaskDefs[] = {{"Mask exposure", &LocalAdjust::exposure, 100, -300, 300},
+        {"Mask shadows", &LocalAdjust::shadows, 1, -100, 100}, {"Mask clarity", &LocalAdjust::clarity, 1, -100, 100},
+        {"Mask warmth", &LocalAdjust::warmth, 1, -100, 100}, {"Mask saturation", &LocalAdjust::saturation, 1, -100, 100},
+        {"Mask skin smoothing", &LocalAdjust::smooth, 1, 0, 100}, {"Mask sharpen", &LocalAdjust::sharpen, 1, 0, 100},
+        {"Mask blur", &LocalAdjust::blur, 1, 0, 100},
+        {"Density (brush/AI)", nullptr, 1, 0, 100, &Adjust::Mask::density}, {"Feather (edge softness)", nullptr, 1, 0, 100, &Adjust::Mask::feather},
+        {"Mask contrast", &LocalAdjust::contrast, 1, -100, 100}, {"Mask highlights", &LocalAdjust::highlights, 1, -100, 100},
+        {"Mask whites", &LocalAdjust::whites, 1, -100, 100}, {"Mask blacks", &LocalAdjust::blacks, 1, -100, 100},
+        {"Mask tint", &LocalAdjust::tint, 1, -100, 100}, {"Mask vibrance", &LocalAdjust::vibrance, 1, -100, 100},
+        {"Mask texture", &LocalAdjust::texture, 1, -100, 100}, {"Mask dehaze", &LocalAdjust::dehaze, 1, -100, 100}};
     for (const MaskDef &d : kMaskDefs) {
         auto *name = new QLabel(QString::fromUtf8(d.label));
         auto *val = new QLabel(QStringLiteral("0"));
@@ -706,14 +707,15 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         grid->addWidget(sl, r + 1, 0, 1, 2);
         r += 2;
         m_maskRows.push_back({sl, val, d.scale});
-        double Adjust::Mask::*mem = d.member;
+        double LocalAdjust::*mem = d.member;
+        double Adjust::Mask::*extra = d.extra;
         const double sc = d.scale;
         connect(sl, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
-        connect(sl, &QSlider::valueChanged, this, [this, sl, val, mem, sc](int value) {
+        connect(sl, &QSlider::valueChanged, this, [this, sl, val, mem, extra, sc](int value) {
             val->setText(sc > 1 ? QString::number(value / sc, 'f', 2) : QString::number(value));
             if (m_quiet || m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size()) return;
             if (!sl->isSliderDown()) Q_EMIT editStarted();
-            m_extra.masks[m_maskIndex].*mem = value / sc;
+            (mem ? m_extra.masks[m_maskIndex].local.*mem : m_extra.masks[m_maskIndex].*extra) = value / sc;
             emitChange();
         });
     }
@@ -912,7 +914,7 @@ void DevelopPanel::setCropTool(bool on) { m_cropBtn->setChecked(on); }
 
 namespace {
 void copyColour(Adjust &d, const Adjust &s) {
-    for (int i = 0; i < 8; ++i) { d.hslHue[i] = s.hslHue[i]; d.hslSat[i] = s.hslSat[i]; d.hslLum[i] = s.hslLum[i]; d.bwMix[i] = s.bwMix[i]; }
+    for (int i = 0; i < 8; ++i) { d.local.hslHue[i] = s.local.hslHue[i]; d.local.hslSat[i] = s.local.hslSat[i]; d.local.hslLum[i] = s.local.hslLum[i]; d.bwMix[i] = s.bwMix[i]; }
     d.bw = s.bw;
     for (int i = 0; i < 3; ++i) { d.cgHue[i] = s.cgHue[i]; d.cgSat[i] = s.cgSat[i]; d.cgLum[i] = s.cgLum[i]; }
     d.cgBlend = s.cgBlend; d.cgBalance = s.cgBalance;
@@ -931,9 +933,9 @@ void DevelopPanel::refreshColour() {
         m_hsl[2]->setValue(int(std::lround(m_extra.bwMix[b])));
     } else {
         m_hsl[0]->setEnabled(true); m_hsl[1]->setEnabled(true);
-        m_hsl[0]->setValue(int(std::lround(m_extra.hslHue[b])));
-        m_hsl[1]->setValue(int(std::lround(m_extra.hslSat[b])));
-        m_hsl[2]->setValue(int(std::lround(m_extra.hslLum[b])));
+        m_hsl[0]->setValue(int(std::lround(m_extra.local.hslHue[b])));
+        m_hsl[1]->setValue(int(std::lround(m_extra.local.hslSat[b])));
+        m_hsl[2]->setValue(int(std::lround(m_extra.local.hslLum[b])));
     }
     const int g = m_cgRange->currentIndex();
     m_cg[0]->setValue(int(std::lround(m_extra.cgHue[g])));
@@ -950,7 +952,7 @@ void DevelopPanel::addGradient(int type) {
     Adjust::Mask m;
     m.type = type;
     if (type == 2) { m.a = .5; m.b = 0; m.c = .5; m.d = .45; }
-    m.exposure = type == 2 ? -0.5 : 0.3;
+    m.local.exposure = type == 2 ? -0.5 : 0.3;
     m_extra.masks << m;
     selectMask(int(m_extra.masks.size()) - 1);
     emitChange();
@@ -964,7 +966,7 @@ void DevelopPanel::setPickTool(int mode) {
 void DevelopPanel::targetedAdjust(int band, double delta) {
     if (band < 0 || band > 7) return;
     if (m_extra.bw) m_extra.bwMix[band] = std::clamp(m_extra.bwMix[band] + delta, -100.0, 100.0);
-    else m_extra.hslLum[band] = std::clamp(m_extra.hslLum[band] + delta, -100.0, 100.0);
+    else m_extra.local.hslLum[band] = std::clamp(m_extra.local.hslLum[band] + delta, -100.0, 100.0);
     { const QSignalBlocker b(m_hslBand); m_hslBand->setCurrentIndex(band); }
     refreshColour();
     emitChange();
@@ -995,8 +997,8 @@ void DevelopPanel::refreshMasks() {
     m_maskBox->setCurrentIndex(m_maskIndex + 1);
     const bool on = m_maskIndex >= 0;
     const Adjust::Mask m = on ? m_extra.masks[m_maskIndex] : Adjust::Mask{};
-    const double vals[] = {m.exposure, m.shadows, m.clarity, m.warmth, m.saturation, m.density, m.feather,
-                           m.contrast, m.highlights, m.whites, m.blacks, m.tint, m.vibrance, m.texture, m.dehaze};
+    const double vals[] = {m.local.exposure, m.local.shadows, m.local.clarity, m.local.warmth, m.local.saturation, m.density, m.feather,
+                           m.local.contrast, m.local.highlights, m.local.whites, m.local.blacks, m.local.tint, m.local.vibrance, m.local.texture, m.local.dehaze};
     for (int k = 0; k < m_maskRows.size(); ++k) {
         m_maskRows[k].slider->setEnabled(on);
         m_maskRows[k].slider->setValue(int(std::lround(vals[k] * m_maskRows[k].scale)));
@@ -1010,7 +1012,7 @@ void DevelopPanel::refreshMasks() {
     if (on && m.type == 3) m_autoMask->setChecked(m.autoMask);
     if (m_maskBand) {
         const int b = m_maskBand->currentIndex();
-        const double mv[] = {m.hslHue[b], m.hslSat[b], m.hslLum[b]};
+        const double mv[] = {m.local.hslHue[b], m.local.hslSat[b], m.local.hslLum[b]};
         for (int k = 0; k < 3; ++k) { m_maskHsl[k]->setEnabled(on); m_maskHsl[k]->setValue(int(std::lround(mv[k]))); }
     }
     m_quiet = was;
@@ -1066,7 +1068,7 @@ void DevelopPanel::addAiMask(int kind) {
     if (m_extra.masks.size() >= 16) return;
     Q_EMIT editStarted();
     Adjust::Mask m;
-    m.type = 4; m.ai = std::clamp(kind, 1, 5); m.exposure = kind == 4 ? -0.3 : 0.2;
+    m.type = 4; m.ai = std::clamp(kind, 1, 5); m.local.exposure = kind == 4 ? -0.3 : 0.2;
     if (kind == 5) { m.a = .5; m.b = .5; }   // click point; click the photo to move it
     m_extra.masks << m;
     selectMask(int(m_extra.masks.size()) - 1);
@@ -1091,7 +1093,7 @@ void DevelopPanel::setDownloadProgress(qint64 got, qint64 total) {
     m_dlBar->setVisible(total <= 0 || got < total);
 }
 
-int DevelopPanel::personEffect(int ai, bool invert, double Adjust::Mask::*field, double value) {
+int DevelopPanel::personEffect(int ai, bool invert, double LocalAdjust::*field, double value) {
     int idx = -1;
     for (int i = 0; i < m_extra.masks.size(); ++i)
         if (m_extra.masks[i].type == 4 && m_extra.masks[i].ai == ai && m_extra.masks[i].invert == invert) { idx = i; break; }
@@ -1099,11 +1101,11 @@ int DevelopPanel::personEffect(int ai, bool invert, double Adjust::Mask::*field,
     if (idx < 0) {
         if (m_extra.masks.size() >= 16) return -1;
         Adjust::Mask m;
-        m.type = 4; m.ai = ai; m.invert = invert; m.exposure = 0; m.feather = 40;
+        m.type = 4; m.ai = ai; m.invert = invert; m.local.exposure = 0; m.feather = 40;
         m_extra.masks << m;
         idx = int(m_extra.masks.size()) - 1;
     }
-    if (field) m_extra.masks[idx].*field = value;
+    if (field) m_extra.masks[idx].local.*field = value;
     selectMask(idx);
     emitChange();
     return idx;

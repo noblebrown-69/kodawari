@@ -14,12 +14,23 @@
 
 namespace {
 struct Field { const char *key; double Adjust::*member; };
-const std::array<Field, 22> kFields{{
-    {"ev", &Adjust::exposure}, {"con", &Adjust::contrast}, {"hi", &Adjust::highlights},
-    {"sh", &Adjust::shadows}, {"warm", &Adjust::warmth}, {"tint", &Adjust::tint},
-    {"sat", &Adjust::saturation}, {"vib", &Adjust::vibrance}, {"skinsat", &Adjust::skinSat},
-    {"skinlum", &Adjust::skinLum}, {"clar", &Adjust::clarity}, {"tex", &Adjust::texture},
-    {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB}, {"sm", &Adjust::smooth},
+struct LocalField { const char *key; double LocalAdjust::*member; int group; bool limited; bool positive; };
+// group: bit index used by sync, same as SyncGroup (1 light, 4 colour, 8 presence)
+const std::array<LocalField, 18> kLocalFields{{
+    {"ev", &LocalAdjust::exposure, 1, false, false}, {"con", &LocalAdjust::contrast, 1, false, false},
+    {"hi", &LocalAdjust::highlights, 1, false, false}, {"sh", &LocalAdjust::shadows, 1, false, false},
+    {"warm", &LocalAdjust::warmth, 4, false, false}, {"tint", &LocalAdjust::tint, 4, false, false},
+    {"sat", &LocalAdjust::saturation, 4, false, false}, {"vib", &LocalAdjust::vibrance, 4, false, false},
+    {"skinsat", &LocalAdjust::skinSat, 4, false, false}, {"skinlum", &LocalAdjust::skinLum, 4, false, false},
+    {"clar", &LocalAdjust::clarity, 8, false, false}, {"tex", &LocalAdjust::texture, 8, false, false},
+    {"sm", &LocalAdjust::smooth, 8, false, false},
+    {"wh", &LocalAdjust::whites, 1, true, false}, {"bk", &LocalAdjust::blacks, 1, true, false},
+    {"dh", &LocalAdjust::dehaze, 4, true, false},
+    {"sharp", &LocalAdjust::sharpen, 8, false, true}, {"blur", &LocalAdjust::blur, 8, false, true}}};
+struct LocalArray { const char *key; double (LocalAdjust::*member)[8]; };
+const std::array<LocalArray, 3> kLocalArrays{{{"hh", &LocalAdjust::hslHue}, {"hs", &LocalAdjust::hslSat}, {"hl", &LocalAdjust::hslLum}}};
+const std::array<Field, 9> kFields{{
+    {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB},
     {"grain", &Adjust::grain}, {"vig", &Adjust::vignette}, {"ssh", &Adjust::splitSh}, {"shi", &Adjust::splitHi}}};
 // 0.8 fields: written only when away from their default (which reproduces 0.7).
 struct FieldD { const char *key; double Adjust::*member; double def; };
@@ -36,10 +47,56 @@ double toGamma(double x) {
 }
 }
 
+QStringList LocalAdjust::write(bool) const {
+    QStringList out;
+    for (const LocalField &f : kLocalFields)
+        if (std::abs(this->*f.member) > 1e-6) out << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 6);
+    for (const LocalArray &f : kLocalArrays) {
+        const double *v = this->*f.member;
+        bool any = false;
+        for (int i = 0; i < 8; ++i) any |= std::abs(v[i]) > 1e-6;
+        if (!any) continue;
+        QStringList l;
+        for (int i = 0; i < 8; ++i) l << QString::number(v[i], 'g', 4);
+        out << QString::fromLatin1(f.key) + '=' + l.join(',');
+    }
+    return out;
+}
+
+bool LocalAdjust::read(const QString &key, const QString &value) {
+    for (const LocalField &f : kLocalFields)
+        if (key == QLatin1String(f.key)) {
+            const double v = value.toDouble();
+            this->*f.member = f.limited ? std::clamp(v, -100.0, 100.0) : f.positive ? std::clamp(v, 0.0, 100.0) : v;
+            return true;
+        }
+    for (const LocalArray &f : kLocalArrays)
+        if (key == QLatin1String(f.key)) {
+            const QStringList l = value.split(',');
+            double *v = this->*f.member;
+            for (int i = 0; i < 8 && i < l.size(); ++i) v[i] = std::clamp(l[i].toDouble(), -100.0, 100.0);
+            return true;
+        }
+    return false;
+}
+
+void LocalAdjust::scale(double k, double smoothMax) {
+    for (const LocalField &f : kLocalFields) this->*f.member *= k;
+    for (const LocalArray &f : kLocalArrays)
+        for (int i = 0; i < 8; ++i) (this->*f.member)[i] *= k;
+    saturation = std::max(-100.0, saturation);
+    smooth = std::clamp(smooth, 0.0, smoothMax);
+}
+
+bool LocalAdjust::hasTone() const {
+    return exposure != 0 || contrast != 0 || highlights != 0 || shadows != 0 || whites != 0 || blacks != 0
+        || warmth != 0 || tint != 0 || saturation != 0 || vibrance != 0 || skinSat != 0 || skinLum != 0;
+}
+
 bool Adjust::isIdentity() const { return serialize().isEmpty(); }
 
 QString Adjust::serialize() const {
-    QStringList parts;
+    QStringList parts = local.write();
     for (const Field &f : kFields)
         if (std::abs(this->*f.member) > 1e-6) parts << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 6);
     for (const FieldD &f : kFieldsD)
@@ -54,16 +111,13 @@ QString Adjust::serialize() const {
         for (const CurvePt &c : points) pl << QString::number(c.x, 'f', 3) + ':' + QString::number(c.y, 'f', 3);
         parts << QStringLiteral("pts=") + pl.join(',');
     }
-    for (const Mask &m : masks) {
+    for (int mi = 0; mi < masks.size(); ++mi) {
+        const Mask &m = masks[mi];
+        // Geometry only; the adjustments follow in ml=, written by the same LocalAdjust serializer as the global edit.
         QStringList ml;
-        for (double v : {double(m.type), m.a, m.b, m.c, m.d, m.feather, m.invert ? 1.0 : 0.0, m.exposure, m.shadows, m.clarity})
+        for (double v : {double(m.type), m.a, m.b, m.c, m.d, m.feather, m.invert ? 1.0 : 0.0, 0.0, 0.0, 0.0,
+                         0.0, 0.0, m.density, m.autoMask ? 1.0 : 0.0, double(m.ai), m.src ? 1.0 : 0.0})
             ml << QString::number(v, 'g', 4);
-        const bool fx = m.smooth != 0 || m.sharpen != 0 || m.blur != 0;
-        const bool ext = m.type >= 3 || m.warmth != 0 || m.saturation != 0 || m.src || fx;
-        if (ext)
-            for (double v : {m.warmth, m.saturation, m.density, m.autoMask ? 1.0 : 0.0, double(m.ai)}) ml << QString::number(v, 'g', 4);
-        if (m.src || (ext && fx)) ml << QString::number(m.src ? 1 : 0);
-        if (ext && fx) for (double v : {m.smooth, m.sharpen, m.blur}) ml << QString::number(v, 'g', 4);
         QString item = QStringLiteral("mask=") + ml.join(',');
         if (m.type == 3 || (m.type == 4 && !m.dabs.isEmpty())) {
             QStringList dl;
@@ -74,20 +128,16 @@ QString Adjust::serialize() const {
         }
         parts << item;
     }
-    auto arr = [&](const char *key, const double *v) {
-        bool any = false;
-        for (int i = 0; i < 8; ++i) any |= std::abs(v[i]) > 1e-6;
-        if (!any) return;
-        QStringList l;
-        for (int i = 0; i < 8; ++i) l << QString::number(v[i], 'g', 4);
-        parts << QString::fromLatin1(key) + '=' + l.join(',');
-    };
-    if (std::abs(whites) > 1e-6) parts << QStringLiteral("wh=%1").arg(whites, 0, 'g', 6);
-    if (std::abs(blacks) > 1e-6) parts << QStringLiteral("bk=%1").arg(blacks, 0, 'g', 6);
-    if (std::abs(dehaze) > 1e-6) parts << QStringLiteral("dh=%1").arg(dehaze, 0, 'g', 6);
-    arr("hh", hslHue); arr("hs", hslSat); arr("hl", hslLum);
     if (bw) parts << QStringLiteral("bw=1");
-    arr("bwm", bwMix);
+    {
+        bool any = false;
+        for (int i = 0; i < 8; ++i) any |= std::abs(bwMix[i]) > 1e-6;
+        if (any) {
+            QStringList l;
+            for (int i = 0; i < 8; ++i) l << QString::number(bwMix[i], 'g', 4);
+            parts << QStringLiteral("bwm=") + l.join(',');
+        }
+    }
     {
         bool any = false;
         for (int i = 0; i < 3; ++i) any |= cgSat[i] != 0 || cgLum[i] != 0 || cgHue[i] != 0;
@@ -100,20 +150,8 @@ QString Adjust::serialize() const {
         }
     }
     for (int mi = 0; mi < masks.size(); ++mi) {
-        const Mask &m = masks[mi];
-        double ex[8 + 24];
-        int n = 0;
-        for (double v : {m.contrast, m.highlights, m.whites, m.blacks, m.tint, m.vibrance, m.texture, m.dehaze}) ex[n++] = v;
-        for (int i = 0; i < 8; ++i) ex[n++] = m.hslHue[i];
-        for (int i = 0; i < 8; ++i) ex[n++] = m.hslSat[i];
-        for (int i = 0; i < 8; ++i) ex[n++] = m.hslLum[i];
-        bool any = false;
-        for (int i = 0; i < n; ++i) any |= std::abs(ex[i]) > 1e-6;
-        if (!any) continue;
-        QStringList l;
-        l << QString::number(mi);
-        for (int i = 0; i < n; ++i) l << QString::number(ex[i], 'g', 4);
-        parts << QStringLiteral("mx=") + l.join(',');
+        const QStringList l = masks[mi].local.write();
+        if (!l.isEmpty()) parts << QStringLiteral("ml=%1|").arg(mi) + l.join('|');
     }
     for (const Spot &sp : spots) {
         QStringList sl;
@@ -129,6 +167,7 @@ Adjust Adjust::parse(const QString &s) {
     for (const QString &kv : s.split(';', Qt::SkipEmptyParts)) {
         const QString k = kv.section('=', 0, 0).trimmed();
         const double v = kv.section('=', 1).toDouble();
+        a.local.read(k, kv.section('=', 1));
         for (const Field &f : kFields)
             if (k == QLatin1String(f.key)) a.*f.member = v;
         for (const FieldD &f : kFieldsD)
@@ -150,17 +189,18 @@ Adjust Adjust::parse(const QString &s) {
             if ((f.size() == 10 || f.size() == 15 || f.size() == 16 || f.size() == 19) && a.masks.size() < 16) {
                 Mask m;
                 m.src = f.size() >= 16 && f[15].toInt() == 1;
+                // 0.8.0 and earlier stored these adjustments inside mask=; read them through LocalAdjust.
                 if (f.size() == 19) {
-                    m.smooth = std::clamp(f[16].toDouble(), 0.0, 100.0);
-                    m.sharpen = std::clamp(f[17].toDouble(), 0.0, 100.0);
-                    m.blur = std::clamp(f[18].toDouble(), 0.0, 100.0);
+                    m.local.read(QStringLiteral("sm"), QString::number(std::clamp(f[16].toDouble(), 0.0, 100.0), 'g', 17));
+                    m.local.read(QStringLiteral("sharp"), f[17]);
+                    m.local.read(QStringLiteral("blur"), f[18]);
                 }   // older masks are in cropped-frame coordinates
                 m.type = std::clamp(f[0].toInt(), 1, 4);
                 m.a = f[1].toDouble(); m.b = f[2].toDouble(); m.c = f[3].toDouble(); m.d = f[4].toDouble();
                 m.feather = std::clamp(f[5].toDouble(), 0.0, 100.0); m.invert = f[6].toInt() != 0;
-                m.exposure = f[7].toDouble(); m.shadows = f[8].toDouble(); m.clarity = f[9].toDouble();
+                m.local.read("ev", f[7]); m.local.read("sh", f[8]); m.local.read("clar", f[9]);
                 if (f.size() >= 15) {
-                    m.warmth = f[10].toDouble(); m.saturation = f[11].toDouble();
+                    m.local.read("warm", f[10]); m.local.read("sat", f[11]);
                     m.density = std::clamp(f[12].toDouble(), 0.0, 100.0); m.autoMask = f[13].toInt() != 0;
                     m.ai = std::clamp(f[14].toInt(), 0, 5);
                 }
@@ -179,12 +219,6 @@ Adjust Adjust::parse(const QString &s) {
             const QStringList f = kv.section('=', 1).split(',');
             for (int i = 0; i < 8 && i < f.size(); ++i) dst[i] = std::clamp(f[i].toDouble(), -100.0, 100.0);
         };
-        if (k == QLatin1String("wh")) a.whites = std::clamp(v, -100.0, 100.0);
-        if (k == QLatin1String("bk")) a.blacks = std::clamp(v, -100.0, 100.0);
-        if (k == QLatin1String("dh")) a.dehaze = std::clamp(v, -100.0, 100.0);
-        if (k == QLatin1String("hh")) readArr(a.hslHue);
-        if (k == QLatin1String("hs")) readArr(a.hslSat);
-        if (k == QLatin1String("hl")) readArr(a.hslLum);
         if (k == QLatin1String("bw")) a.bw = v != 0;
         if (k == QLatin1String("bwm")) readArr(a.bwMix);
         if (k == QLatin1String("cg")) {
@@ -198,18 +232,24 @@ Adjust Adjust::parse(const QString &s) {
             if (f.size() > 9) a.cgBlend = std::clamp(f[9].toDouble(), 0.0, 100.0);
             if (f.size() > 10) a.cgBalance = std::clamp(f[10].toDouble(), -100.0, 100.0);
         }
-        if (k == QLatin1String("mx")) {
+        if (k == QLatin1String("ml")) {
+            const QStringList f = kv.section('=', 1).split('|');
+            bool ok = false;
+            const int mi = f[0].toInt(&ok);
+            if (ok && mi >= 0 && mi < a.masks.size())
+                for (int i = 1; i < f.size(); ++i)
+                    a.masks[mi].local.read(f[i].section('=', 0, 0).trimmed(), f[i].section('=', 1));
+        }
+        if (k == QLatin1String("mx")) {   // earlier 0.8.1 checkpoint format
             const QStringList f = kv.section('=', 1).split(',');
-            const int mi = f.isEmpty() ? -1 : f[0].toInt();
+            const int mi = f[0].toInt();
             if (mi >= 0 && mi < a.masks.size()) {
-                Mask &m = a.masks[mi];
-                double *dst[8] = {&m.contrast, &m.highlights, &m.whites, &m.blacks, &m.tint, &m.vibrance, &m.texture, &m.dehaze};
-                for (int i = 0; i < 8 && i + 1 < f.size(); ++i) *dst[i] = std::clamp(f[i + 1].toDouble(), -100.0, 100.0);
-                for (int i = 0; i < 8; ++i) {
-                    if (9 + i < f.size()) m.hslHue[i] = std::clamp(f[9 + i].toDouble(), -100.0, 100.0);
-                    if (17 + i < f.size()) m.hslSat[i] = std::clamp(f[17 + i].toDouble(), -100.0, 100.0);
-                    if (25 + i < f.size()) m.hslLum[i] = std::clamp(f[25 + i].toDouble(), -100.0, 100.0);
-                }
+                LocalAdjust &m = a.masks[mi].local;
+                const char *keys[8] = {"con", "hi", "wh", "bk", "tint", "vib", "tex", "dh"};
+                for (int i = 0; i < 8 && i + 1 < f.size(); ++i)
+                    m.read(QLatin1String(keys[i]), QString::number(std::clamp(f[i + 1].toDouble(), -100.0, 100.0), 'g', 17));
+                for (int j = 0; j < 3; ++j)
+                    if (9 + 8 * j < f.size()) m.read(QLatin1String(kLocalArrays[size_t(j)].key), f.mid(9 + 8 * j, 8).join(','));
             }
         }
         if (k == QLatin1String("spot")) {
@@ -327,8 +367,8 @@ void autoWhiteBalance(Adjust &a, const QImage &img) {
     const double t = (S - 2) / (kTint * (1 + S));
     const double gg = 1 - kTint * t;
     const double w = gg * (sg / sr - sg / sb) / (2 * kWarm);
-    a.warmth = std::round(std::clamp(w, -100.0, 100.0));
-    a.tint = std::round(std::clamp(t, -100.0, 100.0));
+    a.local.warmth = std::round(std::clamp(w, -100.0, 100.0));
+    a.local.tint = std::round(std::clamp(t, -100.0, 100.0));
 }
 
 void autoTone(Adjust &a, const QImage &img) {
@@ -338,10 +378,10 @@ void autoTone(Adjust &a, const QImage &img) {
     std::sort(lum.begin(), lum.end());
     auto pct = [&](double q) { return lum[size_t(q * double(lum.size() - 1))]; };
     const double med = std::max(0.01, pct(0.5)), lo = pct(0.02), hi = pct(0.99);
-    a.exposure = std::round(std::clamp(std::log2(0.2 / toLinear(med)) * 0.8, -2.0, 2.0) * 100) / 100;
-    a.highlights = hi > 0.96 ? -40 : hi < 0.8 ? 20 : 0;
-    a.shadows = lo < 0.03 ? 25 : 0;
-    a.contrast = pct(0.95) - pct(0.05) < 0.45 ? 15 : 0;
+    a.local.exposure = std::round(std::clamp(std::log2(0.2 / toLinear(med)) * 0.8, -2.0, 2.0) * 100) / 100;
+    a.local.highlights = hi > 0.96 ? -40 : hi < 0.8 ? 20 : 0;
+    a.local.shadows = lo < 0.03 ? 25 : 0;
+    a.local.contrast = pct(0.95) - pct(0.05) < 0.45 ? 15 : 0;
 }
 
 namespace {
@@ -787,8 +827,8 @@ void whiteBalanceFromPixel(Adjust &a, double r, double g, double b) {
     const double t = (S - 2) / (kTint * (1 + S));
     const double gg = 1 - kTint * t;
     const double w = gg * (g / r - g / b) / (2 * kWarm);
-    a.warmth = std::round(std::clamp(w, -100.0, 100.0));
-    a.tint = std::round(std::clamp(t, -100.0, 100.0));
+    a.local.warmth = std::round(std::clamp(w, -100.0, 100.0));
+    a.local.tint = std::round(std::clamp(t, -100.0, 100.0));
 }
 
 namespace {
@@ -798,16 +838,17 @@ struct ColourOps {
     bool hsl = false, bw = false, grade = false;
     const double *hh, *hs, *hl, *bwm;
     double cgHue[3], cgSat[3], cgLum[3], blend, balance;
-    explicit ColourOps(const Adjust &a)
-        : hh(a.hslHue), hs(a.hslSat), hl(a.hslLum), bwm(a.bwMix), blend(a.cgBlend), balance(a.cgBalance) {
+    ColourOps(const LocalAdjust &a, const Adjust *global)
+        : hh(a.hslHue), hs(a.hslSat), hl(a.hslLum), bwm(global ? global->bwMix : nullptr),
+          blend(global ? global->cgBlend : 50), balance(global ? global->cgBalance : 0) {
         for (int i = 0; i < 8; ++i) hsl |= a.hslHue[i] != 0 || a.hslSat[i] != 0 || a.hslLum[i] != 0;
-        bw = a.bw;
-        for (int i = 0; i < 3; ++i) { cgHue[i] = a.cgHue[i]; cgSat[i] = a.cgSat[i]; cgLum[i] = a.cgLum[i]; grade |= a.cgSat[i] != 0 || a.cgLum[i] != 0; }
-    }
-    explicit ColourOps(const Adjust::Mask &m)
-        : hh(m.hslHue), hs(m.hslSat), hl(m.hslLum), bwm(nullptr), blend(50), balance(0) {
-        for (int i = 0; i < 8; ++i) hsl |= m.hslHue[i] != 0 || m.hslSat[i] != 0 || m.hslLum[i] != 0;
-        for (int i = 0; i < 3; ++i) cgHue[i] = cgSat[i] = cgLum[i] = 0;
+        bw = global && global->bw;   // B&W and colour grading are global until 0.8.3
+        for (int i = 0; i < 3; ++i) {
+            cgHue[i] = global ? global->cgHue[i] : 0;
+            cgSat[i] = global ? global->cgSat[i] : 0;
+            cgLum[i] = global ? global->cgLum[i] : 0;
+            grade |= cgSat[i] != 0 || cgLum[i] != 0;
+        }
     }
     bool any() const { return hsl || bw || grade; }
     void apply(double &r, double &g, double &b) const {
@@ -902,6 +943,124 @@ void applyDehaze(QImage &img, double amount, const float *map) {
 }
 }
 
+// The single adjustment path: global edit (M == nullptr) and every mask use it.
+namespace {
+void applyLocal(QImage &img, const LocalAdjust &a, const float *M, const Adjust *global) {
+    const int height = img.height(), width = img.width();
+    uchar *const base = img.bits();
+    const qsizetype stride = img.bytesPerLine();
+    if (!M || a.hasTone()) {
+    // Per-channel LUTs (14-bit index, 16-bit output): linear exposure + white
+    // balance, then tone and the tone curve in gamma space.
+    const double gain = std::pow(2.0, a.exposure);
+    // Warmth +/-100 = +/-40% red/blue gain, tint +/-100 = +/-30% green (wide enough for indoor tungsten casts).
+    const double wb[3] = {1 + a.warmth * kWarm + a.tint * kTint / 2, 1 - a.tint * kTint, 1 - a.warmth * kWarm + a.tint * kTint / 2};
+    const double c = a.contrast / 100, h = a.highlights / 100, s = a.shadows / 100;
+    double ys[5];
+    bool curve = false;
+    for (int i = 0; i < 5; ++i) { ys[i] = std::clamp(i / 4.0 + (global ? global->curve[i] : 0.0) / 100, 0.0, 1.0); curve |= global && std::abs(global->curve[i]) > 1e-6; }
+    std::vector<quint16> lut(3 * kLutSize);
+    for (int ch = 0; ch < 3; ++ch)
+        for (int i = 0; i < kLutSize; ++i) {
+            double x = toGamma(toLinear(i / double(kLutSize - 1)) * gain * wb[ch]);
+            x += s * 0.6 * x * (1 - x) * (1 - x);          // lift / crush shadows
+            x += h * 0.6 * x * x * (1 - x);                // recover / boost highlights
+            const double sm = x * x * (3 - 2 * x);
+            x += c * 0.6 * (sm - x);                       // S-curve around mid-grey
+            if (a.whites != 0) x += a.whites / 100 * 0.45 * x * x * x;
+            if (a.blacks != 0) x += a.blacks / 100 * 0.45 * (1 - x) * (1 - x) * (1 - x);
+            if (curve) x = evalCurve(ys, std::clamp(x, 0.0, 1.0));
+            if (global && global->points.size() >= 2) x = evalPointCurve(global->points, std::clamp(x, 0.0, 1.0));
+            lut[size_t(ch * kLutSize + i)] = to16(x * 65535);
+        }
+
+    const double sat = a.saturation / 100, vib = a.vibrance / 100;
+    const double skinSat = a.skinSat / 100, skinLum = a.skinLum / 100;
+    const bool colour = sat != 0 || vib != 0 || skinSat != 0 || skinLum != 0;
+    // Raw pointer + stride: no implicit detach inside the parallel loop.
+    const quint16 *const L = lut.data();
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < height; ++y) {
+        auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+        for (int x = 0; x < width; ++x) {
+            if (M && M[size_t(y) * size_t(width) + size_t(x)] < 1e-3) continue;
+            double r = L[row[x].red() >> (16 - kLutBits)], g = L[kLutSize + (row[x].green() >> (16 - kLutBits))],
+                   b = L[2 * kLutSize + (row[x].blue() >> (16 - kLutBits))];
+            if (colour) {
+                const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
+                const double chroma = mx > 0 ? (mx - mn) / mx : 0;
+                const double skin = skinWeight(r, g, b);
+                const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                const double k = 1 + sat + vib * (1 - chroma) * (1 - 0.7 * skin) + skinSat * skin;
+                r = luma + (r - luma) * k;
+                g = luma + (g - luma) * k;
+                b = luma + (b - luma) * k;
+                if (skinLum != 0) {
+                    const double m = 1 + skinLum * 0.35 * skin;
+                    r *= m; g *= m; b *= m;
+                }
+            }
+            if (M) {
+                const double wgt = M[size_t(y) * size_t(width) + size_t(x)];
+                const QRgba64 o = row[x];
+                r = o.red() + (std::clamp(r, 0.0, 65535.0) - o.red()) * wgt;
+                g = o.green() + (std::clamp(g, 0.0, 65535.0) - o.green()) * wgt;
+                b = o.blue() + (std::clamp(b, 0.0, 65535.0) - o.blue()) * wgt;
+            }
+            row[x] = QRgba64::fromRgba64(to16(r), to16(g), to16(b), 65535);
+        }
+    }
+    }
+    {
+        const ColourOps ops(a, global);
+        if (ops.any()) {
+#pragma omp parallel for schedule(static)
+            for (int y = 0; y < height; ++y) {
+                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+                for (int x = 0; x < width; ++x) {
+                    const double wgt = M ? double(M[size_t(y) * size_t(width) + size_t(x)]) : 1.0;
+                    if (M && wgt < 1e-3) continue;
+                    double r = row[x].red(), g = row[x].green(), b = row[x].blue();
+                    ops.apply(r, g, b);
+                    if (M) {
+                        const QRgba64 o = row[x];
+                        r = o.red() + (r - o.red()) * wgt;
+                        g = o.green() + (g - o.green()) * wgt;
+                        b = o.blue() + (b - o.blue()) * wgt;
+                    }
+                    row[x] = QRgba64::fromRgba64(to16(r), to16(g), to16(b), 65535);
+                }
+            }
+        }
+        if (std::abs(a.dehaze) > 1e-6) applyDehaze(img, a.dehaze / 100, M);
+    }
+    const int shortEdge = qMin(width, height);
+    if (a.smooth > 1e-6) {   // masks smooth a little more strongly and over a wider blotch scale (as in 0.8.0)
+        const double sm = std::clamp(a.smooth, 0.0, 100.0) / 100;
+        skinSmooth(img, M ? sm : sm * 0.85, M, M ? 1.0 / 25 : 1.0 / 90);
+    }
+    if (std::abs(a.clarity) > 1e-6) localContrast(img, a.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true, M);
+    if (std::abs(a.texture) > 1e-6) localContrast(img, a.texture / 100 * 0.8, qMax(2, shortEdge / 300), false, M);
+    if (a.sharpen > 1e-6) localContrast(img, a.sharpen / 100 * 1.5, qMax(2, shortEdge / 300), false, M);
+    if (a.blur > 1e-6) {   // background blur: blend toward a blurred copy, radius grows with the amount
+        const QImage soft = blurred(img, qMax(2, int(2 + a.blur / 100 * shortEdge / 40)));
+        const double mix = std::min(1.0, a.blur / 25);
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < height; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+            const auto *b = reinterpret_cast<const QRgba64 *>(soft.constScanLine(y));
+            for (int x = 0; x < width; ++x) {
+                const double t = mix * (M ? M[size_t(y) * size_t(width) + size_t(x)] : 1.f);
+                if (t < 1e-4) continue;
+                row[x] = QRgba64::fromRgba64(to16(row[x].red() + t * (b[x].red() - row[x].red())),
+                                             to16(row[x].green() + t * (b[x].green() - row[x].green())),
+                                             to16(row[x].blue() + t * (b[x].blue() - row[x].blue())), 65535);
+            }
+        }
+    }
+}
+}
+
 QImage applyAdjust(const QImage &src, const Adjust &a) { return applyAdjust(src, a, 0); }
 
 quint32 photoSeed(const QString &path) {
@@ -925,80 +1084,8 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
     const bool legacy = std::any_of(a.masks.begin(), a.masks.end(), [](const Adjust::Mask &m) { return !m.src; });
     const QImage maskRef = legacy ? img.copy() : QImage();   // what pre-0.6 masks were drawn on
 
-    // Per-channel LUTs (14-bit index, 16-bit output): linear exposure + white
-    // balance, then tone and the tone curve in gamma space.
-    const double gain = std::pow(2.0, a.exposure);
-    // Warmth +/-100 = +/-40% red/blue gain, tint +/-100 = +/-30% green (wide enough for indoor tungsten casts).
-    const double wb[3] = {1 + a.warmth * kWarm + a.tint * kTint / 2, 1 - a.tint * kTint, 1 - a.warmth * kWarm + a.tint * kTint / 2};
-    const double c = a.contrast / 100, h = a.highlights / 100, s = a.shadows / 100;
-    double ys[5];
-    bool curve = false;
-    for (int i = 0; i < 5; ++i) { ys[i] = std::clamp(i / 4.0 + a.curve[i] / 100, 0.0, 1.0); curve |= std::abs(a.curve[i]) > 1e-6; }
-    std::vector<quint16> lut(3 * kLutSize);
-    for (int ch = 0; ch < 3; ++ch)
-        for (int i = 0; i < kLutSize; ++i) {
-            double x = toGamma(toLinear(i / double(kLutSize - 1)) * gain * wb[ch]);
-            x += s * 0.6 * x * (1 - x) * (1 - x);          // lift / crush shadows
-            x += h * 0.6 * x * x * (1 - x);                // recover / boost highlights
-            const double sm = x * x * (3 - 2 * x);
-            x += c * 0.6 * (sm - x);                       // S-curve around mid-grey
-            if (a.whites != 0) x += a.whites / 100 * 0.45 * x * x * x;
-            if (a.blacks != 0) x += a.blacks / 100 * 0.45 * (1 - x) * (1 - x) * (1 - x);
-            if (curve) x = evalCurve(ys, std::clamp(x, 0.0, 1.0));
-            if (a.points.size() >= 2) x = evalPointCurve(a.points, std::clamp(x, 0.0, 1.0));
-            lut[size_t(ch * kLutSize + i)] = to16(x * 65535);
-        }
-
-    const double sat = a.saturation / 100, vib = a.vibrance / 100;
-    const double skinSat = a.skinSat / 100, skinLum = a.skinLum / 100;
-    const bool colour = sat != 0 || vib != 0 || skinSat != 0 || skinLum != 0;
     const int height = img.height(), width = img.width();
-    // Raw pointer + stride: no implicit detach inside the parallel loop.
-    uchar *const base = img.bits();
-    const qsizetype stride = img.bytesPerLine();
-    const quint16 *const L = lut.data();
-#pragma omp parallel for schedule(static)
-    for (int y = 0; y < height; ++y) {
-        auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
-        for (int x = 0; x < width; ++x) {
-            double r = L[row[x].red() >> (16 - kLutBits)], g = L[kLutSize + (row[x].green() >> (16 - kLutBits))],
-                   b = L[2 * kLutSize + (row[x].blue() >> (16 - kLutBits))];
-            if (colour) {
-                const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
-                const double chroma = mx > 0 ? (mx - mn) / mx : 0;
-                const double skin = skinWeight(r, g, b);
-                const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                const double k = 1 + sat + vib * (1 - chroma) * (1 - 0.7 * skin) + skinSat * skin;
-                r = luma + (r - luma) * k;
-                g = luma + (g - luma) * k;
-                b = luma + (b - luma) * k;
-                if (skinLum != 0) {
-                    const double m = 1 + skinLum * 0.35 * skin;
-                    r *= m; g *= m; b *= m;
-                }
-            }
-            row[x] = QRgba64::fromRgba64(to16(r), to16(g), to16(b), 65535);
-        }
-    }
-    {
-        const ColourOps ops(a);
-        if (ops.any()) {
-#pragma omp parallel for schedule(static)
-            for (int y = 0; y < height; ++y) {
-                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
-                for (int x = 0; x < width; ++x) {
-                    double r = row[x].red(), g = row[x].green(), b = row[x].blue();
-                    ops.apply(r, g, b);
-                    row[x] = QRgba64::fromRgba64(to16(r), to16(g), to16(b), 65535);
-                }
-            }
-        }
-        if (std::abs(a.dehaze) > 1e-6) applyDehaze(img, a.dehaze / 100, nullptr);
-    }
-    const int shortEdge = qMin(width, height);
-    if (a.smooth > 1e-6) skinSmooth(img, std::clamp(a.smooth, 0.0, 100.0) / 100 * 0.85);
-    if (std::abs(a.clarity) > 1e-6) localContrast(img, a.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true);
-    if (std::abs(a.texture) > 1e-6) localContrast(img, a.texture / 100 * 0.8, qMax(2, shortEdge / 300), false);
+    applyLocal(img, a.local, nullptr, &a);
     for (const Adjust::Mask &m : a.masks) {
         std::vector<float> map;
         if (!m.src) map = maskMap(m, width, height, maskRef);
@@ -1020,113 +1107,7 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
                 for (int x = 0; x < width; ++x) map[size_t(y) * size_t(width) + size_t(x)] = float(l[x]) / 65535.f;
             }
         }
-        const float *const M = map.data();
-        if (std::abs(m.warmth) > 1e-6 || std::abs(m.saturation) > 1e-6) {
-            const double mw = m.warmth * kWarm, ms = m.saturation / 100;
-#pragma omp parallel for schedule(static)
-            for (int y = 0; y < height; ++y) {
-                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
-                for (int x = 0; x < width; ++x) {
-                    const double wgt = M[size_t(y) * size_t(width) + size_t(x)];
-                    if (wgt < 1e-3) continue;
-                    double r = row[x].red() * (1 + mw * wgt), g = row[x].green(), b = row[x].blue() * (1 - mw * wgt);
-                    const double l = 0.2126 * r + 0.7152 * g + 0.0722 * b, k = 1 + ms * wgt;
-                    r = l + (r - l) * k; g = l + (g - l) * k; b = l + (b - l) * k;
-                    row[x] = QRgba64::fromRgba64(to16(r), to16(g), to16(b), 65535);
-                }
-            }
-        }
-        if (std::abs(m.exposure) > 1e-6 || std::abs(m.shadows) > 1e-6) {
-            const double ev = m.exposure, sh = m.shadows / 100;
-#pragma omp parallel for schedule(static)
-            for (int y = 0; y < height; ++y) {
-                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
-                for (int x = 0; x < width; ++x) {
-                    const double wgt = M[size_t(y) * size_t(width) + size_t(x)];
-                    if (wgt < 1e-3) continue;
-                    const double mg = std::pow(2.0, ev * wgt / 2.2);   // EV in gamma space
-                    quint16 out[3];
-                    const quint16 in[3] = {row[x].red(), row[x].green(), row[x].blue()};
-                    for (int ci = 0; ci < 3; ++ci) {
-                        double v = in[ci] / 65535.0 * mg;
-                        v = std::clamp(v, 0.0, 1.0);
-                        v += sh * wgt * 0.6 * v * (1 - v) * (1 - v);
-                        out[ci] = to16(v * 65535);
-                    }
-                    row[x] = QRgba64::fromRgba64(out[0], out[1], out[2], 65535);
-                }
-            }
-        }
-        // 0.8.1: the other develop sliders, weighted by the mask.
-        if (m.contrast != 0 || m.highlights != 0 || m.whites != 0 || m.blacks != 0 || m.tint != 0 || m.vibrance != 0) {
-            const double con = m.contrast / 100, hi = m.highlights / 100, wh = m.whites / 100, bk = m.blacks / 100;
-            const double tn = m.tint * kTint, vib = m.vibrance / 100;
-#pragma omp parallel for schedule(static)
-            for (int y = 0; y < height; ++y) {
-                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
-                for (int x = 0; x < width; ++x) {
-                    const double wgt = M[size_t(y) * size_t(width) + size_t(x)];
-                    if (wgt < 1e-3) continue;
-                    double c[3] = {double(row[x].red()), double(row[x].green()), double(row[x].blue())};
-                    if (tn != 0) { c[0] *= 1 + tn / 2 * wgt; c[1] *= 1 - tn * wgt; c[2] *= 1 + tn / 2 * wgt; }
-                    for (int ci = 0; ci < 3; ++ci) {
-                        double v = std::clamp(c[ci] / 65535.0, 0.0, 1.0);
-                        v += hi * wgt * 0.6 * v * v * (1 - v);
-                        const double sm = v * v * (3 - 2 * v);
-                        v += con * wgt * 0.6 * (sm - v);
-                        v += wh * wgt * 0.45 * v * v * v;
-                        v += bk * wgt * 0.45 * (1 - v) * (1 - v) * (1 - v);
-                        c[ci] = std::clamp(v, 0.0, 1.0) * 65535;
-                    }
-                    if (vib != 0) {
-                        const double mx = std::max({c[0], c[1], c[2]}), mn = std::min({c[0], c[1], c[2]});
-                        const double chroma = mx > 0 ? (mx - mn) / mx : 0;
-                        const double l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-                        const double k = 1 + vib * wgt * (1 - chroma);
-                        for (int ci = 0; ci < 3; ++ci) c[ci] = l + (c[ci] - l) * k;
-                    }
-                    row[x] = QRgba64::fromRgba64(to16(c[0]), to16(c[1]), to16(c[2]), 65535);
-                }
-            }
-        }
-        {
-            const ColourOps ops(m);
-            if (ops.any()) {
-#pragma omp parallel for schedule(static)
-                for (int y = 0; y < height; ++y) {
-                    auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
-                    for (int x = 0; x < width; ++x) {
-                        const double wgt = M[size_t(y) * size_t(width) + size_t(x)];
-                        if (wgt < 1e-3) continue;
-                        double r = row[x].red(), g = row[x].green(), b = row[x].blue();
-                        const double r0 = r, g0 = g, b0 = b;
-                        ops.apply(r, g, b);
-                        row[x] = QRgba64::fromRgba64(to16(r0 + (r - r0) * wgt), to16(g0 + (g - g0) * wgt), to16(b0 + (b - b0) * wgt), 65535);
-                    }
-                }
-            }
-        }
-        if (std::abs(m.dehaze) > 1e-6) applyDehaze(img, m.dehaze / 100, M);
-        if (std::abs(m.texture) > 1e-6) localContrast(img, m.texture / 100 * 0.8, qMax(2, shortEdge / 300), false, M);
-        if (std::abs(m.clarity) > 1e-6) localContrast(img, m.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true, M);
-        if (m.smooth > 1e-6) skinSmooth(img, std::clamp(m.smooth, 0.0, 100.0) / 100, M, 1.0 / 25);
-        if (m.sharpen > 1e-6) localContrast(img, m.sharpen / 100 * 1.5, qMax(2, shortEdge / 300), false, M);
-        if (m.blur > 1e-6) {   // background blur: blend toward a blurred copy, radius grows with the amount
-            const QImage soft = blurred(img, qMax(2, int(2 + m.blur / 100 * shortEdge / 40)));
-            const double mix = std::min(1.0, m.blur / 25);
-#pragma omp parallel for schedule(static)
-            for (int y = 0; y < height; ++y) {
-                auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
-                const auto *b = reinterpret_cast<const QRgba64 *>(soft.constScanLine(y));
-                for (int x = 0; x < width; ++x) {
-                    const double t = mix * M[size_t(y) * size_t(width) + size_t(x)];
-                    if (t < 1e-4) continue;
-                    row[x] = QRgba64::fromRgba64(to16(row[x].red() + t * (b[x].red() - row[x].red())),
-                                                 to16(row[x].green() + t * (b[x].green() - row[x].green())),
-                                                 to16(row[x].blue() + t * (b[x].blue() - row[x].blue())), 65535);
-                }
-            }
-        }
+        applyLocal(img, m.local, map.data(), nullptr);
     }
     // Finishing: split toning, vignette, grain (after masks, like a print).
     if (a.splitSh != 0 || a.splitHi != 0 || a.vignette != 0 || a.grain > 0) {
@@ -1301,18 +1282,18 @@ Preset parseAcrPreset(const QString &xml, const QString &fallbackName) {
     p.name = nm.hasMatch() ? nm.captured(1).trimmed() : fallbackName;
     auto num = [&](const char *k) { return v.value(QString::fromLatin1(k)).toDouble(); };
     Adjust &a = p.adjust;
-    a.exposure = num("Exposure2012");
-    a.contrast = num("Contrast2012");
-    a.highlights = num("Highlights2012");
-    a.shadows = num("Shadows2012");
-    a.saturation = num("Saturation");
-    a.vibrance = num("Vibrance");
-    a.skinSat = num("SaturationAdjustmentOrange");
-    a.skinLum = num("LuminanceAdjustmentOrange");
-    if (v.contains("IncrementalTemperature")) a.warmth = num("IncrementalTemperature");
-    else if (v.contains("Temperature")) a.warmth = std::clamp((num("Temperature") - 5500) / 30, -100.0, 100.0);
-    if (v.contains("IncrementalTint")) a.tint = num("IncrementalTint");
-    else if (v.contains("Tint")) a.tint = std::clamp(num("Tint") * 0.66, -100.0, 100.0);
+    a.local.exposure = num("Exposure2012");
+    a.local.contrast = num("Contrast2012");
+    a.local.highlights = num("Highlights2012");
+    a.local.shadows = num("Shadows2012");
+    a.local.saturation = num("Saturation");
+    a.local.vibrance = num("Vibrance");
+    a.local.skinSat = num("SaturationAdjustmentOrange");
+    a.local.skinLum = num("LuminanceAdjustmentOrange");
+    if (v.contains("IncrementalTemperature")) a.local.warmth = num("IncrementalTemperature");
+    else if (v.contains("Temperature")) a.local.warmth = std::clamp((num("Temperature") - 5500) / 30, -100.0, 100.0);
+    if (v.contains("IncrementalTint")) a.local.tint = num("IncrementalTint");
+    else if (v.contains("Tint")) a.local.tint = std::clamp(num("Tint") * 0.66, -100.0, 100.0);
 
     static const QStringList mapped = {"Exposure2012", "Contrast2012", "Highlights2012", "Shadows2012", "Saturation",
         "Vibrance", "SaturationAdjustmentOrange", "LuminanceAdjustmentOrange", "IncrementalTemperature",
@@ -1417,34 +1398,33 @@ QVector<Preset> builtinPresets() {
 
 Adjust scaleAdjust(const Adjust &look, double k) {
     Adjust o = look;
+    o.local.scale(k);
     for (const Field &f : kFields) o.*(f.member) = look.*(f.member) * k;
     for (int i = 0; i < 5; ++i) o.curve[i] = look.curve[i] * k;
-    o.saturation = std::max(-100.0, o.saturation);
-    o.smooth = std::clamp(o.smooth, 0.0, 100.0); o.grain = std::clamp(o.grain, 0.0, 100.0);
-    o.whites *= k; o.blacks *= k; o.dehaze *= k;
-    for (int i = 0; i < 8; ++i) { o.hslHue[i] *= k; o.hslSat[i] *= k; o.hslLum[i] *= k; o.bwMix[i] *= k; }
+    o.grain = std::clamp(o.grain, 0.0, 100.0);
+    for (int i = 0; i < 8; ++i) o.bwMix[i] *= k;
     for (int i = 0; i < 3; ++i) { o.cgSat[i] = std::clamp(o.cgSat[i] * k, 0.0, 100.0); o.cgLum[i] *= k; }
-    for (Adjust::Mask &m : o.masks) { m.exposure *= k; m.shadows *= k; m.clarity *= k; m.warmth *= k; m.saturation *= k; m.smooth *= k; m.sharpen *= k; m.blur *= k;
-        m.contrast *= k; m.highlights *= k; m.whites *= k; m.blacks *= k; m.tint *= k; m.vibrance *= k; m.texture *= k; m.dehaze *= k;
-        for (int i = 0; i < 8; ++i) { m.hslHue[i] *= k; m.hslSat[i] *= k; m.hslLum[i] *= k; }
-    }
+    for (Adjust::Mask &m : o.masks) m.local.scale(k);
     return o;
 }
 
 Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
-    if (g & SyncLight) { dst.exposure = src.exposure; dst.contrast = src.contrast; dst.highlights = src.highlights; dst.shadows = src.shadows; dst.whites = src.whites; dst.blacks = src.blacks; }
+    for (const LocalField &f : kLocalFields)
+        if (g & f.group) dst.local.*(f.member) = src.local.*(f.member);
+    if (g & SyncColour)
+        for (const LocalArray &f : kLocalArrays)
+            for (int i = 0; i < 8; ++i) (dst.local.*(f.member))[i] = (src.local.*(f.member))[i];
     if (g & SyncCurve) { for (int i = 0; i < 5; ++i) dst.curve[i] = src.curve[i]; dst.points = src.points; }
     if (g & SyncColour) {
-        dst.warmth = src.warmth; dst.tint = src.tint; dst.saturation = src.saturation; dst.vibrance = src.vibrance;
-        dst.skinSat = src.skinSat; dst.skinLum = src.skinLum; dst.splitSh = src.splitSh; dst.splitHi = src.splitHi;
+        dst.splitSh = src.splitSh; dst.splitHi = src.splitHi;
         dst.splitShHue = src.splitShHue; dst.splitHiHue = src.splitHiHue; dst.splitBal = src.splitBal;
-        dst.dehaze = src.dehaze; dst.bw = src.bw;
-        for (int i = 0; i < 8; ++i) { dst.hslHue[i] = src.hslHue[i]; dst.hslSat[i] = src.hslSat[i]; dst.hslLum[i] = src.hslLum[i]; dst.bwMix[i] = src.bwMix[i]; }
+        dst.bw = src.bw;
+        for (int i = 0; i < 8; ++i) dst.bwMix[i] = src.bwMix[i];
         for (int i = 0; i < 3; ++i) { dst.cgHue[i] = src.cgHue[i]; dst.cgSat[i] = src.cgSat[i]; dst.cgLum[i] = src.cgLum[i]; }
         dst.cgBlend = src.cgBlend; dst.cgBalance = src.cgBalance;
     }
     if (g & SyncPresence) {
-        dst.clarity = src.clarity; dst.texture = src.texture; dst.smooth = src.smooth; dst.grain = src.grain; dst.vignette = src.vignette;
+        dst.grain = src.grain; dst.vignette = src.vignette;
         dst.vigMid = src.vigMid; dst.vigRound = src.vigRound; dst.vigFeather = src.vigFeather; dst.vigHilite = src.vigHilite;
         dst.grainSize = src.grainSize; dst.grainRough = src.grainRough;
     }
@@ -1467,50 +1447,98 @@ QImage sharpenOutputMasked(const QImage &src, double amount, const std::vector<f
     const double k = amount / 100 * 1.2;
     const int w = in.width(), h = in.height();
     const bool haveSkin = skin && skin->size() == size_t(w) * size_t(h);
+    const size_t W = size_t(w);
     // Edge mask from the local gradient of luminance (3x3 Sobel), normalised to the frame's own strong edges.
-    std::vector<float> lum(size_t(w) * size_t(h));
+    std::vector<float> lum(W * size_t(h));
+    float *const L = lum.data();
+#pragma omp parallel for schedule(static)
     for (int y = 0; y < h; ++y) {
         const auto *row = reinterpret_cast<const QRgba64 *>(in.constScanLine(y));
-        for (int x = 0; x < w; ++x) lum[size_t(y) * size_t(w) + size_t(x)] = float(luma16(row[x]));
+        for (int x = 0; x < w; ++x) L[size_t(y) * W + size_t(x)] = float(luma16(row[x]));
     }
-    std::vector<float> grad(lum.size());
-    std::vector<float> sample;
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            auto L = [&](int xx, int yy) { return lum[size_t(std::clamp(yy, 0, h - 1)) * size_t(w) + size_t(std::clamp(xx, 0, w - 1))]; };
-            const float gx = (L(x + 1, y - 1) + 2 * L(x + 1, y) + L(x + 1, y + 1)) - (L(x - 1, y - 1) + 2 * L(x - 1, y) + L(x - 1, y + 1));
-            const float gy = (L(x - 1, y + 1) + 2 * L(x, y + 1) + L(x + 1, y + 1)) - (L(x - 1, y - 1) + 2 * L(x, y - 1) + L(x + 1, y - 1));
-            grad[size_t(y) * size_t(w) + size_t(x)] = std::hypot(gx, gy);
+    auto sobel = [w, h, W](const float *a, float *g) {
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            const float *t = a + size_t(std::max(y - 1, 0)) * W, *m = a + size_t(y) * W, *b = a + size_t(std::min(y + 1, h - 1)) * W;
+            float *o = g + size_t(y) * W;
+            for (int x = 0; x < w; ++x) {
+                const int l = x > 0 ? x - 1 : 0, r = x + 1 < w ? x + 1 : w - 1;
+                const float gx = (t[r] + 2 * m[r] + b[r]) - (t[l] + 2 * m[l] + b[l]);
+                const float gy = (b[l] + 2 * b[x] + b[r]) - (t[l] + 2 * t[x] + t[r]);
+                o[x] = std::sqrt(gx * gx + gy * gy);
+            }
         }
+    };
+    std::vector<float> grad(lum.size());
+    sobel(L, grad.data());
+    std::vector<float> sample;
     for (size_t i = 0; i < grad.size(); i += std::max<size_t>(1, grad.size() / 20000)) sample.push_back(grad[i]);
     std::nth_element(sample.begin(), sample.begin() + sample.size() * 9 / 10, sample.end());
     const float strong = std::max(1.f, sample[sample.size() * 9 / 10]);
-    // Coarse edges: blur the luminance first, so skin texture (pores, fine hair) is not taken for an edge.
+
+    // Coarse edges and skin weights change slowly, so compute them on a reduced image and upsample.
+    // Blurred luminance keeps skin texture (pores, fine hair) from being taken for an edge.
     const int rad = std::max(1, std::min(w, h) / 700);
-    std::vector<float> blurL(lum.size()), tmpL(lum.size());
-    {
-        const float norm = 1.f / float(2 * rad + 1);
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-                float acc = 0;
-                for (int k = -rad; k <= rad; ++k) acc += lum[size_t(y) * size_t(w) + size_t(std::clamp(x + k, 0, w - 1))];
-                tmpL[size_t(y) * size_t(w) + size_t(x)] = acc * norm;
+    const int f = std::min(w, h) >= 1400 ? 2 : 1;
+    const int sw2 = (w + f - 1) / f, sh2 = (h + f - 1) / f;
+    std::vector<float> small(size_t(sw2) * size_t(sh2)), smallSkin(size_t(sw2) * size_t(sh2));
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < sh2; ++y)
+        for (int x = 0; x < sw2; ++x) {
+            double acc = 0, cr = 0, cg = 0, cb = 0, cs = 0;
+            int n = 0;
+            for (int yy = y * f; yy < std::min(h, y * f + f); ++yy) {
+                const auto *row = reinterpret_cast<const QRgba64 *>(in.constScanLine(yy));
+                for (int xx = x * f; xx < std::min(w, x * f + f); ++xx) {
+                    const size_t q = size_t(yy) * W + size_t(xx);
+                    acc += L[q];
+                    if (haveSkin) cs += (*skin)[q];
+                    else { cr += row[xx].red(); cg += row[xx].green(); cb += row[xx].blue(); }
+                    ++n;
+                }
             }
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-                float acc = 0;
-                for (int k = -rad; k <= rad; ++k) acc += tmpL[size_t(std::clamp(y + k, 0, h - 1)) * size_t(w) + size_t(x)];
-                blurL[size_t(y) * size_t(w) + size_t(x)] = acc * norm;
-            }
-    }
-    std::vector<float> coarse(lum.size());
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            auto L = [&](int xx, int yy) { return blurL[size_t(std::clamp(yy, 0, h - 1)) * size_t(w) + size_t(std::clamp(xx, 0, w - 1))]; };
-            const float gx = (L(x + 1, y - 1) + 2 * L(x + 1, y) + L(x + 1, y + 1)) - (L(x - 1, y - 1) + 2 * L(x - 1, y) + L(x - 1, y + 1));
-            const float gy = (L(x - 1, y + 1) + 2 * L(x, y + 1) + L(x + 1, y + 1)) - (L(x - 1, y - 1) + 2 * L(x, y - 1) + L(x + 1, y - 1));
-            coarse[size_t(y) * size_t(w) + size_t(x)] = std::hypot(gx, gy);
+            const size_t q = size_t(y) * size_t(sw2) + size_t(x);
+            small[q] = float(acc / n);
+            smallSkin[q] = float(std::clamp(haveSkin ? cs / n : skinWeight(cr / n, cg / n, cb / n), 0.0, 1.0));
         }
+
+    const int r2 = std::max(1, rad / f);
+    std::vector<float> tmp(small.size()), blurL(small.size());
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < sh2; ++y) {
+        const float *a = small.data() + size_t(y) * size_t(sw2);
+        float *o = tmp.data() + size_t(y) * size_t(sw2);
+        auto at = [&](int x) { return double(a[std::clamp(x, 0, sw2 - 1)]); };
+        double acc = 0;
+        for (int q = -r2; q <= r2; ++q) acc += at(q);
+        for (int x = 0; x < sw2; ++x) {
+            o[x] = float(acc / (2 * r2 + 1));
+            acc += at(x + r2 + 1) - at(x - r2);
+        }
+    }
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < sh2; ++y) {
+        float *o = blurL.data() + size_t(y) * size_t(sw2);
+        for (int x = 0; x < sw2; ++x) o[x] = 0;
+        for (int q = -r2; q <= r2; ++q) {
+            const float *a = tmp.data() + size_t(std::clamp(y + q, 0, sh2 - 1)) * size_t(sw2);
+            for (int x = 0; x < sw2; ++x) o[x] += a[x];
+        }
+        for (int x = 0; x < sw2; ++x) o[x] /= float(2 * r2 + 1);
+    }
+    std::vector<float> coarse(small.size());
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < sh2; ++y) {
+        const float *t = blurL.data() + size_t(std::max(y - 1, 0)) * size_t(sw2);
+        const float *m = blurL.data() + size_t(y) * size_t(sw2);
+        const float *b = blurL.data() + size_t(std::min(y + 1, sh2 - 1)) * size_t(sw2);
+        for (int x = 0; x < sw2; ++x) {
+            const int l = std::max(x - 1, 0), r = std::min(x + 1, sw2 - 1);
+            const float gx = (t[r] + 2 * m[r] + b[r]) - (t[l] + 2 * m[l] + b[l]);
+            const float gy = (b[l] + 2 * b[x] + b[r]) - (t[l] + 2 * t[x] + t[r]);
+            coarse[size_t(y) * size_t(sw2) + size_t(x)] = std::sqrt(gx * gx + gy * gy) / float(f);
+        }
+    }
     uchar *const base = out.bits();
     const qsizetype stride = out.bytesPerLine();
 #pragma omp parallel for schedule(static)
@@ -1524,8 +1552,21 @@ QImage sharpenOutputMasked(const QImage &src, double amount, const std::vector<f
             double edge = e * e * (3 - 2 * e);   // 0 on flat skin, 1 on edges
             edge = 0.15 + 0.85 * edge;           // a whisper of sharpening stays on flat areas that are not skin
             const QRgba64 &p = rows[1][x];
-            const double sw = std::clamp(haveSkin ? double((*skin)[i]) : skinWeight(p.red(), p.green(), p.blue()), 0.0, 1.0);
-            const double ce = std::clamp(double(coarse[i]) / (0.30 * strong), 0.0, 1.0);
+            double sw, coarseValue;
+            if (f == 1) { sw = smallSkin[i]; coarseValue = coarse[i]; }
+            else {
+                const float fx = std::clamp((float(x) + 0.5f) / f - 0.5f, 0.f, float(sw2 - 1));
+                const float fy = std::clamp((float(y) + 0.5f) / f - 0.5f, 0.f, float(sh2 - 1));
+                const int x0 = int(fx), y0 = int(fy), x1 = std::min(x0 + 1, sw2 - 1), y1 = std::min(y0 + 1, sh2 - 1);
+                const float tx = fx - float(x0), ty = fy - float(y0);
+                auto up = [&](const std::vector<float> &v) {
+                    const float *p0 = v.data() + size_t(y0) * size_t(sw2), *p1 = v.data() + size_t(y1) * size_t(sw2);
+                    const float top = p0[x0] + (p0[x1] - p0[x0]) * tx, bot = p1[x0] + (p1[x1] - p1[x0]) * tx;
+                    return double(top + (bot - top) * ty);
+                };
+                sw = up(smallSkin); coarseValue = up(coarse);
+            }
+            const double ce = std::clamp(coarseValue / (0.30 * strong), 0.0, 1.0);
             const double coarseEdge = ce * ce * (3 - 2 * ce);   // real contours only, not texture
             // Skin: sharpen only coarse edges, and fade out fully as the skin weight rises.
             const double t = std::clamp((sw - 0.25) / 0.35, 0.0, 1.0);

@@ -114,7 +114,7 @@ public:
     void addAiMask(int kind);             // 1 subject, 2 person, 3 skin, 4 background
     // One-click person flow: finds or adds the AI mask (person, skin or background = inverted person)
     // and sets one effect on it. Returns the mask index (-1 if 16 masks already).
-    int personEffect(int ai, bool invert, double Adjust::Mask::*field, double value);
+    int personEffect(int ai, bool invert, double LocalAdjust::*field, double value);
     void setDownloadProgress(qint64 got, qint64 total);   // model download bar
 Q_SIGNALS:
     void healToolToggled(bool on);

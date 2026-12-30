@@ -210,7 +210,7 @@ int runSelfTest(const QString &samplesDir) {
     }
     // Develop.
     {
-        Adjust a; a.exposure = 1.0; a.saturation = -100;
+        Adjust a; a.local.exposure = 1.0; a.local.saturation = -100;
         check(Adjust::parse(a.serialize()) == a, "Adjust serialize round-trip");
         QImage g(64, 64, QImage::Format_RGB32); g.fill(QColor(100, 60, 40));
         const QImage o = applyAdjust(g, a);
@@ -230,8 +230,8 @@ int runSelfTest(const QString &samplesDir) {
             "crs:SaturationAdjustmentOrange=\"-12\" crs:IncrementalTemperature=\"+8\" crs:Clarity2012=\"+20\">"
             "<crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">Warm Skin</rdf:li></rdf:Alt></crs:Name>"
             "</rdf:Description></rdf:RDF></x:xmpmeta>"), "fallback");
-        check(pr.name == "Warm Skin" && qAbs(pr.adjust.exposure - 0.7) < 1e-6 && pr.adjust.contrast == 15
-                  && pr.adjust.skinSat == -12 && pr.adjust.warmth > 0, "ACR preset mapped");
+        check(pr.name == "Warm Skin" && qAbs(pr.adjust.local.exposure - 0.7) < 1e-6 && pr.adjust.local.contrast == 15
+                  && pr.adjust.local.skinSat == -12 && pr.adjust.local.warmth > 0, "ACR preset mapped");
         check(pr.unmapped.join(",").contains("Clarity"), "unsupported ACR settings listed");
     }
     // Export.
@@ -290,7 +290,7 @@ int runSelfTest(const QString &samplesDir) {
     }
     // 0.3 develop: tone curve, clarity/texture, crop/straighten, 16-bit, sharpening, file names.
     {
-        Adjust c; c.curve[2] = 20; c.clarity = 50; c.angle = 2.5; c.cropL = 10; c.curve[0] = -5;
+        Adjust c; c.curve[2] = 20; c.local.clarity = 50; c.angle = 2.5; c.cropL = 10; c.curve[0] = -5;
         check(Adjust::parse(c.serialize()) == c && Adjust::parse(c.serialize()).curve[2] == 20, "new develop fields round-trip");
         QImage ramp(256, 16, QImage::Format_RGB32);
         for (int y = 0; y < 16; ++y) for (int x = 0; x < 256; ++x) ramp.setPixel(x, y, qRgb(x, x, x));
@@ -303,10 +303,10 @@ int runSelfTest(const QString &samplesDir) {
         // Clarity: more local contrast on a soft edge.
         QImage edgeImg(200, 200, QImage::Format_RGB32);
         for (int y = 0; y < 200; ++y) for (int x = 0; x < 200; ++x) edgeImg.setPixel(x, y, x < 100 ? qRgb(100, 100, 100) : qRgb(150, 150, 150));
-        Adjust cl; cl.clarity = 100;
+        Adjust cl; cl.local.clarity = 100;
         const QImage ec = applyAdjust(edgeImg, cl);
         check(qGray(ec.pixel(104, 100)) - qGray(ec.pixel(95, 100)) > 55, QStringLiteral("clarity raises local contrast (edge step 50 -> %1)").arg(qGray(ec.pixel(104, 100)) - qGray(ec.pixel(95, 100))));
-        Adjust tx; tx.texture = -100;
+        Adjust tx; tx.local.texture = -100;
         QImage noise(200, 200, QImage::Format_RGB32);
         for (int y = 0; y < 200; ++y) for (int x = 0; x < 200; ++x) { const int nv = 128 + (((x * 7 + y * 13) % 5) - 2) * 12; noise.setPixel(x, y, qRgb(nv, nv, nv)); }
         auto spread = [](const QImage &im) { int mn = 255, mx = 0; for (int x = 50; x < 150; ++x) { mn = qMin(mn, qGray(im.pixel(x, 100))); mx = qMax(mx, qGray(im.pixel(x, 100))); } return mx - mn; };
@@ -324,7 +324,7 @@ int runSelfTest(const QString &samplesDir) {
         // 16-bit working precision.
         QImage deep(1024, 4, QImage::Format_RGBX64);
         for (int x = 0; x < 1024; ++x) for (int y = 0; y < 4; ++y) deep.setPixelColor(x, y, QColor::fromRgba64(quint16(x * 16), quint16(x * 16), quint16(x * 16)));
-        Adjust ev; ev.exposure = 1.5; ev.contrast = 30;
+        Adjust ev; ev.local.exposure = 1.5; ev.local.contrast = 30;
         const QImage dd = applyAdjust(deep, ev);
         QSet<quint16> levels;
         for (int x = 0; x < 1024; ++x) levels.insert(reinterpret_cast<const QRgba64 *>(dd.constScanLine(1))[x].red());
@@ -334,7 +334,7 @@ int runSelfTest(const QString &samplesDir) {
         check(qGray(sh.pixel(100, 50)) > 150 && qGray(sh.pixel(99, 50)) < 100 && sharpenOutput(edgeImg, 0) == edgeImg, "output sharpening adds edge contrast; 0 = off");
         {
             QImage big(2048, 1365, QImage::Format_RGB32); big.fill(QColor(120, 90, 70));
-            Adjust all; all.exposure = 0.3; all.contrast = 20; all.curve[2] = 10; all.vibrance = 20; all.clarity = 30; all.texture = 20; all.angle = 1;
+            Adjust all; all.local.exposure = 0.3; all.local.contrast = 20; all.curve[2] = 10; all.local.vibrance = 20; all.local.clarity = 30; all.local.texture = 20; all.angle = 1;
             applyAdjust(big, all);
             QElapsedTimer tt; tt.start();
             const QImage o = applyAdjust(big, all);
@@ -350,9 +350,9 @@ int runSelfTest(const QString &samplesDir) {
     // 0.4 develop: point curve, masks, aspect crop, skin smoothing, auto WB / tone.
     {
         Adjust pc; pc.points = {{0, 0}, {0.25, 0.18}, {0.5, 0.55}, {0.75, 0.85}, {1, 1}};
-        Adjust::Mask rm; rm.exposure = 1; rm.invert = true; pc.masks << rm;
-        Adjust::Mask lm; lm.type = 2; lm.a = 0.5; lm.b = 0; lm.c = 0.5; lm.d = 0.6; lm.shadows = 30; pc.masks << lm;
-        pc.smooth = 40;
+        Adjust::Mask rm; rm.local.exposure = 1; rm.invert = true; pc.masks << rm;
+        Adjust::Mask lm; lm.type = 2; lm.a = 0.5; lm.b = 0; lm.c = 0.5; lm.d = 0.6; lm.local.shadows = 30; pc.masks << lm;
+        pc.local.smooth = 40;
         const Adjust pr2 = Adjust::parse(pc.serialize());
         check(pr2 == pc && pr2.points.size() == 5 && pr2.masks.size() == 2 && pr2.masks[1].type == 2 && pr2.masks[0].invert,
               "point curve, masks and smoothing round-trip");
@@ -370,7 +370,7 @@ int runSelfTest(const QString &samplesDir) {
         check(maskWeight(l, 0.3, 0) == 1 && maskWeight(l, 0.3, 1) == 0 && qAbs(maskWeight(l, 0.9, 0.5) - 0.5) < 1e-9,
               "linear mask: full at start, half midway, none at end");
         QImage flat(200, 200, QImage::Format_RGB32); flat.fill(QColor(90, 90, 90));
-        Adjust mk; Adjust::Mask brighten; brighten.c = 0.2; brighten.d = 0.2; brighten.feather = 20; brighten.exposure = 1; mk.masks << brighten;
+        Adjust mk; Adjust::Mask brighten; brighten.c = 0.2; brighten.d = 0.2; brighten.feather = 20; brighten.local.exposure = 1; mk.masks << brighten;
         const QImage mo = applyAdjust(flat, mk);
         check(qGray(mo.pixel(100, 100)) > 110 && qGray(mo.pixel(5, 5)) == 90, QStringLiteral("radial +1 EV brightens only inside (centre %1, corner %2)").arg(qGray(mo.pixel(100, 100))).arg(qGray(mo.pixel(5, 5))));
         Adjust ac; ac.cropL = 5; ac.cropR = 5;
@@ -386,7 +386,7 @@ int runSelfTest(const QString &samplesDir) {
             const int blot = ((x / 8 + y / 8) % 2) ? 12 : -12;
             skinImg.setPixel(x, y, x < 600 ? qRgb(200 + blot, 150 + blot, 120 + blot) : qRgb(128 + blot, 128 + blot, 128 + blot));
         }
-        Adjust sm; sm.smooth = 100;
+        Adjust sm; sm.local.smooth = 100;
         const QImage so2 = applyAdjust(skinImg, sm);
         auto rng = [](const QImage &im, int x0) { int mn = 255, mx = 0; for (int x = x0; x < x0 + 60; ++x) { mn = qMin(mn, qGray(im.pixel(x, 150))); mx = qMax(mx, qGray(im.pixel(x, 150))); } return mx - mn; };
         check(rng(so2, 200) < rng(skinImg, 200) * 0.7 && rng(so2, 800) == rng(skinImg, 800),
@@ -408,14 +408,14 @@ int runSelfTest(const QString &samplesDir) {
         QImage cast(200, 200, QImage::Format_RGB32); cast.fill(QColor(150, 128, 108));
         Adjust wb; autoWhiteBalance(wb, cast);
         const QColor nc = applyAdjust(cast, wb).pixelColor(50, 50);
-        check(wb.warmth < 0 && wb.warmth > -100 && qAbs(wb.tint) < 100 && qAbs(nc.red() - nc.blue()) < 4 && qAbs(nc.green() - nc.red()) < 4,
-              QStringLiteral("auto WB: warmth %1 tint %2 -> rgb %3,%4,%5").arg(wb.warmth).arg(wb.tint).arg(nc.red()).arg(nc.green()).arg(nc.blue()));
+        check(wb.local.warmth < 0 && wb.local.warmth > -100 && qAbs(wb.local.tint) < 100 && qAbs(nc.red() - nc.blue()) < 4 && qAbs(nc.green() - nc.red()) < 4,
+              QStringLiteral("auto WB: warmth %1 tint %2 -> rgb %3,%4,%5").arg(wb.local.warmth).arg(wb.local.tint).arg(nc.red()).arg(nc.green()).arg(nc.blue()));
         QImage dark(200, 200, QImage::Format_RGB32);
         for (int y = 0; y < 200; ++y) for (int x = 0; x < 200; ++x) dark.setPixel(x, y, qRgb(x / 5 + 20, x / 5 + 20, x / 5 + 20));
         Adjust at; autoTone(at, dark);
-        check(at.exposure > 0.5 && qGray(applyAdjust(dark, at).pixel(100, 100)) > 80, QStringLiteral("auto tone lifts a dark frame (EV %1)").arg(at.exposure));
+        check(at.local.exposure > 0.5 && qGray(applyAdjust(dark, at).pixel(100, 100)) > 80, QStringLiteral("auto tone lifts a dark frame (EV %1)").arg(at.local.exposure));
         QImage big(2048, 1365, QImage::Format_RGB32); big.fill(QColor(200, 150, 120));
-        Adjust all = pc; all.clarity = 20; all.masks[0].clarity = 30;
+        Adjust all = pc; all.local.clarity = 20; all.masks[0].local.clarity = 30;
         applyAdjust(big, all);
         QElapsedTimer tm; tm.start();
         applyAdjust(big, all);
@@ -423,7 +423,7 @@ int runSelfTest(const QString &samplesDir) {
         check(ms < 1500, QStringLiteral("develop with curve, 2 masks, smoothing, 2048 px: %1 ms").arg(ms));
         // 0.5 brush mask: paint, erase, feather, flow, density, auto-mask, round-trip.
         {
-            Adjust::Mask br; br.type = 3; br.exposure = 1; br.warmth = 20; br.density = 80;
+            Adjust::Mask br; br.type = 3; br.local.exposure = 1; br.local.warmth = 20; br.density = 80;
             br.dabs << Adjust::Dab{0.3, 0.5, 0.1, 100, 0, false} << Adjust::Dab{0.32, 0.5, 0.1, 100, 0, false}
                     << Adjust::Dab{0.7, 0.5, 0.1, 50, 50, false} << Adjust::Dab{0.3, 0.5, 0.03, 100, 0, true};
             Adjust ba; ba.masks << br;
@@ -555,7 +555,7 @@ int runSelfTest(const QString &samplesDir) {
             if (gentle) russellWeakest = std::min(russellWeakest, d);
             if (!gentle && bp.name != QStringLiteral("Skin retouch") && d < weakest) { weakest = d; weakName = bp.name; }
             strongest = std::max(strongest, d);
-            if (bp.adjust.smooth < 50) scales &= meanDelta(scaleAdjust(bp.adjust, 1.5)) > d && meanDelta(scaleAdjust(bp.adjust, 0.5)) < d;
+            if (bp.adjust.local.smooth < 50) scales &= meanDelta(scaleAdjust(bp.adjust, 1.5)) > d && meanDelta(scaleAdjust(bp.adjust, 0.5)) < d;
         }
         qInfo().noquote() << QStringLiteral("  preset mean change (levels): %1").arg(deltas.join(' '));
         // "Skin retouch" only smooths texture, so flat test tones barely move by design; every other look must be obvious.
@@ -565,12 +565,12 @@ int runSelfTest(const QString &samplesDir) {
         check(scales, "preset amount: 150% is stronger and 50% weaker than 100% for every preset");
         for (const char *nm : {"Golden-hour glow", "Clean bright commercial", "Dark & dramatic", "Soft matte film", "Cinematic teal & orange", "High-contrast B&W"})
             check(names.contains(QString::fromUtf8(nm)), QStringLiteral("preset present: %1").arg(QString::fromUtf8(nm)));
-        Adjust src; src.exposure = 0.5; src.warmth = 20; src.cropL = 10; src.clarity = 30; src.masks << Adjust::Mask{};
-        Adjust dst; dst.exposure = -1; dst.cropT = 5; dst.texture = 40;
+        Adjust src; src.local.exposure = 0.5; src.local.warmth = 20; src.cropL = 10; src.local.clarity = 30; src.masks << Adjust::Mask{};
+        Adjust dst; dst.local.exposure = -1; dst.cropT = 5; dst.local.texture = 40;
         const Adjust light = syncAdjust(dst, src, SyncLight);
-        check(light.exposure == 0.5 && light.warmth == 0 && light.cropT == 5 && light.texture == 40 && light.masks.isEmpty(), "sync light only");
+        check(light.local.exposure == 0.5 && light.local.warmth == 0 && light.cropT == 5 && light.local.texture == 40 && light.masks.isEmpty(), "sync light only");
         const Adjust most = syncAdjust(dst, src, SyncAll & ~SyncCrop);
-        check(most.warmth == 20 && most.clarity == 30 && most.texture == 0 && most.cropT == 5 && most.cropL == 0 && most.masks.size() == 1,
+        check(most.local.warmth == 20 && most.local.clarity == 30 && most.local.texture == 0 && most.cropT == 5 && most.cropL == 0 && most.masks.size() == 1,
               "sync everything but crop keeps the target's crop");
         check(syncAdjust(dst, src, SyncAll) == src, "sync all copies everything");
     }
@@ -953,9 +953,9 @@ int runSelfTest(const QString &samplesDir) {
             return disc;
         });
         Adjust off, on;
-        Adjust::Mask pm; pm.type = 4; pm.ai = 2; pm.exposure = 0; pm.feather = 40;
+        Adjust::Mask pm; pm.type = 4; pm.ai = 2; pm.local.exposure = 0; pm.feather = 40;
         off.masks << pm;
-        pm.smooth = 80;
+        pm.local.smooth = 80;
         on.masks << pm;
         QElapsedTimer st; st.start();
         const QImage a0 = applyAdjust(skinImg, off), a1 = applyAdjust(skinImg, on);
@@ -1004,7 +1004,7 @@ int runSelfTest(const QString &samplesDir) {
         check(outsideMax <= 1 && insideMean > 1.5, "skin smoothing changes pixels inside the person mask only (outside within 1 level)");
         check(fineKept > 0.6 && midLeft < 0.75, "skin smoothing keeps pore-scale texture and removes blotches (frequency separation)");
         Adjust rt = Adjust::parse(on.serialize());
-        check(rt.masks.size() == 1 && rt.masks[0].smooth == 80, "mask skin smoothing survives save and load");
+        check(rt.masks.size() == 1 && rt.masks[0].local.smooth == 80, "mask skin smoothing survives save and load");
     }
     {   // zoom: tools stay pinned to the same original-image point at every zoom level
         ImageView zv;
@@ -1046,7 +1046,7 @@ int runSelfTest(const QString &samplesDir) {
               QStringLiteral("brush stroke: %1 dabs every <=0.3 along a 1.0 drag").arg(pts.size()));
         DevelopPanel dp;
         Adjust in;
-        in.exposure = 0.5;
+        in.local.exposure = 0.5;
         Adjust::Mask bm; bm.type = 3; bm.dabs << Adjust::Dab{.5, .5, .05, 60, 50, false};
         in.masks << bm;
         Adjust::Spot sp{.3, .3, .02, .4, .3}; in.spots << sp;
@@ -1071,7 +1071,7 @@ int runSelfTest(const QString &samplesDir) {
         const float in = subj.empty() ? 0 : subj[85 * 240 + 120], corner = subj.empty() ? 1 : subj[5 * 240 + 5];
         check(subj.size() == 240 * 160 && in > 0.5f && corner < 0.2f && bg.size() == subj.size() && std::abs(bg[85 * 240 + 120] - (1 - in)) < 1e-4f,
               QStringLiteral("AI subject mask: inside %1, corner %2, background inverts (%3 ms)").arg(in, 0, 'f', 2).arg(corner, 0, 'f', 2).arg(ms));
-        Adjust::Mask am; am.type = 4; am.ai = 1; am.exposure = 1;
+        Adjust::Mask am; am.type = 4; am.ai = 1; am.local.exposure = 1;
         Adjust ad; ad.masks << am;
         const QImage dev = applyAdjust(img, ad);
         check(qRed(dev.pixel(240, 170)) > 240 && std::abs(qBlue(dev.pixel(5, 5)) - 150) <= 6,
@@ -1131,7 +1131,7 @@ int runSelfTest(const QString &samplesDir) {
     {   // 0.6 brush speed: a long stroke (2,000 dabs) on a 2048 px develop
         QImage big(2048, 1365, QImage::Format_RGB32);
         big.fill(QColor(120, 110, 100));
-        Adjust::Mask bm; bm.type = 3; bm.exposure = .5;
+        Adjust::Mask bm; bm.type = 3; bm.local.exposure = .5;
         for (int i = 0; i < 2000; ++i) bm.dabs << Adjust::Dab{.1 + .8 * i / 2000.0, .5 + .3 * std::sin(i / 90.0), .03, 80, 50, false};
         Adjust ba; ba.masks << bm;
         QElapsedTimer bt; bt.start();
@@ -1144,7 +1144,7 @@ int runSelfTest(const QString &samplesDir) {
         QImage flat(400, 200, QImage::Format_RGB32);
         flat.fill(QColor(100, 100, 100));
         Adjust cr; cr.cropL = 40; cr.angle = 3;
-        Adjust::Mask rm; rm.type = 1; rm.a = .75; rm.b = .5; rm.c = .05; rm.d = .1; rm.exposure = 1;   // src = true
+        Adjust::Mask rm; rm.type = 1; rm.a = .75; rm.b = .5; rm.c = .05; rm.d = .1; rm.local.exposure = 1;   // src = true
         cr.masks << rm;
         const QImage o1 = applyAdjust(flat, cr);
         const QPointF fp0 = sourceToFrame(cr, QSizeF(flat.size()), QPointF(.75, .5));
@@ -1225,14 +1225,14 @@ int runSelfTest(const QString &samplesDir) {
         const Adjust src = Adjust::parse(QStringLiteral("ev=0.5;con=10;sat=5;vig=20;grain=10;ang=2;cl=5;rot=1;spot=0.1,0.1,0.02,0.2,0.2,50,100,0;mask=1,0.5,0.5,0.2,0.2,50,0,0.5,0,0,0,0,100,0,0,1"));
         const Adjust dst = Adjust::parse(QStringLiteral("ev=-1;ang=-3;cl=9;spot=0.7,0.7,0.02,0.6,0.6,50,100,0"));
         const Adjust d = syncAdjust(dst, src, SyncDefault);
-        check(SyncDefault == (SyncAll & ~(SyncCrop | SyncMasks | SyncSpots)) && qAbs(d.exposure - 0.5) < 1e-9 && d.contrast == 10 && d.vignette == 20
+        check(SyncDefault == (SyncAll & ~(SyncCrop | SyncMasks | SyncSpots)) && qAbs(d.local.exposure - 0.5) < 1e-9 && d.local.contrast == 10 && d.vignette == 20
                   && d.angle == -3 && d.cropL == 9 && d.rot90 == 0 && d.spots.size() == 1 && d.spots[0].x == 0.7 && d.masks.isEmpty(),
               "default copy/sync groups carry light, colour and effects but keep each photo's crop, masks and spots");
         const Adjust all = syncAdjust(dst, src, SyncAll);
         check(all.angle == 2 && all.cropL == 5 && all.rot90 == 1 && all.spots.size() == 1 && all.spots[0].x == 0.1 && all.masks.size() == 1,
               "checking crop, masks and spots copies them too");
         const Adjust sp = syncAdjust(dst, src, SyncSpots);
-        check(sp.spots.size() == 1 && sp.spots[0].x == 0.1 && sp.exposure == -1, "spot heals copy only when picked");
+        check(sp.spots.size() == 1 && sp.spots[0].x == 0.1 && sp.local.exposure == -1, "spot heals copy only when picked");
     }
     // 0.8.0 orientation, effects compatibility, export presets, metadata, skin-safe sharpening.
     {
@@ -1336,12 +1336,12 @@ int runSelfTest(const QString &samplesDir) {
               QStringLiteral("skin-safe sharpening: skin detail gain %1 vs %2 plain; edge gain %3 vs %4").arg(skinSafe, 0, 'f', 0).arg(skinPlain, 0, 'f', 0).arg(edgeSafe, 0, 'f', 0).arg(edgePlain, 0, 'f', 0));
     }
     {   // 0.8.1: develop strings round-trip the new colour and mask settings
-        const QString d = QStringLiteral("wh=-10;bk=5;dh=12;hh=1,2,3,4,5,6,7,8;hs=0,-5,0,0,15,15,0,0;hl=0,8,0,0,0,0,0,0;bw=1;bwm=10,15,0,0,0,-5,0,0;cg=40,25,0,0,0,0,45,30,0,50,10;mask=2,0.5,0,0.5,0.45,50,0,-0.5,0,0,0,0,100,0,0,1;mx=0,5,6,7,8,9,10,11,12,1,2,3,4,5,6,7,8,8,7,6,5,4,3,2,1,1,1,1,1,1,1,1,1");
+        const QString d = QStringLiteral("wh=-10;bk=5;dh=12;hh=1,2,3,4,5,6,7,8;hs=0,-5,0,0,15,15,0,0;hl=0,8,0,0,0,0,0,0;bw=1;bwm=10,15,0,0,0,-5,0,0;cg=40,25,0,0,0,0,45,30,0,50,10;mask=2,0.5,0,0.5,0.45,50,0,-0.5,0,0,0,0,100,0,0,1;ml=0|con=5|hi=6|wh=7|bk=8|tint=9|vib=10|tex=11|dh=12|hh=1,2,3,4,5,6,7,8|hs=8,7,6,5,4,3,2,1|hl=1,1,1,1,1,1,1,1");
         const Adjust a = Adjust::parse(d);
         const Adjust b = Adjust::parse(a.serialize());
-        const bool ok = b.serialize() == a.serialize() && a.whites == -10 && a.blacks == 5 && a.dehaze == 12 && a.bw
-            && a.hslSat[1] == -5 && a.hslSat[4] == 15 && a.bwMix[1] == 15 && a.cgHue[0] == 40 && a.cgBalance == 10
-            && a.masks.size() == 1 && a.masks[0].contrast == 5 && a.masks[0].dehaze == 12 && a.masks[0].hslHue[0] == 1 && a.masks[0].hslLum[7] == 1;
+        const bool ok = b.serialize() == a.serialize() && a.local.whites == -10 && a.local.blacks == 5 && a.local.dehaze == 12 && a.bw
+            && a.local.hslSat[1] == -5 && a.local.hslSat[4] == 15 && a.bwMix[1] == 15 && a.cgHue[0] == 40 && a.cgBalance == 10
+            && a.masks.size() == 1 && a.masks[0].local.contrast == 5 && a.masks[0].local.dehaze == 12 && a.masks[0].local.hslHue[0] == 1 && a.masks[0].local.hslLum[7] == 1;
         check(ok, QStringLiteral("0.8.1 colour and mask settings survive a develop-string round trip (%1)").arg(a.serialize()));
         bool looks = true; int n = 0;
         for (const Preset &p : builtinPresets())
@@ -1352,7 +1352,7 @@ int runSelfTest(const QString &samplesDir) {
         Preset sun;
         for (const Preset &p : builtinPresets()) if (p.name == QLatin1String("Phoenix Sun")) sun = p;
         const Adjust out = syncAdjust(base, sun.adjust, sun.groups & ~SyncCrop);
-        check(out.cropL == 10 && out.spots.size() == 1 && out.masks.size() == 1 && out.highlights == -60 && out.whites == -10,
+        check(out.cropL == 10 && out.spots.size() == 1 && out.masks.size() == 1 && out.local.highlights == -60 && out.local.whites == -10,
               QStringLiteral("applying Phoenix Sun keeps the photo's crop, spot and mask"));
         check(hueBand(25) == 1 && hueBand(5) == 0 && hueBand(215) == 5, QStringLiteral("skin hues land in the orange band, red in red, blue in blue"));
     }
@@ -1413,6 +1413,57 @@ int runSelfTest(const QString &samplesDir) {
             check(rc <= 1.01 && rt <= 1.01, QStringLiteral("skin-safe sharpening on photo A: fine-detail ratio cheek %1, thigh %2 (limit 1.01), %3 ms").arg(rc, 0, 'f', 4).arg(rt, 0, 'f', 4).arg(ms, 0, 'f', 0));
             check(ge > 0.05 && gl > 0.05, QStringLiteral("skin-safe sharpening on photo A keeps edge gain: eyes %1, lips %2").arg(ge, 0, 'f', 3).arg(gl, 0, 'f', 3));
         } else std::printf("note  photo A missing; skin ratio check skipped\n");
+    }
+    {   // 0.8.1 backward compatibility: develop strings written by 0.8.0 parse to the same values
+        const QString old = QStringLiteral(
+            "ev=0.65;con=-12;hi=-75;sh=50;warm=2;tint=-3;sat=-6;vib=28;skinsat=-10;skinlum=8;clar=-28;tex=15;"
+            "ang=1.5;cl=2;ct=3;cr=4;cb=5;sm=25;grain=20;vig=35;ssh=-12;shi=18;vmid=45;rot=1;c0=10;c100=-5;"
+            "mask=1,0.5,0.4,0.2,0.3,60,1,-0.5,10,20;"
+            "mask=2,0.5,0,0.5,0.45,50,0,-0.7,12,-5,8,-9,80,0,0;"
+            "mask=1,0.47,0.3,0.15,0.12,60,0,0.8,-4,6,3,2,100,0,0,1;"
+            "mask=3,0.5,0.5,0.25,0.3,50,0,0.2,5,0,-3,4,70,1,0,1,40,15,25|0.2000:0.3000:0.0500:80:50:0/0.4000:0.5000:0.0200:30:20:1;"
+            "spot=0.4000,0.3000,0.0300,0.5000,0.3000,50,100,0");
+        const Adjust a = Adjust::parse(old);
+        const LocalAdjust &g = a.local;
+        bool ok = g.exposure == .65 && g.contrast == -12 && g.highlights == -75 && g.shadows == 50
+            && g.warmth == 2 && g.tint == -3 && g.saturation == -6 && g.vibrance == 28
+            && g.skinSat == -10 && g.skinLum == 8 && g.clarity == -28 && g.texture == 15 && g.smooth == 25
+            && a.angle == 1.5 && a.cropL == 2 && a.cropT == 3 && a.cropR == 4 && a.cropB == 5
+            && a.grain == 20 && a.vignette == 35 && a.splitSh == -12 && a.splitHi == 18 && a.vigMid == 45
+            && a.rot90 == 1 && a.curve[0] == 10 && a.curve[4] == -5 && a.spots.size() == 1 && a.masks.size() == 4
+            && g.whites == 0 && g.blacks == 0 && g.dehaze == 0 && !a.bw;
+        if (a.masks.size() == 4) {
+            const auto &m = a.masks;
+            ok &= m[0].type == 1 && !m[0].src && m[0].invert && m[0].feather == 60
+                && m[0].local.exposure == -.5 && m[0].local.shadows == 10 && m[0].local.clarity == 20
+                && m[0].local.warmth == 0 && m[0].local.saturation == 0;
+            ok &= m[1].type == 2 && !m[1].src && m[1].local.exposure == -.7 && m[1].local.shadows == 12
+                && m[1].local.clarity == -5 && m[1].local.warmth == 8 && m[1].local.saturation == -9 && m[1].density == 80;
+            ok &= m[2].src && m[2].local.exposure == .8 && m[2].local.shadows == -4 && m[2].local.clarity == 6
+                && m[2].local.warmth == 3 && m[2].local.saturation == 2 && m[2].local.smooth == 0;
+            ok &= m[3].type == 3 && m[3].autoMask && m[3].density == 70 && m[3].local.smooth == 40
+                && m[3].local.sharpen == 15 && m[3].local.blur == 25 && m[3].dabs.size() == 2
+                && m[3].local.exposure == .2 && m[3].local.warmth == -3 && m[3].local.saturation == 4;
+        }
+        const Adjust b = Adjust::parse(a.serialize());
+        bool stable = b.serialize() == a.serialize() && b.masks.size() == 4;
+        for (int i = 0; stable && i < 4; ++i) stable &= b.masks[i].src == a.masks[i].src;
+        check(ok && stable, QStringLiteral("0.8.0 develop strings (global and 10/15/16/19-field masks) parse identically and resave stably"));
+
+        // Global and mask share one representation and, at full coverage, one rendering path.
+        const QString shared = QStringLiteral("ev=0.3|con=12|hi=-20|sh=15|warm=8|tint=-4|sat=10|vib=12|wh=5|bk=-5|hs=0,10,0,0,0,0,0,0");
+        Adjust global = Adjust::parse(QString(shared).replace('|', ';'));
+        Adjust masked = Adjust::parse(QStringLiteral("mask=1,0.5,0.5,3,3,50,0,0,0,0,0,0,100,0,0,0;ml=0|") + shared);
+        QImage im(64, 48, QImage::Format_RGB32);
+        for (int y = 0; y < 48; ++y) for (int x = 0; x < 64; ++x) im.setPixel(x, y, qRgb(80 + x * 2, 70 + y * 2, 60 + x));
+        const QImage go = applyAdjust(im, global, 1), mo = applyAdjust(im, masked, 1);
+        int diff = 0;
+        for (int y = 0; y < 48; ++y) for (int x = 0; x < 64; ++x) {
+            const QRgb p0 = go.pixel(x, y), p1 = mo.pixel(x, y);
+            diff = std::max({diff, std::abs(qRed(p0) - qRed(p1)), std::abs(qGreen(p0) - qGreen(p1)), std::abs(qBlue(p0) - qBlue(p1))});
+        }
+        check(masked.masks.size() == 1 && global.local.write() == masked.masks[0].local.write() && diff <= 2,
+              QStringLiteral("shared LocalAdjust: a full-coverage mask matches the global edit (max difference %1 levels)").arg(diff));
     }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");

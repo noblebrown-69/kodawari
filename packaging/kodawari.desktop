@@ -1,9 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Kodawari
-GenericName=Photo culling
+GenericName=Photo Editor
 Comment=こだわり — cull, rate and label RAW shoots
 Exec=kodawari %F
 Icon=kodawari
 Categories=Graphics;Photography;
 Terminal=false
+StartupWMClass=kodawari
+MimeType=image/jpeg;image/png;image/tiff;image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-adobe-dng;
