@@ -37,5 +37,10 @@ std::vector<FaceInfo> detectFaces(const QImage &img);
 // Guardrail: unless overrideSubject, the mask is clipped by the inverse subject mask.
 std::vector<float> clipRemovalMask(const std::vector<float> &mask, const std::vector<float> &subject, bool overrideSubject);
 bool lamaPresent();
+// 0.8.4: MODNet portrait matting (Apache-2.0) + trimap-band guided refinement, and Depth Anything V2 Small (Apache-2.0).
+bool mattingPresent();
+bool depthPresent();
+std::vector<float> portraitAlpha(const QImage &ref, int w, int h);
+std::vector<float> depthMap(const QImage &ref, int w, int h);
 QImage lamaRemove(const QImage &src, std::vector<float> mask, bool overrideSubject, QString *error = nullptr);
 }

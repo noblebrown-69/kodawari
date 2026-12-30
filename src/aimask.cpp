@@ -36,6 +36,13 @@ const Model kFace{"face_detection_yunet_2023mar.onnx", "https://github.com/openc
                   "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"};
 const Model kEye{"open_closed_eye.onnx", "https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx",
                  "4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593"};
+// 0.8.4: MODNet photographic portrait matting (Apache-2.0, ~25 MB) and Depth Anything V2 Small (Apache-2.0, ~95 MB).
+const Model kModnet{"modnet_photographic_portrait_matting.onnx",
+                    "https://huggingface.co/onnx-community/modnet-webnn/resolve/main/onnx/model.onnx",
+                    "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"};
+const Model kDepth{"depth_anything_v2_small.onnx",
+                   "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
+                   "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"};
 const Model &modelFor(int kind) { return kind == 5 ? kSamEnc : kind == 2 || kind == 3 ? kPerson : kSubject; }
 bool present(const Model &m) { return QFileInfo::exists(findModel(QString::fromLatin1(m.file))); }
 constexpr int kSide = 320;
@@ -498,6 +505,7 @@ void guidedRefine(std::vector<float> &p, const QImage &ref, int w, int h) {
 }
 
 
+static void guidedRefineTrimap(std::vector<float> &p, const QImage &ref, int w, int h, float eps, bool trimapOnly);
 std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px, double py) {
     if (!available() || ref.isNull() || w <= 0 || h <= 0 || kind < 1 || kind > 5) return {};
     if (kind == 5) {
@@ -530,8 +538,13 @@ std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px,
 #endif
     if (base.empty()) return {};
     std::vector<float> out = resample(base, w, h);
+    if ((kind == 1 || kind == 4) && present(kModnet)) {
+        out = portraitAlpha(ref, w, h);
+        if (kind == 4) for (float &v : out) v = 1.f - v;
+        return out;
+    }
     if (kind == 4) for (float &v : out) v = 1 - v;
-    if ((kind == 1 || kind == 4)) guidedRefine(out, ref, w, h);
+    if ((kind == 1 || kind == 4)) guidedRefineTrimap(out, ref, w, h, 2e-4f, true);
     if (kind == 3) {
         const QImage rr = ref.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBX64);
         for (int y = 0; y < h; ++y) {
@@ -643,5 +656,278 @@ QImage lamaRemove(const QImage &src, std::vector<float> mask, bool overrideSubje
 #endif
 }
 
+
+
+// Fast O(N) separable box mean (edge-clamped, OpenMP).
+static void fastBoxMean(const std::vector<float> &src, std::vector<float> &dst, int w, int h, int r) {
+    std::vector<float> tmp(src.size());
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const float *s = src.data() + size_t(y) * w;
+        float *t = tmp.data() + size_t(y) * w;
+        double acc = 0;
+        for (int x = -r; x <= r; ++x) acc += s[std::clamp(x, 0, w - 1)];
+        const double inv = 1.0 / (2 * r + 1);
+        for (int x = 0; x < w; ++x) {
+            t[x] = float(acc * inv);
+            acc += s[std::clamp(x + r + 1, 0, w - 1)] - s[std::clamp(x - r, 0, w - 1)];
+        }
+    }
+    dst.resize(src.size());
+#pragma omp parallel for schedule(static)
+    for (int x = 0; x < w; ++x) {
+        double acc = 0;
+        for (int y = -r; y <= r; ++y) acc += tmp[size_t(std::clamp(y, 0, h - 1)) * w + x];
+        const double inv = 1.0 / (2 * r + 1);
+        for (int y = 0; y < h; ++y) {
+            dst[size_t(y) * w + x] = float(acc * inv);
+            acc += tmp[size_t(std::clamp(y + r + 1, 0, h - 1)) * w + x] - tmp[size_t(std::clamp(y - r, 0, h - 1)) * w + x];
+        }
+    }
+}
+
+// 0.8.4: Trimap-band RGB guided-filter refinement. Runs a 3-channel color guided filter on the
+// transition band (0.02 < p < 0.98, dilated) so hair strands and lace holes snap cleanly to
+// image edges while solid foreground (1) and background (0) stay untouched.
+static void guidedRefineTrimap(std::vector<float> &p, const QImage &ref, int w, int h, float eps = 2e-4f, bool trimapOnly = true) {
+    if (w < 32 || h < 32 || p.size() != size_t(w) * h) return;
+    const int ds = std::max(1, std::min(w, h) / 1400);
+    const int sw = (w + ds - 1) / ds, sh = (h + ds - 1) / ds;
+    const QImage g = ref.scaled(sw, sh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB32);
+    const size_t n = size_t(sw) * sh;
+    std::vector<float> Ir(n), Ig(n), Ib(n), P(n), band(n, 0.f);
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < sh; ++y) {
+        const QRgb *l = reinterpret_cast<const QRgb *>(g.constScanLine(y));
+        const int sy = std::min(h - 1, y * ds);
+        for (int x = 0; x < sw; ++x) {
+            const size_t i = size_t(y) * sw + x;
+            Ir[i] = qRed(l[x]) / 255.f; Ig[i] = qGreen(l[x]) / 255.f; Ib[i] = qBlue(l[x]) / 255.f;
+            const float pv = p[size_t(sy) * w + std::min(w - 1, x * ds)];
+            P[i] = pv;
+            if (pv > 0.02f && pv < 0.98f) band[i] = 1.f;
+        }
+    }
+    const int r = std::max(3, std::min(sw, sh) / 160);
+    std::vector<float> bandD;
+    if (trimapOnly) {
+        fastBoxMean(band, bandD, sw, sh, std::max(3, r));
+        for (float &v : bandD) v = std::clamp(v * 3.5f, 0.f, 1.f);
+    }
+    // Full 3x3 color guided filter (He et al. 2013): captures chroma boundaries (hair/lace vs sky/wall)
+    // even when luminance is similar!
+    std::vector<float> mIr, mIg, mIb, mP;
+    fastBoxMean(Ir, mIr, sw, sh, r); fastBoxMean(Ig, mIg, sw, sh, r); fastBoxMean(Ib, mIb, sw, sh, r); fastBoxMean(P, mP, sw, sh, r);
+    std::vector<float> rr(n), rg(n), rb(n), gg(n), gb(n), bb(n), rp(n), gp(n), bp(n);
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n; ++i) {
+        rr[i] = Ir[i]*Ir[i]; rg[i] = Ir[i]*Ig[i]; rb[i] = Ir[i]*Ib[i];
+        gg[i] = Ig[i]*Ig[i]; gb[i] = Ig[i]*Ib[i]; bb[i] = Ib[i]*Ib[i];
+        rp[i] = Ir[i]*P[i];  gp[i] = Ig[i]*P[i];  bp[i] = Ib[i]*P[i];
+    }
+    std::vector<float> mrr, mrg, mrb, mgg, mgb, mbb, mrp, mgp, mbp;
+    fastBoxMean(rr, mrr, sw, sh, r); fastBoxMean(rg, mrg, sw, sh, r); fastBoxMean(rb, mrb, sw, sh, r);
+    fastBoxMean(gg, mgg, sw, sh, r); fastBoxMean(gb, mgb, sw, sh, r); fastBoxMean(bb, mbb, sw, sh, r);
+    fastBoxMean(rp, mrp, sw, sh, r); fastBoxMean(gp, mgp, sw, sh, r); fastBoxMean(bp, mbp, sw, sh, r);
+
+    std::vector<float> ar(n), ag(n), ab(n), b0(n);
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n; ++i) {
+        const double vrr = mrr[i] - mIr[i]*mIr[i] + eps;
+        const double vrg = mrg[i] - mIr[i]*mIg[i];
+        const double vrb = mrb[i] - mIr[i]*mIb[i];
+        const double vgg = mgg[i] - mIg[i]*mIg[i] + eps;
+        const double vgb = mgb[i] - mIg[i]*mIb[i];
+        const double vbb = mbb[i] - mIb[i]*mIb[i] + eps;
+        const double crp = mrp[i] - mIr[i]*mP[i];
+        const double cgp = mgp[i] - mIg[i]*mP[i];
+        const double cbp = mbp[i] - mIb[i]*mP[i];
+        // Symmetric 3x3 inverse via cofactors
+        const double c00 = vgg*vbb - vgb*vgb, c01 = vrb*vgb - vrg*vbb, c02 = vrg*vgb - vrb*vgg;
+        const double c11 = vrr*vbb - vrb*vrb, c12 = vrg*vrb - vrr*vgb, c22 = vrr*vgg - vrg*vrg;
+        const double det = vrr*c00 + vrg*c01 + vrb*c02;
+        const double inv = std::abs(det) > 1e-12 ? 1.0 / det : 0.0;
+        ar[i] = float((c00*crp + c01*cgp + c02*cbp) * inv);
+        ag[i] = float((c01*crp + c11*cgp + c12*cbp) * inv);
+        ab[i] = float((c02*crp + c12*cgp + c22*cbp) * inv);
+        b0[i] = float(mP[i] - ar[i]*mIr[i] - ag[i]*mIg[i] - ab[i]*mIb[i]);
+    }
+    std::vector<float> mar, mag, mab, mb0;
+    fastBoxMean(ar, mar, sw, sh, r); fastBoxMean(ag, mag, sw, sh, r); fastBoxMean(ab, mab, sw, sh, r); fastBoxMean(b0, mb0, sw, sh, r);
+    std::vector<float> Q(n);
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n; ++i) {
+        const float q = std::clamp(mar[i]*Ir[i] + mag[i]*Ig[i] + mab[i]*Ib[i] + mb0[i], 0.f, 1.f);
+        Q[i] = trimapOnly ? (P[i] * (1.f - bandD[i]) + q * bandD[i]) : q;
+    }
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const double fy = std::clamp((y + 0.5) / ds - 0.5, 0.0, double(sh - 1));
+        const int y0 = int(fy), y1 = std::min(sh - 1, y0 + 1); const double ty = fy - y0;
+        for (int x = 0; x < w; ++x) {
+            const double fx = std::clamp((x + 0.5) / ds - 0.5, 0.0, double(sw - 1));
+            const int x0 = int(fx), x1 = std::min(sw - 1, x0 + 1); const double tx = fx - x0;
+            const double top = Q[size_t(y0) * sw + x0] * (1 - tx) + Q[size_t(y0) * sw + x1] * tx;
+            const double bot = Q[size_t(y1) * sw + x0] * (1 - tx) + Q[size_t(y1) * sw + x1] * tx;
+            p[size_t(y) * w + x] = float(top * (1 - ty) + bot * ty);
+        }
+    }
+}
+
+static std::vector<float> resample2D(const std::vector<float> &src, int sw, int sh, int w, int h) {
+    std::vector<float> out(size_t(w) * h);
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const double fy = std::clamp((y + 0.5) * sh / h - 0.5, 0.0, double(sh - 1));
+        const int y0 = int(fy), y1 = std::min(sh - 1, y0 + 1); const double ty = fy - y0;
+        for (int x = 0; x < w; ++x) {
+            const double fx = std::clamp((x + 0.5) * sw / w - 0.5, 0.0, double(sw - 1));
+            const int x0 = int(fx), x1 = std::min(sw - 1, x0 + 1); const double tx = fx - x0;
+            const double top = src[size_t(y0) * sw + x0] * (1 - tx) + src[size_t(y0) * sw + x1] * tx;
+            const double bot = src[size_t(y1) * sw + x0] * (1 - tx) + src[size_t(y1) * sw + x1] * tx;
+            out[size_t(y) * w + x] = float(top * (1 - ty) + bot * ty);
+        }
+    }
+    return out;
+}
+
+bool mattingPresent() { return present(kModnet); }
+bool depthPresent() { return present(kDepth); }
+
+std::vector<float> portraitAlpha(const QImage &ref, int w, int h) {
+    if (ref.isNull() || w <= 0 || h <= 0) return {};
+#ifdef KODAWARI_HAVE_ORT
+    if (present(kModnet)) {
+        struct Entry { int mw = 0, mh = 0; std::vector<float> data; };
+        static std::mutex mu;
+        static std::map<QByteArray, Entry> cache;
+        static std::vector<QByteArray> order;
+        const QByteArray key = imageKey(ref);
+        Entry e;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (auto it = cache.find(key); it != cache.end()) e = it->second;
+        }
+        if (e.data.empty()) {
+            // Aspect-preserving multiple of 32, short edge ~512, long edge <= 768.
+            int rw = ref.width(), rh = ref.height();
+            double sc = 512.0 / std::max(1, std::min(rw, rh));
+            if (std::max(rw, rh) * sc > 768.0) sc = 768.0 / std::max(1, std::max(rw, rh));
+            const int mw = std::max(32, (int(std::lround(rw * sc)) + 16) / 32 * 32);
+            const int mh = std::max(32, (int(std::lround(rh * sc)) + 16) / 32 * 32);
+            const QImage s = ref.scaled(mw, mh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB888);
+            std::vector<float> in(size_t(3) * mw * mh);
+            for (int y = 0; y < mh; ++y) {
+                const uchar *l = s.constScanLine(y);
+                for (int x = 0; x < mw; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        in[size_t(c) * mw * mh + size_t(y) * mw + x] = (l[3 * x + c] / 255.f - 0.5f) / 0.5f;
+            }
+            try {
+                Ort::Session *sess = sessionFor(kModnet);
+                Ort::AllocatorWithDefaultOptions alloc;
+                auto inName = sess->GetInputNameAllocated(0, alloc);
+                auto outName = sess->GetOutputNameAllocated(0, alloc);
+                int64_t sh[4] = {1, 3, mh, mw};
+                auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+                auto tin = Ort::Value::CreateTensor<float>(mem, in.data(), in.size(), sh, 4);
+                const char *ins[] = {inName.get()}, *outs[] = {outName.get()};
+                auto res = sess->Run(Ort::RunOptions{nullptr}, ins, &tin, 1, outs, 1);
+                auto osh = res[0].GetTensorTypeAndShapeInfo().GetShape();
+                e.mh = int(osh[osh.size() - 2]); e.mw = int(osh[osh.size() - 1]);
+                const float *d = res[0].GetTensorData<float>();
+                e.data.assign(d, d + size_t(e.mw) * e.mh);
+                for (float &v : e.data) v = std::clamp(v, 0.f, 1.f);
+            } catch (...) { e.data.clear(); }
+            if (!e.data.empty()) {
+                std::lock_guard<std::mutex> lk(mu);
+                cache[key] = e; order.push_back(key);
+                if (order.size() > 8) { cache.erase(order.front()); order.erase(order.begin()); }
+            }
+        }
+        if (!e.data.empty()) {
+            std::vector<float> out = resample2D(e.data, e.mw, e.mh, w, h);
+            guidedRefineTrimap(out, ref, w, h, 2e-4f, true);
+            return out;
+        }
+    }
+#endif
+    std::vector<float> fallback = segment(2, ref, w, h);
+    if (fallback.empty()) fallback = segment(1, ref, w, h);
+    if (!fallback.empty()) guidedRefineTrimap(fallback, ref, w, h, 2e-4f, true);
+    return fallback;
+}
+
+// 0.8.4: Depth Anything V2 Small ONNX (Apache-2.0). Output normalized to 0..1 where 1 = near, 0 = far
+// (verified empirically against C_orig.jpg: subject center ~1.66, far sky ~0.00).
+std::vector<float> depthMap(const QImage &ref, int w, int h) {
+    if (ref.isNull() || w <= 0 || h <= 0) return {};
+#ifdef KODAWARI_HAVE_ORT
+    if (present(kDepth)) {
+        struct Entry { int dw = 0, dh = 0; std::vector<float> data; };
+        static std::mutex mu;
+        static std::map<QByteArray, Entry> cache;
+        static std::vector<QByteArray> order;
+        const QByteArray key = imageKey(ref);
+        Entry e;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (auto it = cache.find(key); it != cache.end()) e = it->second;
+        }
+        if (e.data.empty()) {
+            constexpr int D = 518;
+            const QImage s = ref.scaled(D, D, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB888);
+            std::vector<float> in(size_t(3) * D * D);
+            const float mean[3] = {0.485f, 0.456f, 0.406f}, stdv[3] = {0.229f, 0.224f, 0.225f};
+            for (int y = 0; y < D; ++y) {
+                const uchar *l = s.constScanLine(y);
+                for (int x = 0; x < D; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        in[size_t(c) * D * D + size_t(y) * D + x] = (l[3 * x + c] / 255.f - mean[c]) / stdv[c];
+            }
+            try {
+                Ort::Session *sess = sessionFor(kDepth);
+                Ort::AllocatorWithDefaultOptions alloc;
+                auto inName = sess->GetInputNameAllocated(0, alloc);
+                auto outName = sess->GetOutputNameAllocated(0, alloc);
+                int64_t sh[4] = {1, 3, D, D};
+                auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+                auto tin = Ort::Value::CreateTensor<float>(mem, in.data(), in.size(), sh, 4);
+                const char *ins[] = {inName.get()}, *outs[] = {outName.get()};
+                auto res = sess->Run(Ort::RunOptions{nullptr}, ins, &tin, 1, outs, 1);
+                auto osh = res[0].GetTensorTypeAndShapeInfo().GetShape();
+                e.dh = int(osh[osh.size() - 2]); e.dw = int(osh[osh.size() - 1]);
+                const float *d = res[0].GetTensorData<float>();
+                const size_t N = size_t(e.dw) * e.dh;
+                std::vector<float> sorted(d, d + N);
+                std::nth_element(sorted.begin(), sorted.begin() + N / 100, sorted.end());
+                const float p1 = sorted[N / 100];
+                std::nth_element(sorted.begin(), sorted.begin() + N * 99 / 100, sorted.end());
+                const float p99 = sorted[N * 99 / 100];
+                const float inv = 1.f / std::max(1e-5f, p99 - p1);
+                e.data.resize(N);
+                for (size_t i = 0; i < N; ++i) e.data[i] = std::clamp((d[i] - p1) * inv, 0.f, 1.f);
+            } catch (...) { e.data.clear(); }
+            if (!e.data.empty()) {
+                std::lock_guard<std::mutex> lk(mu);
+                cache[key] = e; order.push_back(key);
+                if (order.size() > 8) { cache.erase(order.front()); order.erase(order.begin()); }
+            }
+        }
+        if (!e.data.empty()) {
+            std::vector<float> out = resample2D(e.data, e.dw, e.dh, w, h);
+            guidedRefineTrimap(out, ref, w, h, 1e-3f, false);
+            return out;
+        }
+    }
+#endif
+    // Fallback if depth model is absent: vertical gradient (bottom = closer, top = farther).
+    std::vector<float> out(size_t(w) * h);
+    for (int y = 0; y < h; ++y) {
+        const float v = float(y) / std::max(1, h - 1);
+        std::fill_n(out.data() + size_t(y) * w, w, v);
+    }
+    return out;
+}
 
 }   // namespace aimask

@@ -86,6 +86,12 @@ struct Adjust {
     double lutAmount = 100;                // 0..100% blend of the LUT
     QString lutHash;                       // SHA-256 hex fingerprint of the source .cube file
 
+    // 0.8.4 depth-aware background lens blur.
+    double lensBlur = 0;                   // 0..100 (default 0; button sets 35; max ~f/1.4)
+    double lensFocus = -1;                 // -1 = auto at subject median depth; 0..100 manual depth %
+    double lensFocusX = -1, lensFocusY = -1; // 0..1 click-to-focus point (-1 = unused)
+    double lensBokeh = 25;                 // 0..100 specular highlight boost for bokeh discs
+
     bool isIdentity() const;
     QString serialize() const;              // "ev=0.5;con=10" (only non-zero values)
     static Adjust parse(const QString &s);
@@ -119,6 +125,10 @@ void setRemoveProvider(RemoveFn fn);
 struct FaceInfo { double x, y, w, h; double k[10]; };
 using FaceFn = std::vector<FaceInfo> (*)(const QImage &ref);
 void setFaceProvider(FaceFn fn);
+using AlphaFn = std::vector<float> (*)(const QImage &ref, int w, int h);
+using DepthFn = std::vector<float> (*)(const QImage &ref, int w, int h);
+void setAlphaProvider(AlphaFn fn);
+void setDepthProvider(DepthFn fn);
 // Skin-tone weight 0..1 for 16-bit RGB (orange hues).
 double skinWeight16(double r, double g, double b);
 // 0.8.3: .cube 1D/3D LUT support (tetrahedral 3D interpolation) and source SHA-256 fingerprint.

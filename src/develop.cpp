@@ -171,6 +171,13 @@ QString Adjust::serialize() const {
         if (std::abs(lutAmount - 100.0) > 1e-6) parts << QStringLiteral("luta=") + QString::number(lutAmount, 'g', 6);
         if (!lutHash.isEmpty()) parts << QStringLiteral("luth=") + lutHash;
     }
+    if (lensBlur > 1e-6) {
+        parts << QStringLiteral("lblur=") + QString::number(lensBlur, 'g', 6);
+        if (lensFocus >= 0) parts << QStringLiteral("lfoc=") + QString::number(lensFocus, 'g', 6);
+        if (lensFocusX >= 0 && lensFocusY >= 0)
+            parts << QStringLiteral("lfx=") + QString::number(lensFocusX, 'f', 4) << QStringLiteral("lfy=") + QString::number(lensFocusY, 'f', 4);
+        if (std::abs(lensBokeh - 25.0) > 1e-6) parts << QStringLiteral("lbok=") + QString::number(lensBokeh, 'g', 6);
+    }
     for (const Spot &sp : spots) {
         QStringList sl;
         for (double v : {sp.x, sp.y, sp.r, sp.sx, sp.sy}) sl << QString::number(v, 'f', 4);
@@ -242,6 +249,11 @@ Adjust Adjust::parse(const QString &s) {
         if (k == QLatin1String("lut")) a.lut = QUrl::fromPercentEncoding(kv.section('=', 1).toLatin1());
         if (k == QLatin1String("luta")) a.lutAmount = std::clamp(v, 0.0, 100.0);
         if (k == QLatin1String("luth")) a.lutHash = kv.section('=', 1).trimmed();
+        if (k == QLatin1String("lblur")) a.lensBlur = std::clamp(v, 0.0, 100.0);
+        if (k == QLatin1String("lfoc")) a.lensFocus = std::clamp(v, -1.0, 100.0);
+        if (k == QLatin1String("lfx")) a.lensFocusX = std::clamp(v, -1.0, 1.0);
+        if (k == QLatin1String("lfy")) a.lensFocusY = std::clamp(v, -1.0, 1.0);
+        if (k == QLatin1String("lbok")) a.lensBokeh = std::clamp(v, 0.0, 100.0);
         if (k == QLatin1String("bw")) a.bw = v != 0;
         if (k == QLatin1String("bwm")) readArr(a.bwMix);
         if (k == QLatin1String("cg")) {
@@ -1004,6 +1016,329 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
 
 }  // namespace
 void setFaceProvider(FaceFn fn) { g_faces = fn; }
+namespace {
+AlphaFn g_alpha = nullptr;
+DepthFn g_depth = nullptr;
+
+// Fast 1D max dilation for binary/float mask (separable, OpenMP).
+void dilateMax(const std::vector<float> &src, std::vector<float> &dst, int w, int h, int r) {
+    std::vector<float> tmp(src.size());
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const float *s = src.data() + size_t(y) * w;
+        float *t = tmp.data() + size_t(y) * w;
+        for (int x = 0; x < w; ++x) {
+            float m = 0.f;
+            const int x0 = std::max(0, x - r), x1 = std::min(w - 1, x + r);
+            for (int xx = x0; xx <= x1; ++xx) m = std::max(m, s[xx]);
+            t[x] = m;
+        }
+    }
+    dst.resize(src.size());
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const int y0 = std::max(0, y - r), y1 = std::min(h - 1, y + r);
+        for (int x = 0; x < w; ++x) {
+            float m = 0.f;
+            for (int yy = y0; yy <= y1; ++yy) m = std::max(m, tmp[size_t(yy) * w + x]);
+            dst[size_t(y) * w + x] = m;
+        }
+    }
+}
+
+// Push-pull multiscale fill in linear RGB: fills every pixel where valid[i] < 1 with smooth
+// surrounding background colour so zero subject colour bleeds into the blur halo.
+void pushPullFill(std::vector<float> &rgb, const std::vector<float> &valid, int w, int h) {
+    struct Level { int w, h; std::vector<float> c, wt; };
+    std::vector<Level> pyr;
+    pyr.push_back({w, h, rgb, valid});
+    // Zero out invalid pixels at level 0 so they contribute zero weight.
+    for (size_t i = 0; i < size_t(w) * h; ++i) {
+        const float wt = valid[i];
+        pyr[0].c[3 * i + 0] *= wt;
+        pyr[0].c[3 * i + 1] *= wt;
+        pyr[0].c[3 * i + 2] *= wt;
+    }
+    while (pyr.back().w > 1 || pyr.back().h > 1) {
+        const Level &prev = pyr.back();
+        const int nw = std::max(1, (prev.w + 1) / 2), nh = std::max(1, (prev.h + 1) / 2);
+        Level cur{nw, nh, std::vector<float>(size_t(nw) * nh * 3, 0.f), std::vector<float>(size_t(nw) * nh, 0.f)};
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < nh; ++y) {
+            for (int x = 0; x < nw; ++x) {
+                float sr = 0, sg = 0, sb = 0, sw = 0;
+                for (int dy = 0; dy < 2; ++dy) {
+                    const int py = std::min(prev.h - 1, y * 2 + dy);
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const int px = std::min(prev.w - 1, x * 2 + dx);
+                        const size_t pi = size_t(py) * prev.w + px;
+                        const float wt = prev.wt[pi];
+                        if (wt > 1e-6f) {
+                            sr += prev.c[3 * pi + 0];
+                            sg += prev.c[3 * pi + 1];
+                            sb += prev.c[3 * pi + 2];
+                            sw += wt;
+                        }
+                    }
+                }
+                const size_t ci = size_t(y) * nw + x;
+                if (sw > 1e-6f) {
+                    cur.c[3 * ci + 0] = sr / sw;
+                    cur.c[3 * ci + 1] = sg / sw;
+                    cur.c[3 * ci + 2] = sb / sw;
+                    cur.wt[ci] = std::min(1.f, sw * 0.5f);
+                    cur.c[3 * ci + 0] *= cur.wt[ci];
+                    cur.c[3 * ci + 1] *= cur.wt[ci];
+                    cur.c[3 * ci + 2] *= cur.wt[ci];
+                }
+            }
+        }
+        pyr.push_back(std::move(cur));
+    }
+    // Normalize top level
+    if (pyr.back().wt[0] > 1e-6f) {
+        const float inv = 1.f / pyr.back().wt[0];
+        pyr.back().c[0] *= inv; pyr.back().c[1] *= inv; pyr.back().c[2] *= inv;
+        pyr.back().wt[0] = 1.f;
+    }
+    // Pull phase: upsample coarser filled levels into holes of finer levels.
+    for (int li = int(pyr.size()) - 2; li >= 0; --li) {
+        const Level &co = pyr[li + 1];
+        Level &fi = pyr[li];
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < fi.h; ++y) {
+            const float fy = std::clamp((y + 0.5f) * co.h / fi.h - 0.5f, 0.f, float(co.h - 1));
+            const int y0 = int(fy), y1 = std::min(co.h - 1, y0 + 1); const float ty = fy - y0;
+            for (int x = 0; x < fi.w; ++x) {
+                const size_t i = size_t(y) * fi.w + x;
+                const float wt = fi.wt[i];
+                if (wt >= 0.999f) {
+                    const float inv = 1.f / wt;
+                    fi.c[3 * i + 0] *= inv; fi.c[3 * i + 1] *= inv; fi.c[3 * i + 2] *= inv;
+                    continue;
+                }
+                const float fx = std::clamp((x + 0.5f) * co.w / fi.w - 0.5f, 0.f, float(co.w - 1));
+                const int x0 = int(fx), x1 = std::min(co.w - 1, x0 + 1); const float tx = fx - x0;
+                const size_t i00 = size_t(y0) * co.w + x0, i10 = size_t(y0) * co.w + x1;
+                const size_t i01 = size_t(y1) * co.w + x0, i11 = size_t(y1) * co.w + x1;
+                for (int c = 0; c < 3; ++c) {
+                    const float top = co.c[3 * i00 + c] * (1.f - tx) + co.c[3 * i10 + c] * tx;
+                    const float bot = co.c[3 * i01 + c] * (1.f - tx) + co.c[3 * i11 + c] * tx;
+                    const float up = top * (1.f - ty) + bot * ty;
+                    fi.c[3 * i + c] = fi.c[3 * i + c] + (1.f - wt) * up;
+                }
+                fi.wt[i] = 1.f;
+            }
+        }
+    }
+    rgb = std::move(pyr[0].c);
+}
+
+// 0.8.4: Depth-aware lens blur with push-pull background fill, Vogel-disk gather in linear RGB,
+// specular bokeh boost, and edge-decontaminated soft-alpha compositing.
+// Preview and export call this exact same function.
+void applyLensBlur(QImage &img, const Adjust &a) {
+    if (a.lensBlur <= 1e-3 || img.isNull() || img.width() < 16 || img.height() < 16) return;
+    const int w = img.width(), h = img.height();
+    const size_t N = size_t(w) * h;
+
+    // 1. Soft portrait alpha & depth map (normalized 0..1, 1 = near, 0 = far).
+    std::vector<float> alpha;
+    if (g_alpha) alpha = g_alpha(img, w, h);
+    if (alpha.size() != N && g_ai) alpha = g_ai(1, img, w, h, 0.5, 0.5);
+    if (alpha.size() != N) return;   // no subject segmentation available
+
+    std::vector<float> depth;
+    if (g_depth) depth = g_depth(img, w, h);
+    if (depth.size() != N) {
+        depth.resize(N);
+        for (size_t i = 0; i < N; ++i) depth[i] = alpha[i] > 0.5f ? 0.8f : 0.2f;
+    }
+
+    // 2. Focus anchor: manual slider, click point, or median depth inside subject mask.
+    float focusDepth = 0.7f;
+    if (a.lensFocus >= 0) {
+        focusDepth = float(std::clamp(a.lensFocus / 100.0, 0.0, 1.0));
+    } else if (a.lensFocusX >= 0 && a.lensFocusY >= 0) {
+        const int cx = std::clamp(int(a.lensFocusX * w), 0, w - 1);
+        const int cy = std::clamp(int(a.lensFocusY * h), 0, h - 1);
+        const int rr = std::max(2, std::min(w, h) / 100);
+        std::vector<float> patch;
+        for (int y = std::max(0, cy - rr); y <= std::min(h - 1, cy + rr); ++y)
+            for (int x = std::max(0, cx - rr); x <= std::min(w - 1, cx + rr); ++x)
+                patch.push_back(depth[size_t(y) * w + x]);
+        if (!patch.empty()) {
+            std::nth_element(patch.begin(), patch.begin() + patch.size() / 2, patch.end());
+            focusDepth = patch[patch.size() / 2];
+        }
+    } else {
+        std::vector<float> subjD;
+        subjD.reserve(N / 16);
+        const int step = std::max(1, int(std::sqrt(double(N) / 50000.0)));
+        for (int y = 0; y < h; y += step)
+            for (int x = 0; x < w; x += step)
+                if (alpha[size_t(y) * w + x] > 0.7f) subjD.push_back(depth[size_t(y) * w + x]);
+        if (subjD.size() < 20) {
+            subjD.clear();
+            for (int y = 0; y < h; y += step)
+                for (int x = 0; x < w; x += step)
+                    if (alpha[size_t(y) * w + x] > 0.3f) subjD.push_back(depth[size_t(y) * w + x]);
+        }
+        if (!subjD.empty()) {
+            std::nth_element(subjD.begin(), subjD.begin() + subjD.size() / 2, subjD.end());
+            focusDepth = subjD[subjD.size() / 2];
+        }
+    }
+
+    // 3. Work at up to ~1100 px short edge for the background fill + disk gather (low-frequency bokeh),
+    // then composite against the full-resolution sharp subject and full-resolution soft alpha.
+    const int ds = std::max(1, std::min(w, h) / 1100);
+    const int bw = std::max(8, (w + ds - 1) / ds), bh = std::max(8, (h + ds - 1) / ds);
+    const size_t bN = size_t(bw) * bh;
+    std::vector<float> bgLin(bN * 3, 0.f), bAlpha(bN, 0.f), bDepth(bN, 0.f);
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < bh; ++y) {
+        const int y0 = y * ds, y1 = std::min(h, y0 + ds);
+        for (int x = 0; x < bw; ++x) {
+            const int x0 = x * ds, x1 = std::min(w, x0 + ds);
+            double sr = 0, sg = 0, sb = 0, sa = 0, sd = 0; int cnt = 0;
+            for (int yy = y0; yy < y1; ++yy) {
+                const auto *row = reinterpret_cast<const QRgba64 *>(img.constScanLine(yy));
+                for (int xx = x0; xx < x1; ++xx) {
+                    const size_t i = size_t(yy) * w + xx;
+                    sr += srgbToLin(row[xx].red());
+                    sg += srgbToLin(row[xx].green());
+                    sb += srgbToLin(row[xx].blue());
+                    sa += alpha[i];
+                    sd += depth[i];
+                    ++cnt;
+                }
+            }
+            const size_t bi = size_t(y) * bw + x;
+            const double inv = 1.0 / std::max(1, cnt);
+            bgLin[3 * bi + 0] = float(sr * inv);
+            bgLin[3 * bi + 1] = float(sg * inv);
+            bgLin[3 * bi + 2] = float(sb * inv);
+            bAlpha[bi] = float(sa * inv);
+            bDepth[bi] = float(sd * inv);
+        }
+    }
+
+    // Dilate subject mask before push-pull fill so subject colour never enters the background layer.
+    std::vector<float> hole0(bN), hole;
+    for (size_t i = 0; i < bN; ++i) hole0[i] = bAlpha[i] > 0.05f ? 1.f : 0.f;
+    const int rDil = std::max(3, std::min(bw, bh) / 140);
+    dilateMax(hole0, hole, bw, bh, rDil);
+    std::vector<float> bgValid(bN);
+    for (size_t i = 0; i < bN; ++i) bgValid[i] = 1.f - hole[i];
+
+    // Push-pull fill background colour behind the dilated subject mask.
+    std::vector<float> bgFill = bgLin;
+    pushPullFill(bgFill, bgValid, bw, bh);
+
+    // Also push-pull fill background depth under the subject so CoC behind the subject's edge matches
+    // the surrounding background depth (not the subject's own depth!).
+    std::vector<float> bgDepthRGB(bN * 3);
+    for (size_t i = 0; i < bN; ++i) bgDepthRGB[3 * i + 0] = bgDepthRGB[3 * i + 1] = bgDepthRGB[3 * i + 2] = bDepth[i];
+    pushPullFill(bgDepthRGB, bgValid, bw, bh);
+    std::vector<float> bgDepth(bN);
+    for (size_t i = 0; i < bN; ++i) bgDepth[i] = bgDepthRGB[3 * i];
+
+    // 4. Per-pixel CoC + 49-tap Vogel-spiral disk gather kernel in linear RGB with specular bokeh boost.
+    const float maxR = float((a.lensBlur / 100.0) * (std::min(bw, bh) * 0.026));
+    const float bokehGain = float((a.lensBokeh / 100.0) * 3.0);
+    constexpr int kTaps = 49;
+    float tapX[kTaps], tapY[kTaps];
+    constexpr double kGolden = 2.39996322972865332;
+    for (int t = 0; t < kTaps; ++t) {
+        const double r = std::sqrt((t + 0.5) / double(kTaps));
+        const double th = t * kGolden;
+        tapX[t] = float(r * std::cos(th));
+        tapY[t] = float(r * std::sin(th));
+    }
+
+    std::vector<float> bgBlur(bN * 3);
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < bh; ++y) {
+        for (int x = 0; x < bw; ++x) {
+            const size_t bi = size_t(y) * bw + x;
+            // Use filled background depth for background/edge pixels so hair edges get full background CoC.
+            const float d = bAlpha[bi] > 0.05f ? bgDepth[bi] : bDepth[bi];
+            const float dd = focusDepth - d;   // > 0: behind focus; < 0: in front of focus
+            const float absd = std::max(0.f, std::abs(dd) - 0.04f);
+            const float eff = dd >= 0.f ? absd : absd * 0.35f;   // gentle foreground blur by default
+            const float coc = std::clamp(eff * maxR * 1.6f, 0.f, maxR);
+            if (coc < 0.45f) {
+                bgBlur[3 * bi + 0] = bgFill[3 * bi + 0];
+                bgBlur[3 * bi + 1] = bgFill[3 * bi + 1];
+                bgBlur[3 * bi + 2] = bgFill[3 * bi + 2];
+                continue;
+            }
+            double sr = 0, sg = 0, sb = 0, sw = 0;
+            for (int t = 0; t < kTaps; ++t) {
+                const int sx = std::clamp(int(std::lround(x + tapX[t] * coc)), 0, bw - 1);
+                const int sy = std::clamp(int(std::lround(y + tapY[t] * coc)), 0, bh - 1);
+                const size_t si = size_t(sy) * bw + sx;
+                const float r = bgFill[3 * si + 0], g = bgFill[3 * si + 1], b = bgFill[3 * si + 2];
+                const float mx = std::max({r, g, b});
+                float wt = 1.f;
+                if (bokehGain > 1e-4f && mx > 0.65f) {
+                    const float ht = std::clamp((mx - 0.65f) / 0.35f, 0.f, 1.f);
+                    wt += bokehGain * ht * ht * (3.f - 2.f * ht);
+                }
+                sr += r * wt; sg += g * wt; sb += b * wt; sw += wt;
+            }
+            const double inv = 1.0 / std::max(1e-6, sw);
+            bgBlur[3 * bi + 0] = float(sr * inv);
+            bgBlur[3 * bi + 1] = float(sg * inv);
+            bgBlur[3 * bi + 2] = float(sb * inv);
+        }
+    }
+
+    // 5. Full-resolution composite in linear RGB with foreground color decontamination in the soft fringe.
+    uchar *const base = img.bits();
+    const qsizetype stride = img.bytesPerLine();
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+        const float fy = std::clamp((y + 0.5f) / ds - 0.5f, 0.f, float(bh - 1));
+        const int y0 = int(fy), y1 = std::min(bh - 1, y0 + 1); const float ty = fy - y0;
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            const float al = std::clamp(alpha[i], 0.f, 1.f);
+            if (al >= 0.998f) continue;   // solid subject stays pixel-exact sharp
+            const float fx = std::clamp((x + 0.5f) / ds - 0.5f, 0.f, float(bw - 1));
+            const int x0 = int(fx), x1 = std::min(bw - 1, x0 + 1); const float tx = fx - x0;
+            const size_t i00 = size_t(y0) * bw + x0, i10 = size_t(y0) * bw + x1;
+            const size_t i01 = size_t(y1) * bw + x0, i11 = size_t(y1) * bw + x1;
+            auto sample = [&](const std::vector<float> &buf, int c) {
+                const float top = buf[3 * i00 + c] * (1.f - tx) + buf[3 * i10 + c] * tx;
+                const float bot = buf[3 * i01 + c] * (1.f - tx) + buf[3 * i11 + c] * tx;
+                return double(top * (1.f - ty) + bot * ty);
+            };
+            const double br = sample(bgBlur, 0), bg = sample(bgBlur, 1), bb = sample(bgBlur, 2);
+            if (al <= 0.002f) {
+                row[x] = QRgba64::fromRgba64(to16(linToSrgb(br)), to16(linToSrgb(bg)), to16(linToSrgb(bb)), 65535);
+                continue;
+            }
+            // Semi-transparent hair/lace edge: gently decontaminate original background colour from fg.
+            const double or_ = srgbToLin(row[x].red()), og_ = srgbToLin(row[x].green()), ob_ = srgbToLin(row[x].blue());
+            const double fr0 = sample(bgFill, 0), fg0 = sample(bgFill, 1), fb0 = sample(bgFill, 2);
+            const double invA = 1.0 / std::max(0.18, double(al));
+            const double dec = 0.60 * (1.0 - double(al));
+            const double fgr = or_ * (1.0 - dec) + std::clamp((or_ - (1.0 - al) * fr0) * invA, 0.0, 1.0) * dec;
+            const double fgg = og_ * (1.0 - dec) + std::clamp((og_ - (1.0 - al) * fg0) * invA, 0.0, 1.0) * dec;
+            const double fgb = ob_ * (1.0 - dec) + std::clamp((ob_ - (1.0 - al) * fb0) * invA, 0.0, 1.0) * dec;
+            const double cr = fgr * al + br * (1.0 - al);
+            const double cg = fgg * al + bg * (1.0 - al);
+            const double cb = fgb * al + bb * (1.0 - al);
+            row[x] = QRgba64::fromRgba64(to16(linToSrgb(cr)), to16(linToSrgb(cg)), to16(linToSrgb(cb)), 65535);
+        }
+    }
+}
+}
+void setAlphaProvider(AlphaFn fn) { g_alpha = fn; }
+void setDepthProvider(DepthFn fn) { g_depth = fn; }
 
 
 void setAiMaskProvider(AiMaskFn fn) { g_ai = fn; }
@@ -1898,6 +2233,7 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
             }
         }
     }
+    if (a.lensBlur > 1e-3) applyLensBlur(img, a);
     if (!a.lut.isEmpty() && a.lutAmount > 1e-3) {
         const CubeLut cl = loadCubeLut(a.lut);
         if (cl.valid() && (a.lutHash.isEmpty() || cl.sha256 == a.lutHash)) applyCubeLut(img, cl, a.lutAmount / 100.0);
@@ -2099,6 +2435,7 @@ Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
         dst.grain = src.grain; dst.vignette = src.vignette;
         dst.vigMid = src.vigMid; dst.vigRound = src.vigRound; dst.vigFeather = src.vigFeather; dst.vigHilite = src.vigHilite;
         dst.grainSize = src.grainSize; dst.grainRough = src.grainRough;
+        dst.lensBlur = src.lensBlur; dst.lensFocus = src.lensFocus; dst.lensFocusX = src.lensFocusX; dst.lensFocusY = src.lensFocusY; dst.lensBokeh = src.lensBokeh;
     }
     if (g & SyncCrop) {
         dst.angle = src.angle; dst.cropL = src.cropL; dst.cropT = src.cropT; dst.cropR = src.cropR; dst.cropB = src.cropB;
