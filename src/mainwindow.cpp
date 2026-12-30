@@ -36,6 +36,8 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QImageReader>
+#include <QImageIOHandler>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -49,6 +51,7 @@
 #include <QStatusBar>
 #include <QThreadPool>
 #include <QTimer>
+#include <QProgressBar>
 #include <QMouseEvent>
 #include <QStyle>
 #include <QToolBar>
@@ -301,14 +304,42 @@ QWidget *MainWindow::buildLoupe() {
     connect(m_develop, &DevelopPanel::browsePresetsRequested, this, [this] { browsePresets(); });
     connect(m_develop, &DevelopPanel::syncRequested, this, [this] { syncSettings(); });
     connect(m_develop, &DevelopPanel::cropToolToggled, this, [this](bool on) { if (on != m_cropMode) setCropMode(on); });
-    connect(m_develop, &DevelopPanel::aspectChanged, this, [this](double ratio) {
+    connect(m_develop, &DevelopPanel::straightenDragged, this, [this](bool on) { m_loupe->setRotating(on); });
+    connect(m_develop, &DevelopPanel::cropAction, this, [this](int action) { cropAction(action); });
+    connect(m_develop, &DevelopPanel::aspectChanged, this, [this](double ratioIn) {
+        double ratio = ratioIn;
+        if (m_develop->aspectIndex() == 8) {   // Custom…
+            bool ok = false;
+            const QString t = QInputDialog::getText(this, QStringLiteral("Custom aspect ratio"), QStringLiteral("Width : height, e.g. 5:7"),
+                                                    QLineEdit::Normal, QStringLiteral("5:7"), &ok);
+            const double w = t.section(':', 0, 0).trimmed().toDouble(), h = t.section(':', 1, 1).trimmed().toDouble();
+            if (!ok || w <= 0 || h <= 0) { m_develop->setAspectIndex(0); return; }
+            ratio = std::max(w, h) / std::min(w, h);
+            m_develop->setCustomRatio(ratio);
+        }
+        if (ratio == -1) { const QSize fs = currentFullSize(); ratio = fs.isEmpty() ? 0 : double(std::max(fs.width(), fs.height())) / std::min(fs.width(), fs.height()); }
+        if (ratio > 0 && m_develop->aspectPortrait()) ratio = 1 / ratio;
+        else if (ratio > 0 && currentProxyRow() >= 0) {
+            const QSize fs = currentFullSize();
+            if (!fs.isEmpty() && fs.height() > fs.width()) ratio = 1 / ratio;   // follow the photo's own orientation
+        }
         m_loupe->setAspect(ratio);
         if (ratio <= 0 || currentProxyRow() < 0) return;
         Adjust g = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
         g.cropL = g.cropT = g.cropR = g.cropB = 0; g.masks.clear();
         const QSize fs = m_loupe->imageSize();
         const QSizeF frame = m_cropMode ? QSizeF(fs) : QSizeF(applyGeometry(QImage(qMax(1, fs.width()), qMax(1, fs.height()), QImage::Format_Mono), g).size());
-        editDevelop([ratio, frame](Adjust &a) { constrainCrop(a, ratio, frame); }, true);
+        const bool portrait = ratio > 0 && ratio < 1;
+        if (ratio > 0) ratio = std::max(ratio, 1 / ratio);
+        m_loupe->setAspect(ratio);
+        editDevelop([ratio, frame, portrait](Adjust &a) {
+            constrainCrop(a, ratio, frame);
+            if (ratio > 1 && !frame.isEmpty()) {   // match the requested orientation
+                const double cw = frame.width() * (1 - (a.cropL + a.cropR) / 100), ch = frame.height() * (1 - (a.cropT + a.cropB) / 100);
+                if ((ch > cw) != portrait) swapCropOrientation(a, frame);
+            }
+        }, true);
+        updateCropReadout();
     });
     connect(m_develop, &DevelopPanel::autoWhiteBalanceRequested, this, [this] { autoAdjust(true); });
     connect(m_develop, &DevelopPanel::autoToneRequested, this, [this] { autoAdjust(false); });
@@ -1272,7 +1303,9 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     const bool adv = shift;   // Lightroom: Shift+key also advances
     switch (key) {
     case Qt::Key_P: edit([](Photo &p) { p.flag = Flag::Pick; }, adv); return true;
-    case Qt::Key_X: edit([](Photo &p) { p.flag = Flag::Reject; }, adv); return true;
+    case Qt::Key_X:
+        if (m_cropMode) { cropAction(4); return true; }
+        edit([](Photo &p) { p.flag = Flag::Reject; }, adv); return true;
     case Qt::Key_U: edit([](Photo &p) { p.flag = Flag::None; }, adv); return true;
     case Qt::Key_0: case Qt::Key_1: case Qt::Key_2: case Qt::Key_3: case Qt::Key_4: case Qt::Key_5: {
         const int r = key - Qt::Key_0;
@@ -1315,8 +1348,21 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_Tab: m_sidebar->setVisible(!m_sidebar->isVisible()); return true;
     case Qt::Key_R: if (m_healMode) setHealMode(false); setCropMode(!m_cropMode); return true;
     case Qt::Key_H: if (m_view != Grid) { setHealMode(!m_healMode); return true; } return false;
+    case Qt::Key_J:
+        if (m_view == Grid) return false;
+        m_clipping = !m_clipping;
+        refreshViews();
+        statusBar()->showMessage(m_clipping ? QStringLiteral("Clipping overlay on: red = blown highlights, blue = crushed shadows") : QStringLiteral("Clipping overlay off"), 2500);
+        return true;
     case Qt::Key_O:
         if (m_view != Loupe) return false;
+        if (m_cropMode) {
+            m_cropOverlay = (m_cropOverlay + 1) % 4;
+            m_loupe->setCropOverlay(m_cropOverlay);
+            static const char *const names[] = {"thirds", "golden ratio", "diagonal", "grid"};
+            statusBar()->showMessage(QStringLiteral("Crop overlay: %1").arg(QLatin1String(names[m_cropOverlay])), 2000);
+            return true;
+        }
         m_develop->toggleOverlay();
         return true;
     case Qt::Key_E: case Qt::Key_Return: case Qt::Key_Enter:
@@ -1454,6 +1500,8 @@ void MainWindow::prefetchAround(int row) {
 
 void MainWindow::refreshViews() {
     const int row = currentProxyRow();
+    updateHistogram();
+    updateCropReadout();
     if (m_view == Loupe) showIn(m_loupe, row);
     if (m_view == Compare) { showIn(m_compareA, row); showIn(m_compareB, row + 1); }
     if (m_view == Survey) refreshSurvey();
@@ -1463,9 +1511,22 @@ QImage MainWindow::developed(const Photo &p, const QImage &img) const {
     if (m_before || p.develop.isEmpty() || img.isNull()) return img;
     Adjust a = Adjust::parse(p.develop);
     if (m_cropMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.masks.clear(); }   // show the whole frame
-    if (m_healMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; a.masks.clear(); }   // spots live in original-image coordinates
-    else if (!m_cropMode && m_develop->currentMask() >= 0) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; }   // so do masks (0.6)
-    return applyAdjust(img, a);
+    if (m_healMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; a.rot90 = 0; a.flipH = a.flipV = false; a.masks.clear(); }   // spots live in original-image coordinates
+    else if (!m_cropMode && m_develop->currentMask() >= 0) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; a.rot90 = 0; a.flipH = a.flipV = false; }   // so do masks (0.6)
+    QImage out = applyAdjust(img, a, photoSeed(p.path));
+    if (m_clipping && !m_cropMode && !out.isNull()) {
+        // Clipping overlay: red where a channel is blown, blue where shadows are crushed.
+        out = out.convertToFormat(QImage::Format_RGB32);
+        for (int y = 0; y < out.height(); ++y) {
+            QRgb *row = reinterpret_cast<QRgb *>(out.scanLine(y));
+            for (int x = 0; x < out.width(); ++x) {
+                const int r = qRed(row[x]), g = qGreen(row[x]), b = qBlue(row[x]);
+                if (r >= 253 || g >= 253 || b >= 253) row[x] = qRgb(255, 30, 30);
+                else if (r <= 2 && g <= 2 && b <= 2) row[x] = qRgb(30, 60, 255);
+            }
+        }
+    }
+    return out;
 }
 
 // Applies an edit to the current develop settings (all targeted photos get the
@@ -1658,6 +1719,57 @@ void MainWindow::autoSyncFrom(const QString &beforeDevelop, qint64 editedId) {
         ph.develop = syncAdjust(Adjust::parse(ph.develop), a1, groups).serialize();
         commit(r, ph);
     }
+}
+
+
+QSize MainWindow::currentFullSize() const {
+    const int row = currentProxyRow();
+    if (row < 0 || row >= visibleCount()) return {};
+    const Photo &p = m_model->photo(sourceRow(row));
+    if (auto it = m_previews.constFind(p.id); it != m_previews.constEnd() && it->fullSize.isValid()) return it->fullSize;
+    QImageReader rd(p.path);
+    QSize s = rd.size();
+    if (rd.transformation() & QImageIOHandler::TransformationRotate90) s.transpose();
+    return s;
+}
+
+void MainWindow::cropAction(int action) {
+    if (currentProxyRow() < 0) return;
+    if (action == 4) {
+        const Adjust a = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
+        Adjust g = a; g.cropL = g.cropT = g.cropR = g.cropB = 0;
+        const QSize fs = currentFullSize();
+        const QSizeF frame = fs.isEmpty() ? QSizeF(m_loupe->imageSize()) : QSizeF(developedSize(g, fs));
+        editDevelop([frame](Adjust &x) { swapCropOrientation(x, frame); }, true);
+        const double asp = m_loupe->tool() == ImageView::Tool::Crop ? m_develop->aspect() : 0;
+        if (asp > 0) m_loupe->setAspect(asp > 1 ? 1 / asp : asp);   // keep the drag constraint in the new orientation
+    } else {
+        editDevelop([action](Adjust &a) {
+            if (action == 0) a.rot90 = (a.rot90 + 3) % 4;
+            else if (action == 1) a.rot90 = (a.rot90 + 1) % 4;
+            else if (action == 2) a.flipH = !a.flipH;
+            else if (action == 3) a.flipV = !a.flipV;
+        }, true);
+    }
+    updateCropReadout();
+}
+
+void MainWindow::updateCropReadout() {
+    const int row = currentProxyRow();
+    if (row < 0) return;
+    const Adjust a = Adjust::parse(m_model->photo(sourceRow(row)).develop);
+    const QSize fs = currentFullSize();
+    if (fs.isEmpty()) return;
+    const QSize out = a.isIdentity() ? fs : developedSize(a, fs);
+    const bool warn = std::min(out.width(), out.height()) < 1080;
+    m_develop->setCropReadout(QStringLiteral("Output: %1 × %2 px%3").arg(out.width()).arg(out.height())
+                                  .arg(warn ? QStringLiteral("  ·  short side under 1080 px") : QString()), warn);
+}
+
+void MainWindow::updateHistogram() {
+    if (!m_develop || !m_develop->histogram()) return;
+    if (m_view != Loupe || currentProxyRow() < 0) { m_develop->histogram()->setImage({}); return; }
+    m_develop->histogram()->setImage(m_loupe->imageSize().isEmpty() ? QImage() : m_loupe->shownImage());
 }
 
 void MainWindow::syncSettings(int groups) {
@@ -1953,6 +2065,10 @@ void MainWindow::exportDialog() {
         preview->setText(QStringLiteral("e.g. ") + exportBaseName(tmpl->text(), sample, pp, 1) + (pp.format == QLatin1String("tiff16") ? QStringLiteral(".tif") : QStringLiteral(".jpg")));
     };
     connect(tmpl, &QLineEdit::textChanged, &d, updatePreview);
+    auto *stripGps = new QCheckBox(QStringLiteral("Remove GPS location (keeps copyright and camera info)"));
+    stripGps->setToolTip(QStringLiteral("On by default, so exported photos don't reveal where they were taken."));
+    auto *skinSafe = new QCheckBox(QStringLiteral("Skin-safe sharpening (sharpen edges, not skin)"));
+    skinSafe->setToolTip(QStringLiteral("Screen sharpening that skips skin and flat areas, so smoothed skin stays smooth."));
     auto *which = new QComboBox;
     which->addItems({QStringLiteral("Selected photos"), QStringLiteral("Picks in view"), QStringLiteral("All photos in view"),
                      QStringLiteral("All picks (ignore filters)")});
@@ -2001,6 +2117,9 @@ void MainWindow::exportDialog() {
         format->setCurrentIndex(p.format == QLatin1String("tiff16") ? 1 : 0);
         colour->setCurrentIndex(p.colour == QLatin1String("adobergb") ? 1 : 0);
         wmImg->setText(p.wmImage); wmPos->setCurrentIndex(p.wmPos); wmSize->setValue(p.wmSize); wmOpacity->setValue(p.wmOpacity);
+        stripGps->setChecked(p.stripGps); skinSafe->setChecked(p.skinSafe);
+        if (p.boxW > 0) edge->setToolTip(QStringLiteral("This preset writes exactly %1 x %2 px (scaled to fill, centre-cropped).").arg(p.boxW).arg(p.boxH));
+        else edge->setToolTip(QStringLiteral("Long edge in pixels; 0 = full size"));
         syncFormat();
         updatePreview();
     };
@@ -2019,7 +2138,9 @@ void MainWindow::exportDialog() {
     form->addRow(QStringLiteral("Watermark"), wm);
     form->addRow(QStringLiteral("Logo"), wmRow);
     form->addRow(QString(), wmPlace);
-    form->addRow(new QLabel(QStringLiteral("Camera metadata stripped (no GPS); colour profile embedded. Existing files are never overwritten.")));
+    form->addRow(QString(), stripGps);
+    form->addRow(QString(), skinSafe);
+    form->addRow(new QLabel(QStringLiteral("Colour profile embedded. Existing files are never overwritten.")));
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     bb->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Export"));
     form->addRow(bb);
@@ -2049,9 +2170,21 @@ void MainWindow::exportDialog() {
     prof.format = format->currentIndex() == 1 ? QStringLiteral("tiff16") : QStringLiteral("jpeg");
     prof.colour = colour->currentIndex() == 1 ? QStringLiteral("adobergb") : QStringLiteral("srgb");
     prof.wmImage = wmImg->text().trimmed(); prof.wmPos = wmPos->currentIndex(); prof.wmSize = wmSize->value(); prof.wmOpacity = wmOpacity->value();
+    prof.stripGps = stripGps->isChecked(); prof.skinSafe = skinSafe->isChecked();
+    if (prof.boxW > 0 && edge->value() != profiles[profile->currentIndex()].longEdge) prof.boxW = prof.boxH = 0;   // user chose a long edge instead
     saveExportProfile(prof);   // remembered per profile
     auto done = std::make_shared<int>(0);
     const int total = int(photos.size());
+    if (!m_exportBar) {
+        m_exportBar = new QProgressBar;
+        m_exportBar->setMaximumWidth(220);
+        m_exportBar->setTextVisible(true);
+        statusBar()->addPermanentWidget(m_exportBar);
+    }
+    m_exportBar->setRange(0, total);
+    m_exportBar->setValue(0);
+    m_exportBar->setFormat(QStringLiteral("Export %v of %m"));
+    m_exportBar->show();
     const QString outDir = m_exportDir;
     int seq = 0;
     for (const Photo &p : photos) {
@@ -2060,6 +2193,7 @@ void MainWindow::exportDialog() {
             exportPhoto(p, prof, outDir, nullptr, seq);
             QMetaObject::invokeMethod(this, [this, done, total, outDir] {
                 ++*done;
+                if (m_exportBar) { m_exportBar->setValue(*done); if (*done >= total) QTimer::singleShot(4000, m_exportBar, [this] { if (m_exportBar) m_exportBar->hide(); }); }
                 statusBar()->showMessage(*done < total ? QStringLiteral("Exporting %1 of %2…").arg(*done).arg(total)
                                                        : QStringLiteral("Exported %1 photo%2 to %3").arg(total).arg(total == 1 ? "" : "s").arg(outDir),
                                          *done < total ? 0 : 8000);

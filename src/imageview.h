@@ -32,6 +32,7 @@ public:
     QPointF mapToView(QPointF norm) const { return toWidget(norm); }
     bool needsFull() const { return m_full.isValid() && m_img.width() < m_full.width(); }
     QSize imageSize() const { return m_img.size(); }
+    QImage shownImage() const { return m_img; }
 
     // On-image editing. Crop: the shown image is the uncropped (straightened) frame
     // and `rect` is the crop in 0..1. Mask: handles for one local adjustment.
@@ -39,6 +40,10 @@ public:
     void setTool(Tool t);
     Tool tool() const { return m_tool; }
     void setCropRect(const QRectF &r) { m_crop = r; update(); }
+    // Crop guide overlay: 0 thirds, 1 golden ratio, 2 diagonal, 3 grid. While rotating, the grid is shown.
+    void setCropOverlay(int mode) { m_cropOverlay = ((mode % 4) + 4) % 4; update(); }
+    int cropOverlay() const { return m_cropOverlay; }
+    void setRotating(bool on) { m_rotating = on; update(); }
     void setAspect(double longToShort) { m_aspect = longToShort; }
     void setMask(const Adjust::Mask &m) { m_mask = m; update(); }
     // Brush: cursor radius as a fraction of the short edge; overlay = 0..255 alpha map of the mask.
@@ -81,6 +86,8 @@ private:
     QVector<QPointF> handles() const;   // widget coords of the current tool's handles
     Tool m_tool = Tool::None;
     QRectF m_crop{0, 0, 1, 1}, m_pressCrop;
+    int m_cropOverlay = 0;
+    bool m_rotating = false;
     double m_aspect = 0;
     Adjust::Mask m_mask, m_pressMask;
     bool m_leveling = false;

@@ -273,7 +273,15 @@ const SliderDef kSliders[] = {
     {nullptr, "Skin saturation", KREF(skinSat), 1, -100, 100}, {nullptr, "Skin brightness", KREF(skinLum), 1, -100, 100},
     {"PRESENCE", "Clarity", KREF(clarity), 1, -100, 100}, {nullptr, "Texture", KREF(texture), 1, -100, 100},
     {nullptr, "Skin smoothing", KREF(smooth), 1, 0, 100},
-    {"CROP", "Straighten °", KREF(angle), 10, -450, 450}, {nullptr, "Crop left %", KREF(cropL), 1, 0, 45},
+    {"EFFECTS · VIGNETTE", "Vignette", KREF(vignette), 1, -100, 100},
+    {nullptr, "Midpoint", KREF(vigMid), 1, 0, 100}, {nullptr, "Roundness", KREF(vigRound), 1, -100, 100},
+    {nullptr, "Feather", KREF(vigFeather), 1, 0, 100}, {nullptr, "Highlight priority", KREF(vigHilite), 1, 0, 100},
+    {"EFFECTS · GRAIN", "Grain", KREF(grain), 1, 0, 100}, {nullptr, "Grain size", KREF(grainSize), 1, 0, 100},
+    {nullptr, "Roughness", KREF(grainRough), 1, 0, 100},
+    {"EFFECTS · SPLIT TONE", "Shadow tone", KREF(splitSh), 1, -100, 100}, {nullptr, "Shadow hue", KREF(splitShHue), 1, -1, 360},
+    {nullptr, "Highlight tone", KREF(splitHi), 1, -100, 100}, {nullptr, "Highlight hue", KREF(splitHiHue), 1, -1, 360},
+    {nullptr, "Balance", KREF(splitBal), 1, -100, 100},
+    {"CROP", "Straighten °", KREF(angle), 100, -4500, 4500}, {nullptr, "Crop left %", KREF(cropL), 1, 0, 45},
     {nullptr, "Crop top %", KREF(cropT), 1, 0, 45}, {nullptr, "Crop right %", KREF(cropR), 1, 0, 45},
     {nullptr, "Crop bottom %", KREF(cropB), 1, 0, 45}};
 #undef KREF
@@ -295,6 +303,19 @@ QString plainTip(const QString &label) {
         {"Texture", "Fine detail such as skin pores and fabric: crisper (+) or smoother (-)."},
         {"Skin smoothing", "Evens out skin while keeping pores; applies to skin tones only."},
         {"Straighten °", "Rotate to level the horizon."},
+        {"Vignette", "Darkens (+) or lightens (-) the edges of the cropped photo."},
+        {"Midpoint", "How far from the centre the vignette starts."},
+        {"Roundness", "Round (+) or more rectangular (-) vignette shape."},
+        {"Feather", "How softly the vignette fades in."},
+        {"Highlight priority", "Keeps bright areas near the edges from turning grey."},
+        {"Grain", "Film-like grain, added to brightness only."},
+        {"Grain size", "Size of the grain particles."},
+        {"Roughness", "Smooth, even grain (-) or coarse, clumpy grain (+)."},
+        {"Shadow tone", "Strength of the colour tint in the shadows."},
+        {"Shadow hue", "Colour tinted into the shadows. -1 keeps the classic warm/cool tint."},
+        {"Highlight tone", "Strength of the colour tint in the highlights."},
+        {"Highlight hue", "Colour tinted into the highlights. -1 keeps the classic warm/cool tint."},
+        {"Balance", "Shifts the split tone toward the shadows (-) or highlights (+)."},
     };
     return tips.value(label);
 }
@@ -308,6 +329,8 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     auto *title = new QLabel(QStringLiteral("DEVELOP"));
     title->setStyleSheet(QStringLiteral("color:#ff2bd6; font-weight:600; letter-spacing:2px;"));
     v->addWidget(title);
+    m_hist = new HistogramWidget;
+    v->addWidget(m_hist);
 
     m_presets = new QComboBox;
     m_presets->setFocusPolicy(Qt::NoFocus);
@@ -343,7 +366,10 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     m_cropBtn->setCheckable(true);
     m_aspectBox = new QComboBox;
     m_aspectBox->setFocusPolicy(Qt::NoFocus);
-    m_aspectBox->addItems({QStringLiteral("Free"), QStringLiteral("4:5"), QStringLiteral("1:1"), QStringLiteral("3:2"), QStringLiteral("16:9")});
+    m_aspectBox->addItems({QStringLiteral("Free"), QStringLiteral("Original"), QStringLiteral("1:1"), QStringLiteral("4:5"), QStringLiteral("2:3"),
+                           QStringLiteral("9:16"), QStringLiteral("3:2"), QStringLiteral("16:9"), QStringLiteral("Custom…")});
+    m_aspectBox->setToolTip(QStringLiteral("Crop aspect ratio. X swaps portrait and landscape while cropping."));
+    m_aspectRatios = {0, -1, 1, 1.25, 1.5, 16.0 / 9, 1.5, 16.0 / 9, 0};
     QPushButton *awb = mkBtn(QStringLiteral("Auto WB"), QStringLiteral("Neutral white balance from near-grey tones")),
                 *atone = mkBtn(QStringLiteral("Auto tone"), QStringLiteral("Starting exposure, highlights, shadows and contrast"));
     tools->addWidget(m_cropBtn, 0, 0);
@@ -353,6 +379,25 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     v->addLayout(tools);
     connect(m_cropBtn, &QPushButton::toggled, this, &DevelopPanel::cropToolToggled);
     connect(m_aspectBox, &QComboBox::currentIndexChanged, this, [this] { Q_EMIT aspectChanged(aspect()); });
+    {
+        auto *cr = new QHBoxLayout;
+        auto mk2 = [](const QString &t, const QString &tip) { auto *b = new QPushButton(t); b->setFocusPolicy(Qt::NoFocus); b->setToolTip(tip); return b; };
+        QPushButton *rl = mk2(QStringLiteral("⟲ Left"), QStringLiteral("Rotate 90° counter-clockwise")),
+                    *rr = mk2(QStringLiteral("⟳ Right"), QStringLiteral("Rotate 90° clockwise")),
+                    *fh = mk2(QStringLiteral("Flip H"), QStringLiteral("Mirror left to right")),
+                    *fv = mk2(QStringLiteral("Flip V"), QStringLiteral("Mirror top to bottom")),
+                    *sw = mk2(QStringLiteral("Swap  X"), QStringLiteral("Swap portrait and landscape (X while cropping)"));
+        for (QPushButton *b : {rl, rr, fh, fv, sw}) cr->addWidget(b);
+        v->addLayout(cr);
+        connect(rl, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(0); });
+        connect(rr, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(1); });
+        connect(fh, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(2); });
+        connect(fv, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(3); });
+        connect(sw, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(4); });
+        m_cropInfo = new QLabel(QStringLiteral("Output: —"));
+        m_cropInfo->setToolTip(QStringLiteral("Size of the exported photo in pixels after crop, straighten and rotate"));
+        v->addWidget(m_cropInfo);
+    }
     connect(awb, &QPushButton::clicked, this, &DevelopPanel::autoWhiteBalanceRequested);
     connect(atone, &QPushButton::clicked, this, &DevelopPanel::autoToneRequested);
 
@@ -439,6 +484,10 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         const int idx = int(m_rows.size());
         m_rows.push_back({s, val, d.scale});
         connect(s, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
+        if (QByteArray(d.label) == "Straighten °") {
+            connect(s, &QSlider::sliderPressed, this, [this] { Q_EMIT straightenDragged(true); });
+            connect(s, &QSlider::sliderReleased, this, [this] { Q_EMIT straightenDragged(false); });
+        }
         connect(s, &QSlider::valueChanged, this, [this, idx](int value) {
             const Row &row = m_rows[idx];
             row.value->setText(row.scale > 1 ? QString::number(value / row.scale, 'f', row.scale >= 100 ? 2 : 1) : QString::number(value));
@@ -627,8 +676,78 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
 }
 
 double DevelopPanel::aspect() const {
-    static const double kRatios[] = {0, 1.25, 1, 1.5, 16.0 / 9};
-    return kRatios[std::clamp(m_aspectBox->currentIndex(), 0, 4)];
+    const int i = std::clamp(m_aspectBox->currentIndex(), 0, int(m_aspectRatios.size()) - 1);
+    if (i == 1) return -1;                      // Original: the caller uses the photo's own ratio
+    if (i == 8) return m_customRatio;
+    return m_aspectRatios[i];
+}
+int DevelopPanel::aspectIndex() const { return m_aspectBox->currentIndex(); }
+void DevelopPanel::setAspectIndex(int i) { const QSignalBlocker b(m_aspectBox); m_aspectBox->setCurrentIndex(i); }
+void DevelopPanel::cycleAspectOrientation() { m_portrait = !m_portrait; }
+
+void DevelopPanel::setCropReadout(const QString &text, bool warn) {
+    if (!m_cropInfo) return;
+    m_cropInfo->setText(text);
+    m_cropInfo->setStyleSheet(warn ? QStringLiteral("color:#ffb020; font-weight:600;") : QString());
+}
+
+HistogramWidget::HistogramWidget(QWidget *parent) : QWidget(parent) {
+    setFixedHeight(96);
+    setToolTip(QStringLiteral("Live histogram of the developed photo. Blue triangle: shadows clipped. Red triangle: highlights clipped. Press J to paint clipped areas on the photo."));
+}
+void HistogramWidget::setImage(const QImage &img) {
+    std::memset(m_bins, 0, sizeof m_bins);
+    m_clipLo = m_clipHi = 0;
+    if (!img.isNull()) {
+        const QImage s = img.convertToFormat(QImage::Format_RGB32);
+        const int step = std::max(1, int(std::sqrt(double(s.width()) * s.height() / 120000.0)));
+        long n = 0, lo = 0, hi = 0;
+        for (int y = 0; y < s.height(); y += step) {
+            const QRgb *row = reinterpret_cast<const QRgb *>(s.constScanLine(y));
+            for (int x = 0; x < s.width(); x += step) {
+                const int c[3] = {qRed(row[x]), qGreen(row[x]), qBlue(row[x])};
+                for (int k = 0; k < 3; ++k) ++m_bins[k][c[k] >> 2];
+                if (c[0] <= 2 && c[1] <= 2 && c[2] <= 2) ++lo;
+                if (c[0] >= 253 || c[1] >= 253 || c[2] >= 253) ++hi;
+                ++n;
+            }
+        }
+        if (n) { m_clipLo = 100.0 * lo / n; m_clipHi = 100.0 * hi / n; }
+    }
+    update();
+}
+void HistogramWidget::paintEvent(QPaintEvent *) {
+    QPainter p(this);
+    p.fillRect(rect(), QColor(18, 18, 26));
+    const QRect a = rect().adjusted(4, 4, -4, -16);
+    int mx = 1;
+    for (int k = 0; k < 3; ++k) for (int i = 1; i < 63; ++i) mx = std::max(mx, m_bins[k][i]);
+    p.setCompositionMode(QPainter::CompositionMode_Plus);
+    const QColor cols[3] = {QColor(200, 40, 40), QColor(40, 170, 60), QColor(50, 70, 210)};
+    for (int k = 0; k < 3; ++k) {
+        QPainterPath path;
+        path.moveTo(a.left(), a.bottom());
+        for (int i = 0; i < 64; ++i) {
+            const double h = std::sqrt(double(m_bins[k][i]) / mx) * a.height();
+            path.lineTo(a.left() + a.width() * i / 63.0, a.bottom() - std::min(h, double(a.height())));
+        }
+        path.lineTo(a.right(), a.bottom());
+        p.fillPath(path, cols[k]);
+    }
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    p.setPen(QColor(60, 60, 80));
+    p.drawRect(a);
+    // Clipping triangles.
+    auto tri = [&](int x, bool left, const QColor &c, bool on) {
+        QPolygon poly; poly << QPoint(x, rect().bottom() - 13) << QPoint(x + (left ? 10 : -10), rect().bottom() - 13) << QPoint(x + (left ? 5 : -5), rect().bottom() - 4);
+        p.setPen(Qt::NoPen); p.setBrush(on ? c : QColor(60, 60, 70)); p.drawPolygon(poly);
+    };
+    tri(5, true, QColor(70, 110, 255), m_clipLo > 0.05);
+    tri(width() - 6, false, QColor(255, 60, 60), m_clipHi > 0.05);
+    p.setPen(QColor(170, 170, 190));
+    QFont f = p.font(); f.setPointSizeF(7.5); p.setFont(f);
+    p.drawText(rect().adjusted(20, 0, -20, -2), Qt::AlignBottom | Qt::AlignHCenter,
+               QStringLiteral("Shadows clipped %1%   Highlights clipped %2%").arg(m_clipLo, 0, 'f', 1).arg(m_clipHi, 0, 'f', 1));
 }
 bool DevelopPanel::cropTool() const { return m_cropBtn->isChecked(); }
 void DevelopPanel::setCropTool(bool on) { m_cropBtn->setChecked(on); }
@@ -688,6 +807,7 @@ void DevelopPanel::setAdjust(const Adjust &a) {
     m_extra.points = a.points;
     m_extra.masks = a.masks;
     m_extra.spots = a.spots;
+    m_extra.rot90 = a.rot90; m_extra.flipH = a.flipH; m_extra.flipV = a.flipV;
     m_curve->setPoints(a.points);
     refreshMasks();
     m_quiet = false;
@@ -699,6 +819,7 @@ Adjust DevelopPanel::adjust() const {
     a.points = m_extra.points;
     a.masks = m_extra.masks;
     a.spots = m_extra.spots;
+    a.rot90 = m_extra.rot90; a.flipH = m_extra.flipH; a.flipV = m_extra.flipV;
     return a;
 }
 

@@ -332,7 +332,7 @@ QByteArray exportExif(const QString &srcPath, bool stripGps) {
     for (const Entry &e : ifd0) {
         if (e.tag == 0x8769) { exif = readIfd(r, entryLong(e, le), nullptr); continue; }
         if (e.tag == 0x8825 && stripGps) continue;          // GPS IFD pointer
-        if (e.tag == 0x0112) { Entry o = e; o.type = 3; o.count = 1; o.data = QByteArray(4, '\0'); put16(o.data, 1, le); o.data.resize(2); keep << o; continue; }
+        if (e.tag == 0x0112) { Entry o = e; o.type = 3; o.count = 1; o.data.clear(); put16(o.data, 1, le); keep << o; continue; }
         if (e.tag == 0x02BC && stripGps) { Entry x = e; x.data = stripXmpGps(x.data); keep << x; continue; }
         keep << e;
     }

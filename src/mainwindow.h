@@ -80,6 +80,12 @@ private:
     void setAutoSync(bool on);
     QVector<int> selectedSourceRows() const;
     void autoSyncFrom(const QString &beforeDevelop, qint64 editedId);
+    void cropAction(int action);
+    void updateCropReadout();
+    void updateHistogram();
+    QSize currentFullSize() const;
+    int m_cropOverlay = 0;
+    bool m_clipping = false;          // J: clipping overlay
     QImage currentBase() const;
     void showIn(ImageView *view, int proxyRow);
     QImage developed(const Photo &p, const QImage &img) const;

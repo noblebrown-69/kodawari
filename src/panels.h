@@ -73,6 +73,21 @@ private:
     QLabel *m_preview, *m_name;
 };
 
+// Live RGB histogram of the developed photo, with clipping indicators.
+class HistogramWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit HistogramWidget(QWidget *parent = nullptr);
+    void setImage(const QImage &img);
+    double clipShadows() const { return m_clipLo; }
+    double clipHighlights() const { return m_clipHi; }
+protected:
+    void paintEvent(QPaintEvent *) override;
+private:
+    int m_bins[3][64] = {};
+    double m_clipLo = 0, m_clipHi = 0;
+};
+
 // Basic develop sliders + presets, shown beside the loupe.
 class DevelopPanel : public QWidget {
     QList<QWidget *> m_advanced;
@@ -118,6 +133,8 @@ Q_SIGNALS:
     void importPresetRequested();
     void browsePresetsRequested();
     void syncRequested();
+    void cropAction(int action);          // 0 rotate left, 1 rotate right, 2 flip horizontal, 3 flip vertical, 4 swap orientation
+    void straightenDragged(bool active);  // straighten slider held: show the grid
     void savePresetRequested();
 private:
     struct Row { QSlider *slider; QLabel *value; double scale; };
@@ -141,7 +158,20 @@ private:
     QLabel *m_presetAmountLabel = nullptr;
 public:
     void setPresetAmount(int pct);
+    HistogramWidget *histogram() const { return m_hist; }
+    void setCropReadout(const QString &text, bool warn);   // output pixel size under the crop tools
+    void setAspectIndex(int i);
+    int aspectIndex() const;
+    double customRatio() const { return m_customRatio; }
+    void setCustomRatio(double r) { m_customRatio = r; }
+    void cycleAspectOrientation();   // swaps the chosen aspect between portrait and landscape
+    bool aspectPortrait() const { return m_portrait; }
 private:
     QVector<Preset> m_presetList;
     bool m_quiet = false;
+    HistogramWidget *m_hist = nullptr;
+    QLabel *m_cropInfo = nullptr;
+    double m_customRatio = 1.5;
+    bool m_portrait = false;
+    QVector<double> m_aspectRatios;
 };

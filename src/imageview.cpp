@@ -243,10 +243,21 @@ void ImageView::paintContent() {
         const QRectF fr = fitRect(), cr(toWidget(m_crop.topLeft()), toWidget(m_crop.bottomRight()));
         QPainterPath outside; outside.addRect(fr); QPainterPath in; in.addRect(cr);
         p.fillPath(outside.subtracted(in), QColor(0, 0, 0, 150));
-        p.setPen(QPen(QColor(255, 255, 255, 90), 1));
-        for (int i = 1; i < 3; ++i) {   // rule of thirds
-            p.drawLine(QPointF(cr.left() + cr.width() * i / 3, cr.top()), QPointF(cr.left() + cr.width() * i / 3, cr.bottom()));
-            p.drawLine(QPointF(cr.left(), cr.top() + cr.height() * i / 3), QPointF(cr.right(), cr.top() + cr.height() * i / 3));
+        p.setPen(QPen(QColor(255, 255, 255, 110), 1));
+        const int mode = m_rotating ? 3 : m_cropOverlay;
+        auto vline = [&](double f) { p.drawLine(QPointF(cr.left() + cr.width() * f, cr.top()), QPointF(cr.left() + cr.width() * f, cr.bottom())); };
+        auto hline = [&](double f) { p.drawLine(QPointF(cr.left(), cr.top() + cr.height() * f), QPointF(cr.right(), cr.top() + cr.height() * f)); };
+        if (mode == 0) { for (int i = 1; i < 3; ++i) { vline(i / 3.0); hline(i / 3.0); } }
+        else if (mode == 1) { for (double f : {0.382, 0.618}) { vline(f); hline(f); } }
+        else if (mode == 2) {
+            // Diagonals from each corner at 45 degrees (in pixels), the Lightroom diagonal guide.
+            const double side = std::min(cr.width(), cr.height());
+            p.drawLine(cr.topLeft(), cr.topLeft() + QPointF(side, side));
+            p.drawLine(cr.topRight(), cr.topRight() + QPointF(-side, side));
+            p.drawLine(cr.bottomLeft(), cr.bottomLeft() + QPointF(side, -side));
+            p.drawLine(cr.bottomRight(), cr.bottomRight() + QPointF(-side, -side));
+        } else {
+            for (int i = 1; i < 8; ++i) { vline(i / 8.0); hline(i / 8.0); }
         }
         p.setPen(QPen(theme::kCyan, 2));
         p.drawRect(cr);
