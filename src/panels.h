@@ -98,6 +98,8 @@ public:
     void setAdjust(const Adjust &a);      // no signal
     Adjust adjust() const;
     void reloadPresets();
+    void reloadLuts();
+    void setSkinHueShift(double deg);
     int currentMask() const { return m_maskIndex; }
     void selectMask(int i);
     double aspect() const;                // long:short, 0 = free
@@ -131,6 +133,7 @@ Q_SIGNALS:
     void presetChosen(const Preset &p);
     void presetAmountChanged(int pct);
     void importPresetRequested();
+    void importCubeLutRequested();
     void browsePresetsRequested();
     void syncRequested();
     void cropAction(int action);          // 0 rotate left, 1 rotate right, 2 flip horizontal, 3 flip vertical, 4 swap orientation
@@ -161,6 +164,11 @@ private:
     QComboBox *m_presets;
     QSlider *m_presetAmount = nullptr;
     QLabel *m_presetAmountLabel = nullptr;
+    QComboBox *m_luts = nullptr;
+    QSlider *m_lutAmount = nullptr;
+    QLabel *m_lutAmountLabel = nullptr;
+    QLabel *m_lutInfo = nullptr;
+    QLabel *m_skinHueWarn = nullptr;
 public:
     void setPresetAmount(int pct);
     HistogramWidget *histogram() const { return m_hist; }

@@ -366,6 +366,69 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
             if (act != QAbstractSlider::SliderMove) QTimer::singleShot(0, this, [this] { Q_EMIT presetAmountChanged(m_presetAmount->value()); });
         });
     }
+    {
+        auto *lrow = new QHBoxLayout;
+        m_luts = new QComboBox;
+        m_luts->setFocusPolicy(Qt::NoFocus);
+        m_luts->setToolTip(QStringLiteral("Apply an imported .cube 1D/3D LUT. Stored non-destructively with its SHA-256 source fingerprint."));
+        QPushButton *impLut = new QPushButton(QStringLiteral("Import .cube…"));
+        impLut->setFocusPolicy(Qt::NoFocus);
+        impLut->setToolTip(QStringLiteral("Import a .cube LUT file into Kodawari's LUT library"));
+        lrow->addWidget(m_luts, 1);
+        lrow->addWidget(impLut);
+        v->addLayout(lrow);
+        connect(impLut, &QPushButton::clicked, this, &DevelopPanel::importCubeLutRequested);
+        connect(m_luts, &QComboBox::activated, this, [this](int i) {
+            if (m_quiet) return;
+            Q_EMIT editStarted();
+            if (i <= 0) {
+                m_extra.lut.clear();
+                m_extra.lutHash.clear();
+                m_extra.lutAmount = 100;
+            } else {
+                const QString name = m_luts->itemData(i).toString();
+                m_extra.lut = name;
+                const CubeLut cl = loadCubeLut(name);
+                m_extra.lutHash = cl.sha256;
+                m_extra.lutAmount = m_lutAmount ? m_lutAmount->value() : 100;
+            }
+            refreshColour();
+            emitChange();
+        });
+
+        auto *arow = new QHBoxLayout;
+        m_lutAmountLabel = new QLabel(QStringLiteral("LUT amount 100%"));
+        m_lutAmount = new QSlider(Qt::Horizontal);
+        m_lutAmount->setRange(0, 100);
+        m_lutAmount->setValue(100);
+        m_lutAmount->setFocusPolicy(Qt::NoFocus);
+        m_lutAmount->setEnabled(false);
+        m_lutAmount->setToolTip(QStringLiteral("Strength of the active .cube LUT (0% = off, 100% = full LUT)"));
+        arow->addWidget(m_lutAmountLabel);
+        arow->addWidget(m_lutAmount, 1);
+        v->addLayout(arow);
+        connect(m_lutAmount, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
+        connect(m_lutAmount, &QSlider::valueChanged, this, [this](int pct) {
+            m_lutAmountLabel->setText(QStringLiteral("LUT amount %1%").arg(pct));
+            if (m_quiet) return;
+            if (!m_lutAmount->isSliderDown()) Q_EMIT editStarted();
+            m_extra.lutAmount = pct;
+            emitChange();
+        });
+
+        m_lutInfo = new QLabel;
+        m_lutInfo->setStyleSheet(QStringLiteral("color:#8b8fa8; font-size:8pt;"));
+        m_lutInfo->setWordWrap(true);
+        m_lutInfo->setVisible(false);
+        v->addWidget(m_lutInfo);
+
+        m_skinHueWarn = new QLabel;
+        m_skinHueWarn->setStyleSheet(QStringLiteral("color:#ffb020; font-weight:600; font-size:8.5pt;"));
+        m_skinHueWarn->setWordWrap(true);
+        m_skinHueWarn->setVisible(false);
+        v->addWidget(m_skinHueWarn);
+    }
+
 
     auto *tools = new QGridLayout;
     auto mkBtn = [](const QString &t, const QString &tip) { auto *b = new QPushButton(t); b->setFocusPolicy(Qt::NoFocus); b->setToolTip(tip); return b; };
@@ -872,6 +935,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     connect(imp, &QPushButton::clicked, this, &DevelopPanel::importPresetRequested);
     connect(save, &QPushButton::clicked, this, &DevelopPanel::savePresetRequested);
     reloadPresets();
+    reloadLuts();
 }
 
 double DevelopPanel::aspect() const {
@@ -958,6 +1022,7 @@ void copyColour(Adjust &d, const Adjust &s) {
     d.bw = s.bw;
     for (int i = 0; i < 3; ++i) { d.cgHue[i] = s.cgHue[i]; d.cgSat[i] = s.cgSat[i]; d.cgLum[i] = s.cgLum[i]; }
     d.cgBlend = s.cgBlend; d.cgBalance = s.cgBalance;
+    d.lut = s.lut; d.lutAmount = s.lutAmount; d.lutHash = s.lutHash;
 }
 }
 
@@ -983,6 +1048,40 @@ void DevelopPanel::refreshColour() {
     m_cg[2]->setValue(int(std::lround(m_extra.cgLum[g])));
     m_cg[3]->setValue(int(std::lround(m_extra.cgBlend)));
     m_cg[4]->setValue(int(std::lround(m_extra.cgBalance)));
+    if (m_luts) {
+        int idx = 0;
+        if (!m_extra.lut.isEmpty()) {
+            idx = m_luts->findData(m_extra.lut);
+            if (idx < 0) idx = m_luts->findData(QFileInfo(m_extra.lut).fileName());
+            if (idx < 0) {
+                m_luts->addItem(QFileInfo(m_extra.lut).fileName() + QStringLiteral(" (missing)"), m_extra.lut);
+                idx = m_luts->count() - 1;
+            }
+        }
+        m_luts->setCurrentIndex(idx);
+        const bool hasLut = !m_extra.lut.isEmpty();
+        m_lutAmount->setEnabled(hasLut);
+        m_lutAmount->setValue(int(std::lround(m_extra.lutAmount)));
+        m_lutAmountLabel->setText(QStringLiteral("LUT amount %1%").arg(int(std::lround(m_extra.lutAmount))));
+        if (hasLut) {
+            const CubeLut cl = loadCubeLut(m_extra.lut);
+            if (!cl.valid()) {
+                m_lutInfo->setText(QStringLiteral("LUT missing: %1").arg(QFileInfo(m_extra.lut).fileName()));
+                m_lutInfo->setStyleSheet(QStringLiteral("color:#ffb020; font-size:8pt;"));
+            } else if (!m_extra.lutHash.isEmpty() && cl.sha256 != m_extra.lutHash) {
+                m_lutInfo->setText(QStringLiteral("LUT fingerprint changed (expected %1, got %2)")
+                    .arg(m_extra.lutHash.left(12), cl.sha256.left(12)));
+                m_lutInfo->setStyleSheet(QStringLiteral("color:#ffb020; font-size:8pt;"));
+            } else {
+                const QString fp = (cl.sha256.isEmpty() ? m_extra.lutHash : cl.sha256).left(12);
+                m_lutInfo->setText(QStringLiteral("LUT %1 · sha256 %2").arg(cl.size3d >= 2 ? QStringLiteral("%1³").arg(cl.size3d) : QStringLiteral("%1 1D").arg(cl.size1d), fp));
+                m_lutInfo->setStyleSheet(QStringLiteral("color:#8b8fa8; font-size:8pt;"));
+            }
+            m_lutInfo->setVisible(true);
+        } else {
+            m_lutInfo->setVisible(false);
+        }
+    }
     m_quiet = was;
 }
 
@@ -1160,4 +1259,29 @@ void DevelopPanel::setPresetAmount(int pct) {
     m_presetAmount->setEnabled(true);
     m_presetAmount->setValue(pct);
     m_presetAmountLabel->setText(QStringLiteral("Preset amount %1%").arg(pct));
+}
+
+void DevelopPanel::reloadLuts() {
+    if (!m_luts) return;
+    const bool was = m_quiet;
+    m_quiet = true;
+    m_luts->clear();
+    m_luts->addItem(QStringLiteral("No .cube LUT"), QString());
+    for (const QString &f : listCubeLuts()) {
+        QString label = QFileInfo(f).completeBaseName();
+        m_luts->addItem(label, f);
+    }
+    m_quiet = was;
+    refreshColour();
+}
+
+void DevelopPanel::setSkinHueShift(double deg) {
+    if (!m_skinHueWarn) return;
+    if (std::abs(deg) > 3.0) {
+        const QString sign = deg >= 0 ? QStringLiteral("+") : QString();
+        m_skinHueWarn->setText(QStringLiteral("Skin hue shifted %1%2° — pull LUT Amount back or check colour").arg(sign).arg(deg, 0, 'f', 1));
+        m_skinHueWarn->setVisible(true);
+    } else {
+        m_skinHueWarn->setVisible(false);
+    }
 }

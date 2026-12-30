@@ -430,6 +430,26 @@ QWidget *MainWindow::buildLoupe() {
     connect(m_develop, &DevelopPanel::healToolToggled, this, [this](bool on) { if (on != m_healMode) setHealMode(on); });
     connect(m_develop, &DevelopPanel::overlayToggled, this, [this](bool) { syncOverlay(); });
     connect(m_develop, &DevelopPanel::importPresetRequested, this, &MainWindow::importPreset);
+    connect(m_develop, &DevelopPanel::importCubeLutRequested, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Import .cube LUT"), QDir::homePath(), QStringLiteral("Cube LUTs (*.cube *.CUBE)"));
+        if (path.isEmpty()) return;
+        QString fp, err;
+        const QString name = importCubeLut(path, &fp, &err);
+        if (name.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("Import .cube LUT"), err.isEmpty() ? QStringLiteral("Could not import LUT.") : err);
+            return;
+        }
+        m_develop->reloadLuts();
+        if (currentProxyRow() >= 0) {
+            Adjust a = m_develop->adjust();
+            a.lut = name;
+            a.lutHash = fp;
+            a.lutAmount = 100;
+            m_develop->setAdjust(a);
+            const QString saved = a.serialize(); edit([saved](Photo &p) { p.develop = saved; }, false, false);
+        }
+        statusBar()->showMessage(QStringLiteral("Imported LUT %1 (sha256 %2)").arg(name, fp.left(12)), 4000);
+    });
     connect(m_develop, &DevelopPanel::savePresetRequested, this, &MainWindow::savePreset);
     return w;
 }
@@ -1900,6 +1920,9 @@ void MainWindow::updateHistogram() {
     if (!m_develop || !m_develop->histogram()) return;
     if (m_view != Loupe || currentProxyRow() < 0) { m_develop->histogram()->setImage({}); return; }
     m_develop->histogram()->setImage(m_loupe->imageSize().isEmpty() ? QImage() : m_loupe->shownImage());
+    const QImage shown = m_loupe->imageSize().isEmpty() ? QImage() : m_loupe->shownImage();
+    const QImage base = currentBase();
+    m_develop->setSkinHueShift((!shown.isNull() && !base.isNull()) ? skinHueShiftDeg(base, shown) : 0.0);
 }
 
 void MainWindow::syncSettings(int groups) {

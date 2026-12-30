@@ -81,6 +81,10 @@ struct Adjust {
     double cgHue[3] = {}, cgSat[3] = {};   // colour grading wheels: shadows, midtones, highlights (hue 0..360, sat 0..100)
     double cgLum[3] = {};                  // grading luminance -100..100
     double cgBlend = 50, cgBalance = 0;    // grading blending 0..100, balance -100..100
+    // 0.8.3 .cube LUT + Amount + source fingerprint.
+    QString lut;                           // .cube filename in lutDir() or absolute path
+    double lutAmount = 100;                // 0..100% blend of the LUT
+    QString lutHash;                       // SHA-256 hex fingerprint of the source .cube file
 
     bool isIdentity() const;
     QString serialize() const;              // "ev=0.5;con=10" (only non-zero values)
@@ -117,6 +121,28 @@ using FaceFn = std::vector<FaceInfo> (*)(const QImage &ref);
 void setFaceProvider(FaceFn fn);
 // Skin-tone weight 0..1 for 16-bit RGB (orange hues).
 double skinWeight16(double r, double g, double b);
+// 0.8.3: .cube 1D/3D LUT support (tetrahedral 3D interpolation) and source SHA-256 fingerprint.
+struct CubeLut {
+    QString title;
+    QString path;
+    QString sha256;
+    int size1d = 0;
+    int size3d = 0;
+    float domMin[3] = {0, 0, 0};
+    float domMax[3] = {1, 1, 1};
+    std::vector<float> data;
+    bool valid() const {
+        return (size3d >= 2 && data.size() == size_t(size3d) * size3d * size3d * 3)
+            || (size1d >= 2 && data.size() == size_t(size1d) * 3);
+    }
+};
+QString lutDir();
+QStringList listCubeLuts();
+CubeLut loadCubeLut(const QString &pathOrName, QString *error = nullptr);
+QString importCubeLut(const QString &srcPath, QString *fingerprintOut = nullptr, QString *error = nullptr);
+void applyCubeLut(QImage &img, const CubeLut &lut, double amount);
+// Signed circular mean hue shift (degrees, -180..+180) on skin pixels from before -> after.
+double skinHueShiftDeg(const QImage &before, const QImage &after, int *skinPixelsOut = nullptr);
 // Spot heal/clone onto the original image (before straighten and crop).
 void applySpots(QImage &img, const QVector<Adjust::Spot> &spots);
 void setPreviewHeal(bool on);

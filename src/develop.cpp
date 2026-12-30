@@ -17,6 +17,11 @@
 #include <omp.h>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QCryptographicHash>
+#include <QUrl>
+#include <QHash>
+#include <QCoreApplication>
+#include <QDateTime>
 
 namespace {
 struct Field { const char *key; double Adjust::*member; };
@@ -161,6 +166,11 @@ QString Adjust::serialize() const {
         const QStringList l = masks[mi].local.write();
         if (!l.isEmpty()) parts << QStringLiteral("ml=%1|").arg(mi) + l.join('|');
     }
+    if (!lut.isEmpty()) {
+        parts << QStringLiteral("lut=") + QString::fromLatin1(QUrl::toPercentEncoding(lut));
+        if (std::abs(lutAmount - 100.0) > 1e-6) parts << QStringLiteral("luta=") + QString::number(lutAmount, 'g', 6);
+        if (!lutHash.isEmpty()) parts << QStringLiteral("luth=") + lutHash;
+    }
     for (const Spot &sp : spots) {
         QStringList sl;
         for (double v : {sp.x, sp.y, sp.r, sp.sx, sp.sy}) sl << QString::number(v, 'f', 4);
@@ -229,6 +239,9 @@ Adjust Adjust::parse(const QString &s) {
             const QStringList f = kv.section('=', 1).split(',');
             for (int i = 0; i < 8 && i < f.size(); ++i) dst[i] = std::clamp(f[i].toDouble(), -100.0, 100.0);
         };
+        if (k == QLatin1String("lut")) a.lut = QUrl::fromPercentEncoding(kv.section('=', 1).toLatin1());
+        if (k == QLatin1String("luta")) a.lutAmount = std::clamp(v, 0.0, 100.0);
+        if (k == QLatin1String("luth")) a.lutHash = kv.section('=', 1).trimmed();
         if (k == QLatin1String("bw")) a.bw = v != 0;
         if (k == QLatin1String("bwm")) readArr(a.bwMix);
         if (k == QLatin1String("cg")) {
@@ -485,6 +498,22 @@ inline double skinWeight(double r, double g, double b) {
     const double cr = 128.0 + (0.5 * r - 0.418688 * g - 0.081312 * b) / 257.0;
     const double crw = std::clamp((cr - 131.0) / 5.0, 0.0, 1.0);
     return hw * std::min(1.0, chroma * 4.0) * crw;
+}
+
+// Output sharpening keeps the narrower warm-skin detector, so red lips and eyes are still sharpened,
+// and adds the cooler, less saturated skin seen in hard sun.
+inline double sharpenSkinWeight(double r, double g, double b) {
+    const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
+    const double d = mx - mn;
+    if (d <= 257 || mx <= 0) return 0;
+    const double chroma = d / mx;
+    double warm = 0;
+    if (r >= g && g >= b) {
+        const double hue = 60 * (g - b) / (r - b);
+        warm = std::exp(-((hue - 25) / 13) * ((hue - 25) / 13)) * std::min(1.0, chroma * 4);
+    }
+    const double cool = std::clamp((0.50 - chroma) / 0.10, 0.0, 1.0);
+    return std::max(warm, skinWeight(r, g, b) * cool);
 }
 
 QImage blurred(const QImage &img, int divisor) {
@@ -1869,6 +1898,10 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
             }
         }
     }
+    if (!a.lut.isEmpty() && a.lutAmount > 1e-3) {
+        const CubeLut cl = loadCubeLut(a.lut);
+        if (cl.valid() && (a.lutHash.isEmpty() || cl.sha256 == a.lutHash)) applyCubeLut(img, cl, a.lutAmount / 100.0);
+    }
     return deep ? img : img.convertToFormat(QImage::Format_RGB32);
 }
 
@@ -2060,6 +2093,7 @@ Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
         for (int i = 0; i < 8; ++i) dst.bwMix[i] = src.bwMix[i];
         for (int i = 0; i < 3; ++i) { dst.cgHue[i] = src.cgHue[i]; dst.cgSat[i] = src.cgSat[i]; dst.cgLum[i] = src.cgLum[i]; }
         dst.cgBlend = src.cgBlend; dst.cgBalance = src.cgBalance;
+        dst.lut = src.lut; dst.lutAmount = src.lutAmount; dst.lutHash = src.lutHash;
     }
     if (g & SyncPresence) {
         dst.grain = src.grain; dst.vignette = src.vignette;
@@ -2137,7 +2171,7 @@ QImage sharpenOutputMasked(const QImage &src, double amount, const std::vector<f
             }
             const size_t q = size_t(y) * size_t(sw2) + size_t(x);
             small[q] = float(acc / n);
-            smallSkin[q] = float(std::clamp(haveSkin ? cs / n : skinWeight(cr / n, cg / n, cb / n), 0.0, 1.0));
+            smallSkin[q] = float(std::clamp(haveSkin ? cs / n : sharpenSkinWeight(cr / n, cg / n, cb / n), 0.0, 1.0));
         }
 
     const int r2 = std::max(1, rad / f);
@@ -2262,4 +2296,273 @@ QImage renderDeveloped(const QImage &src, const Adjust &a, QSize outSize, quint3
         }
     }
     return out;
+}
+
+
+// --- 0.8.3: .cube 1D/3D LUT engine + SHA-256 source fingerprint + skin-hue shift ---
+
+QString lutDir() {
+    const QString env = qEnvironmentVariable("KODAWARI_LUTS_DIR");
+    QString d;
+    if (!env.isEmpty()) d = env;
+    else {
+        const QString appImage = qEnvironmentVariable("APPIMAGE");
+        const QString bin = QCoreApplication::applicationDirPath();
+        if (!appImage.isEmpty()) {
+            const QString parent = QFileInfo(appImage).absolutePath();
+            if (QFileInfo(parent).isWritable()) d = parent + QStringLiteral("/luts");
+        } else if (QFileInfo::exists(bin + "/luts")) d = bin + "/luts";
+        else if (QFileInfo(bin + "/../dist").isDir() && QFileInfo(bin + "/../dist").isWritable())
+            d = QDir::cleanPath(bin + "/../dist/luts");
+    }
+    if (d.isEmpty() || !QDir().mkpath(d)) {
+        d = presetDir() + QStringLiteral("/luts");
+        QDir().mkpath(d);
+    }
+    return d;
+}
+
+QStringList listCubeLuts() {
+    QStringList out = QDir(lutDir()).entryList({QStringLiteral("*.cube"), QStringLiteral("*.CUBE")}, QDir::Files, QDir::Name);
+    out += QDir(presetDir() + "/luts").entryList({QStringLiteral("*.cube"), QStringLiteral("*.CUBE")}, QDir::Files, QDir::Name);
+    out.removeDuplicates();
+    return out;
+}
+
+static QString resolveLutPath(const QString &pathOrName) {
+    if (pathOrName.isEmpty()) return {};
+    const QString file = QFileInfo(pathOrName).fileName();
+    if (!QFileInfo(pathOrName).isAbsolute()) {
+        const QString portable = lutDir() + '/' + file;
+        if (QFileInfo::exists(portable)) return portable;
+    }
+    if (QFileInfo::exists(pathOrName)) return pathOrName;
+    for (const QString &dir : {lutDir(), presetDir() + QStringLiteral("/luts")}) {
+        const QString p = dir + '/' + file;
+        if (QFileInfo::exists(p)) return p;
+    }
+    return {};
+}
+
+CubeLut loadCubeLut(const QString &pathOrName, QString *error) {
+    const QString path = resolveLutPath(pathOrName);
+    if (path.isEmpty()) {
+        if (error) *error = QStringLiteral("LUT file not found: %1").arg(pathOrName);
+        return {};
+    }
+    const QFileInfo fi(path);
+    struct CacheEntry { qint64 mtime = 0, size = 0; CubeLut lut; };
+    static QMutex mu;
+    static QHash<QString, CacheEntry> cache;
+    const qint64 mt = fi.lastModified().toMSecsSinceEpoch(), sz = fi.size();
+    {
+        QMutexLocker lk(&mu);
+        auto it = cache.constFind(path);
+        if (it != cache.cend() && it->mtime == mt && it->size == sz) return it->lut;
+    }
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("Cannot open LUT: %1").arg(path);
+        return {};
+    }
+    const QByteArray raw = f.readAll();
+    CubeLut lut;
+    lut.path = path;
+    lut.sha256 = QString::fromLatin1(QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex());
+    lut.title = fi.completeBaseName();
+
+    QTextStream ts(raw);
+    while (!ts.atEnd()) {
+        QString line = ts.readLine();
+        const int hashPos = line.indexOf('#');
+        if (hashPos >= 0) line.truncate(hashPos);
+        line = line.trimmed();
+        if (line.isEmpty()) continue;
+        if (line.startsWith(QLatin1String("TITLE"), Qt::CaseInsensitive)) {
+            QString t = line.mid(5).trimmed();
+            if (t.size() >= 2 && t.startsWith('"') && t.endsWith('"')) t = t.mid(1, t.size() - 2);
+            if (!t.isEmpty()) lut.title = t;
+            continue;
+        }
+        const QStringList tok = line.simplified().split(' ', Qt::SkipEmptyParts);
+        if (tok.isEmpty()) continue;
+        if (tok[0].compare(QLatin1String("LUT_3D_SIZE"), Qt::CaseInsensitive) == 0 && tok.size() >= 2) {
+            lut.size3d = tok[1].toInt();
+            if (lut.size3d >= 2 && lut.size3d <= 129) lut.data.reserve(size_t(lut.size3d) * lut.size3d * lut.size3d * 3);
+            continue;
+        }
+        if (tok[0].compare(QLatin1String("LUT_1D_SIZE"), Qt::CaseInsensitive) == 0 && tok.size() >= 2) {
+            lut.size1d = tok[1].toInt();
+            if (lut.size1d >= 2 && lut.size1d <= 65536) lut.data.reserve(size_t(lut.size1d) * 3);
+            continue;
+        }
+        if (tok[0].compare(QLatin1String("DOMAIN_MIN"), Qt::CaseInsensitive) == 0 && tok.size() >= 4) {
+            for (int c = 0; c < 3; ++c) lut.domMin[c] = tok[c + 1].toFloat();
+            continue;
+        }
+        if (tok[0].compare(QLatin1String("DOMAIN_MAX"), Qt::CaseInsensitive) == 0 && tok.size() >= 4) {
+            for (int c = 0; c < 3; ++c) lut.domMax[c] = tok[c + 1].toFloat();
+            continue;
+        }
+        if (tok.size() >= 3) {
+            bool ok0 = false, ok1 = false, ok2 = false;
+            const float r = tok[0].toFloat(&ok0), g = tok[1].toFloat(&ok1), b = tok[2].toFloat(&ok2);
+            if (ok0 && ok1 && ok2) { lut.data.push_back(r); lut.data.push_back(g); lut.data.push_back(b); }
+        }
+    }
+    if (!lut.valid()) {
+        if (error) *error = QStringLiteral("Invalid .cube LUT (%1): expected %2 values, got %3")
+            .arg(fi.fileName())
+            .arg(lut.size3d >= 2 ? qulonglong(lut.size3d) * lut.size3d * lut.size3d * 3 : qulonglong(lut.size1d) * 3)
+            .arg(qulonglong(lut.data.size()));
+        return {};
+    }
+    {
+        QMutexLocker lk(&mu);
+        if (cache.size() > 32) cache.clear();
+        cache.insert(path, {mt, sz, lut});
+    }
+    return lut;
+}
+
+QString importCubeLut(const QString &srcPath, QString *fingerprintOut, QString *error) {
+    const CubeLut lut = loadCubeLut(srcPath, error);
+    if (!lut.valid()) return {};
+    if (fingerprintOut) *fingerprintOut = lut.sha256;
+    QString base = QFileInfo(srcPath).completeBaseName();
+    base.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]+")), QStringLiteral("_"));
+    if (base.isEmpty()) base = QStringLiteral("look");
+    const QString destName = base + QStringLiteral("-") + lut.sha256.left(8) + QStringLiteral(".cube");
+    const QString destPath = lutDir() + '/' + destName;
+    if (!QFileInfo::exists(destPath)) {
+        QFile in(srcPath);
+        if (!in.open(QIODevice::ReadOnly)) {
+            if (error) *error = QStringLiteral("Cannot read %1").arg(srcPath);
+            return {};
+        }
+        QSaveFile out(destPath);
+        if (!out.open(QIODevice::WriteOnly) || out.write(in.readAll()) < 0 || !out.commit()) {
+            if (error) *error = QStringLiteral("Cannot save LUT to %1").arg(destPath);
+            return {};
+        }
+    }
+    return destName;
+}
+
+void applyCubeLut(QImage &img, const CubeLut &lut, double amount) {
+    if (!lut.valid() || amount <= 1e-4 || img.isNull()) return;
+    const double amt = std::clamp(amount, 0.0, 1.0);
+    const bool deep = img.depth() == 64;
+    if (!deep) img = img.convertToFormat(QImage::Format_RGBX64);
+    const int w = img.width(), h = img.height();
+    uchar *const base = img.bits();
+    const qsizetype stride = img.bytesPerLine();
+    const float *const d = lut.data.data();
+    const float invSpan[3] = {
+        1.f / std::max(1e-6f, lut.domMax[0] - lut.domMin[0]),
+        1.f / std::max(1e-6f, lut.domMax[1] - lut.domMin[1]),
+        1.f / std::max(1e-6f, lut.domMax[2] - lut.domMin[2])
+    };
+    if (lut.size3d >= 2) {
+        const int N = lut.size3d;
+        const size_t N2 = size_t(N) * N;
+        auto at = [d, N, N2](int r, int g, int b) -> const float * {
+            return d + (size_t(r) + size_t(g) * N + size_t(b) * N2) * 3;
+        };
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+            for (int x = 0; x < w; ++x) {
+                const float r0 = row[x].red() / 65535.f, g0 = row[x].green() / 65535.f, b0 = row[x].blue() / 65535.f;
+                const float cr = std::clamp((r0 - lut.domMin[0]) * invSpan[0], 0.f, 1.f) * (N - 1);
+                const float cg = std::clamp((g0 - lut.domMin[1]) * invSpan[1], 0.f, 1.f) * (N - 1);
+                const float cb = std::clamp((b0 - lut.domMin[2]) * invSpan[2], 0.f, 1.f) * (N - 1);
+                const int ir = std::min(N - 2, int(cr)), ig = std::min(N - 2, int(cg)), ib = std::min(N - 2, int(cb));
+                const float fr = cr - ir, fg = cg - ig, fb = cb - ib;
+                const float *c000 = at(ir, ig, ib), *c111 = at(ir + 1, ig + 1, ib + 1);
+                const float *ca, *cb2;
+                float w0, wa, wb, w1;
+                if (fr >= fg) {
+                    if (fg >= fb) { ca = at(ir + 1, ig, ib); cb2 = at(ir + 1, ig + 1, ib); w0 = 1 - fr; wa = fr - fg; wb = fg - fb; w1 = fb; }
+                    else if (fr >= fb) { ca = at(ir + 1, ig, ib); cb2 = at(ir + 1, ig, ib + 1); w0 = 1 - fr; wa = fr - fb; wb = fb - fg; w1 = fg; }
+                    else { ca = at(ir, ig, ib + 1); cb2 = at(ir + 1, ig, ib + 1); w0 = 1 - fb; wa = fb - fr; wb = fr - fg; w1 = fg; }
+                } else {
+                    if (fb >= fg) { ca = at(ir, ig, ib + 1); cb2 = at(ir, ig + 1, ib + 1); w0 = 1 - fb; wa = fb - fg; wb = fg - fr; w1 = fr; }
+                    else if (fb >= fr) { ca = at(ir, ig + 1, ib); cb2 = at(ir, ig + 1, ib + 1); w0 = 1 - fg; wa = fg - fb; wb = fb - fr; w1 = fr; }
+                    else { ca = at(ir, ig + 1, ib); cb2 = at(ir + 1, ig + 1, ib); w0 = 1 - fg; wa = fg - fr; wb = fr - fb; w1 = fb; }
+                }
+                const float lr = w0 * c000[0] + wa * ca[0] + wb * cb2[0] + w1 * c111[0];
+                const float lg = w0 * c000[1] + wa * ca[1] + wb * cb2[1] + w1 * c111[1];
+                const float lb = w0 * c000[2] + wa * ca[2] + wb * cb2[2] + w1 * c111[2];
+                const double or_ = (r0 + (lr - r0) * amt) * 65535.0;
+                const double og_ = (g0 + (lg - g0) * amt) * 65535.0;
+                const double ob_ = (b0 + (lb - b0) * amt) * 65535.0;
+                row[x] = QRgba64::fromRgba64(to16(or_), to16(og_), to16(ob_), 65535);
+            }
+        }
+    } else {
+        const int N = lut.size1d;
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(base + y * stride);
+            for (int x = 0; x < w; ++x) {
+                const float in[3] = {row[x].red() / 65535.f, row[x].green() / 65535.f, row[x].blue() / 65535.f};
+                double out[3];
+                for (int c = 0; c < 3; ++c) {
+                    const float p = std::clamp((in[c] - lut.domMin[c]) * invSpan[c], 0.f, 1.f) * (N - 1);
+                    const int i = std::min(N - 2, int(p));
+                    const float f = p - i;
+                    const float lv = d[size_t(i) * 3 + c] * (1.f - f) + d[size_t(i + 1) * 3 + c] * f;
+                    out[c] = (in[c] + (lv - in[c]) * amt) * 65535.0;
+                }
+                row[x] = QRgba64::fromRgba64(to16(out[0]), to16(out[1]), to16(out[2]), 65535);
+            }
+        }
+    }
+    if (!deep) img = img.convertToFormat(QImage::Format_RGB32);
+}
+
+static double rgbHueDeg(double r, double g, double b) {
+    const double mx = std::max({r, g, b}), mn = std::min({r, g, b}), d = mx - mn;
+    if (d < 1e-6) return 0.0;
+    double h = 0.0;
+    if (mx == r) h = 60.0 * std::fmod((g - b) / d, 6.0);
+    else if (mx == g) h = 60.0 * ((b - r) / d + 2.0);
+    else h = 60.0 * ((r - g) / d + 4.0);
+    if (h < 0) h += 360.0;
+    return h;
+}
+
+double skinHueShiftDeg(const QImage &before, const QImage &after, int *skinPixelsOut) {
+    if (before.isNull() || after.isNull()) { if (skinPixelsOut) *skinPixelsOut = 0; return 0.0; }
+    const QImage a = before.convertToFormat(QImage::Format_RGB32);
+    const QImage b = after.size() == a.size()
+        ? after.convertToFormat(QImage::Format_RGB32)
+        : after.scaled(a.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB32);
+    const int w = a.width(), h = a.height();
+    const int step = std::max(1, int(std::sqrt(double(w) * h / 40000.0)));
+    double s0 = 0, c0 = 0, s1 = 0, c1 = 0;
+    int count = 0;
+    constexpr double kRad = 3.14159265358979323846 / 180.0;
+    for (int y = 0; y < h; y += step) {
+        const QRgb *ra = reinterpret_cast<const QRgb *>(a.constScanLine(y));
+        const QRgb *rb = reinterpret_cast<const QRgb *>(b.constScanLine(y));
+        for (int x = 0; x < w; x += step) {
+            const double r0 = qRed(ra[x]) * 257.0, g0 = qGreen(ra[x]) * 257.0, b0 = qBlue(ra[x]) * 257.0;
+            const double sw = skinWeight16(r0, g0, b0);
+            if (sw < 0.25) continue;
+            const double h0 = rgbHueDeg(r0, g0, b0) * kRad;
+            const double h1 = rgbHueDeg(qRed(rb[x]) * 257.0, qGreen(rb[x]) * 257.0, qBlue(rb[x]) * 257.0) * kRad;
+            s0 += sw * std::sin(h0); c0 += sw * std::cos(h0);
+            s1 += sw * std::sin(h1); c1 += sw * std::cos(h1);
+            ++count;
+        }
+    }
+    if (skinPixelsOut) *skinPixelsOut = count;
+    if (count < 50) return 0.0;
+    double diff = (std::atan2(s1, c1) - std::atan2(s0, c0)) / kRad;
+    while (diff > 180.0) diff -= 360.0;
+    while (diff < -180.0) diff += 360.0;
+    return diff;
 }

@@ -1,3 +1,5 @@
+#include <QCryptographicHash>
+#include <cmath>
 #include <thread>
 #include <cstdlib>
 #include <QLabel>
@@ -1573,6 +1575,84 @@ int runSelfTest(const QString &samplesDir) {
         } else {
             qInfo().noquote() << QStringLiteral("  LaMa model not installed: inference guardrail check skipped");
         }
+    }
+
+    {   // 0.8.3: hard-sun skin, .cube LUTs and skin-hue shift
+        auto skin = [](int r, int g, int b) { return skinWeight16(r * 257.0, g * 257.0, b * 257.0); };
+        check(skin(136, 109, 115) > 0.7 && skin(165, 134, 142) > 0.7 && skin(200, 160, 130) > 0.7,
+              "0.8.3 hard-sun skin is detected even when blue is slightly above green");
+        check(skin(120, 120, 120) == 0 && skin(80, 120, 160) == 0 && skin(70, 140, 60) == 0 && skin(140, 20, 150) == 0,
+              "0.8.3 skin detector excludes neutral, blue, green and magenta");
+
+        QByteArray cube("TITLE \"Test inverse\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n");
+        for (int b = 0; b < 2; ++b) for (int g = 0; g < 2; ++g) for (int r = 0; r < 2; ++r)
+            cube += QStringLiteral("%1 %2 %3\n").arg(b).arg(g).arg(r).toUtf8();   // swap red and blue
+        const QString lp = tmp.filePath("kodawari-selftest-083.cube");
+        auto write = [](const QString &path, const QByteArray &data) {
+            QFile f(path); return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(data) == data.size();
+        };
+        write(lp, cube);
+        QString err, fp;
+        const CubeLut cl = loadCubeLut(lp, &err);
+        const QString expected = QString::fromLatin1(QCryptographicHash::hash(cube, QCryptographicHash::Sha256).toHex());
+        check(cl.valid() && cl.size3d == 2 && cl.title == "Test inverse" && cl.data.size() == 24, "0.8.3 .cube 3D LUT parses");
+        check(cl.sha256 == expected && fp.isEmpty() && cl.sha256.size() == 64, "0.8.3 .cube fingerprint is the SHA-256 of the source file");
+
+        const QString existed = lutDir() + "/kodawari-selftest-083-" + expected.left(8) + ".cube";
+        const bool wasThere = QFileInfo::exists(existed);
+        const QString imported = importCubeLut(lp, &fp, &err);
+        check(!imported.isEmpty() && fp == expected && loadCubeLut(imported).sha256 == expected,
+              "0.8.3 .cube import stores the LUT and its source fingerprint");
+
+        QImage src(32, 32, QImage::Format_RGB32); src.fill(qRgb(200, 120, 40));
+        Adjust a; a.lut = imported; a.lutHash = fp;
+        const QRgb full = applyAdjust(src, a).pixel(10, 10);
+        check(std::abs(qRed(full) - 40) <= 1 && std::abs(qGreen(full) - 120) <= 1 && std::abs(qBlue(full) - 200) <= 1,
+              "0.8.3 .cube LUT applies at full Amount");
+        a.lutAmount = 25;
+        const QRgb quarter = applyAdjust(src, a).pixel(10, 10);
+        check(std::abs(qRed(quarter) - 160) <= 1 && std::abs(qGreen(quarter) - 120) <= 1 && std::abs(qBlue(quarter) - 80) <= 1,
+              "0.8.3 LUT Amount 25% blends the LUT with the original");
+        const Adjust back = Adjust::parse(a.serialize());
+        check(back.lut == a.lut && back.lutAmount == 25 && back.lutHash == expected && !a.isIdentity(),
+              "0.8.3 LUT, Amount and fingerprint survive saving");
+        a.lutAmount = 0;
+        check(applyAdjust(src, a).pixel(10, 10) == src.pixel(0, 0), "0.8.3 LUT Amount 0 leaves the image unchanged");
+
+        const QString p1 = tmp.filePath("kodawari-selftest-1d.cube");
+        write(p1, "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n");
+        const CubeLut one = loadCubeLut(p1);
+        QImage inv = src.convertToFormat(QImage::Format_RGBX64);
+        applyCubeLut(inv, one, 1);
+        const QRgb ip = inv.pixel(0, 0);
+        check(one.valid() && one.size1d == 2 && std::abs(qRed(ip) - 55) <= 1 && std::abs(qBlue(ip) - 215) <= 1,
+              "0.8.3 .cube 1D LUT parses and applies to 16-bit images");
+        write(p1, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n# different\n");
+        check(loadCubeLut(p1).valid() && loadCubeLut(p1).sha256 != one.sha256, "0.8.3 changed .cube source has a different fingerprint");
+        const QString bad = tmp.filePath("kodawari-selftest-bad.cube");
+        write(bad, "LUT_3D_SIZE 2\n0 0 0\n");
+        err.clear();
+        check(!loadCubeLut(bad, &err).valid() && !err.isEmpty(), "0.8.3 truncated .cube LUT is rejected");
+        if (!wasThere && !imported.isEmpty()) QFile::remove(lutDir() + '/' + imported);
+
+        int npix = 0;
+        const double same = skinHueShiftDeg(src, src, &npix);
+        QImage yellow(src.size(), QImage::Format_RGB32); yellow.fill(QColor::fromHsv(40, 180, 200));
+        const double shift = skinHueShiftDeg(src, yellow);
+        const double expectedShift = yellow.pixelColor(0, 0).hsvHueF() * 360.0 - src.pixelColor(0, 0).hsvHueF() * 360.0;
+        check(npix > 50 && std::abs(same) < 0.01 && std::abs(shift - expectedShift) < 1.0 && shift > 3,
+              QStringLiteral("0.8.3 skinHueShiftDeg measures the skin hue change (%1 deg)").arg(shift, 0, 'f', 1));
+        QImage gray(src.size(), QImage::Format_RGB32); gray.fill(qRgb(128, 128, 128));
+        check(skinHueShiftDeg(gray, yellow, &npix) == 0 && npix == 0, "0.8.3 skinHueShiftDeg ignores images without skin");
+        DevelopPanel panel;
+        panel.setSkinHueShift(2.0);
+        bool lowWarn = false, highWarn = false;
+        for (QLabel *l : panel.findChildren<QLabel *>())
+            if (l->text().startsWith("Skin hue shifted") && !l->isHidden()) lowWarn = true;
+        panel.setSkinHueShift(shift);
+        for (QLabel *l : panel.findChildren<QLabel *>())
+            if (l->text().startsWith("Skin hue shifted") && !l->isHidden()) highWarn = true;
+        check(!lowWarn && highWarn, "0.8.3 skin-hue warning appears above 3 degrees");
     }
 
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");

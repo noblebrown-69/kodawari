@@ -122,3 +122,13 @@ The LUT Amount slider blends an imported .cube look back toward the ungraded pho
 
 - 0.8.2 preset fix: every built-in look keeps photo A cheek skin hue within 3 degrees (self-test). Eight looks got a red/orange HSL hue offset to compensate the shift from lifted blacks and toning.
 - 0.8.2 LaMa: Carve/LaMa-ONNX lama_fp32.onnx (big-lama port), Apache-2.0. Used only by the Remove (background) brush; the subject is protected unless the explicit Override: allow subject box is checked.
+
+## Revision 5 (0.8.3)
+## 0.8.3: portable models, skin and LUTs
+- **Portable AI models.** Put the seven ONNX models in a `models/` folder beside the AppImage (for example `dist/models/`). They travel with the AppImage in Dropbox, so nothing has to be downloaded on a fresh machine. The app names any missing model and where to put it. The Qt OpenSSL TLS backend is included in the AppImage.
+- **Skin smoothing.** Four bands with per-pixel protection of fine detail. Heavy is stronger than the default instead of being clamped to it. Hard-sun skin with cool sky fill is now detected, and freckles detected on the original are blended back after smoothing.
+- **.cube LUTs.** **Import .cube…** adds a 1D or 3D LUT. Imported LUTs are kept in a `luts/` folder beside the AppImage so they travel with it. **LUT amount** (0–100%) controls the strength, and the edit saves the SHA-256 fingerprint of the source file. The develop panel warns when skin hue moves more than 3 degrees.
+
+### Known skin limitations
+At the default settings, six of the seven Dec 24 body regions retain a mid band of **0.78–0.86** (the overhead glutes retain 0.965), against the target of about **0.55**. Fine detail stays above 0.85 on body defaults. Cellulite is on target on pure skin regions: **0.46** on the décolletage and **0.56** on the belly side at default (target about 0.50), and 0.28 and 0.40 at Heavy. Regions near boundaries between skin and other surfaces retain more cellulite-band texture. Median freckle survival on the décolletage is **92%** at default and 89% at Heavy.
+
