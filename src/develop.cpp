@@ -471,13 +471,20 @@ constexpr int kLutBits = 14, kLutSize = 1 << kLutBits;
 inline double luma16(const QRgba64 &p) { return 0.2126 * p.red() + 0.7152 * p.green() + 0.0722 * p.blue(); }
 inline quint16 to16(double v) { return quint16(std::clamp(v, 0.0, 65535.0) + 0.5); }
 
-// Skin weight 0..1 for 16-bit RGB: orange hues (R > G > B), centred ~25 deg.
+// Skin weight 0..1 for 16-bit RGB: warm peach/tan/rose hues (R >= G, R >= B, hue in [-18, +30] deg)
+// plus BT.601 Cr > 131 so hard-sun skin with cool sky fill (B slightly > G) is detected while
+// neutral/cool rock and dark fabric stay excluded.
 inline double skinWeight(double r, double g, double b) {
     const double mx = std::max({r, g, b}), mn = std::min({r, g, b});
-    if (!(r >= g && g >= b && mx - mn > 257)) return 0;
-    const double chroma = mx > 0 ? (mx - mn) / mx : 0;
-    const double hue = 60 * (g - b) / (r - b);
-    return std::exp(-((hue - 25) / 13) * ((hue - 25) / 13)) * std::min(1.0, chroma * 4);
+    const double d = mx - mn;
+    if (!(r >= g && r >= b && d > 257)) return 0;
+    const double chroma = mx > 0 ? d / mx : 0;
+    const double hue = 60.0 * (g - b) / d;   // wrapped: -60..+60 when R is max
+    const double dist = hue < -18.0 ? -18.0 - hue : (hue > 30.0 ? hue - 30.0 : 0.0);
+    const double hw = std::exp(-((dist / 10.0) * (dist / 10.0)));
+    const double cr = 128.0 + (0.5 * r - 0.418688 * g - 0.081312 * b) / 257.0;
+    const double crw = std::clamp((cr - 131.0) / 5.0, 0.0, 1.0);
+    return hw * std::min(1.0, chroma * 4.0) * crw;
 }
 
 QImage blurred(const QImage &img, int divisor) {
@@ -751,12 +758,16 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
     const size_t n = size_t(w) * h;
     const Subject subj = findSubject(img);
     const double S = subj.size;                       // face width in px (subject-size scale)
-    // Heavy settings (above 60) move the fine/mid split down so more of the mid band is evened out.
-    const double heavy = 0.0;   // gate regions: lowering the split above the default broke the fine floors
-    // Floor at one pixel: below that the split sits under the pixel grid and pore-scale detail leaks into the mid band.
-    const double sf = std::max(1.0, S * (0.00285 - 0.00045 * heavy));      // fine/mid split: pores and grain stay below
-    const double scF = std::max(sf * 2, S * 0.0228);   // face mid/low split (blotches, blemishes)
-    const double scB = std::max(scF, S * 0.19);        // body mid/low split (dimples, cellulite)
+    // Four CIE L* bands:
+    //   fine = L - G(sf)        pores and micro-texture (kept at 1.0, protected per-pixel)
+    //   mid  = G(sf) - G(smid)  blotches, blemishes, small unevenness
+    //   cel  = G(smid) - G(scB) cellulite / dimple undulations on body skin
+    //   low  = G(scB)           broad tone and body contours (kept at 1.0)
+    const double sfF = std::max(1.0, S * 0.00285);
+    const double sfB = std::max(1.0, S * 0.00250);
+    const double smid = std::max(sfF * 2.5, S * 0.015);
+    const double scF = std::max(smid * 1.4, S * 0.0228);
+    const double scB = std::max(smid * 3.0, S * 0.18);
 
     std::vector<float> Ls(n), sk(n), lin(3 * n);
 #pragma omp parallel for schedule(static)
@@ -770,36 +781,20 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             sk[i] = float(skinWeight(row[x].red(), row[x].green(), row[x].blue()));
         }
     }
-    std::vector<float> Gf, GcF, GcB, skc;
-    gaussBlur(Ls, Gf, w, h, sf);
-    std::vector<float> GfB;
-    gaussBlur(Ls, GfB, w, h, sf * 0.80);
+    std::vector<float> GfF, GfB, Gmid, GcF, GcB, skc;
+    gaussBlur(Ls, GfF, w, h, sfF);
+    gaussBlur(Ls, GfB, w, h, sfB);
+    gaussBlur(Ls, Gmid, w, h, smid);
     gaussBlur(Ls, GcF, w, h, scF);
     const bool doBody = body > 1e-3;
     if (doBody) gaussBlur(Ls, GcB, w, h, scB); else GcB = GcF;
     boxMean(sk, skc, w, h, std::max(1, int(scF)));
-    // Edge gate uses a wide blur so blotches are not mistaken for edges.
+
+    // Edge gate uses a wide blur so blotches/dimples are not mistaken for silhouette edges.
     std::vector<float> Ge;
     gaussBlur(Ls, Ge, w, h, std::max(2.0, scF));
     const std::vector<float> prot = featureProtect(subj.faces, w, h);
     const std::vector<float> fa = faceArea(subj.faces, w, h);
-    // Compact dark blobs (freckles, moles, beauty marks), up to ~0.4% of subject height.
-    std::vector<float> blobKeep(n, 0.f);
-    {
-        const double sb = std::max(1.0, S * 0.008);
-        std::vector<float> b1, b2, dog(n);
-        gaussBlur(Ls, b1, w, h, sb);
-        gaussBlur(Ls, b2, w, h, sb * 2.4);
-        for (size_t i = 0; i < n; ++i) dog[i] = b2[i] - b1[i];
-        std::vector<float> sq(n), var;
-        for (size_t i = 0; i < n; ++i) sq[i] = dog[i] * dog[i];
-        boxMean(sq, var, w, h, std::max(2, int(std::lround(S * 0.03))));
-        for (size_t i = 0; i < n; ++i) {
-            const double sd = std::sqrt(std::max(0.f, var[i]));
-            const double thr = std::max(1.1, 1.6 * sd);
-            blobKeep[i] = float(std::clamp((double(dog[i]) - thr) / std::max(0.8, 0.6 * thr), 0.0, 1.0));
-        }
-    }
 
     std::vector<float> edge(n, 0.f);
 #pragma omp parallel for schedule(static)
@@ -808,14 +803,24 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             const size_t i = size_t(y) * w + x;
             const double gx = Ge[size_t(y) * w + std::min(w - 1, x + 2)] - Ge[size_t(y) * w + std::max(0, x - 2)];
             const double gy = Ge[size_t(std::min(h - 1, y + 2)) * w + x] - Ge[size_t(std::max(0, y - 2)) * w + x];
-            const double g = std::hypot(gx, gy) / 4;
-            edge[i] = float(std::clamp((g - 1.5) / 2.5, 0.0, 1.0));
+            const double g = std::hypot(gx, gy) / 4.0;
+            edge[i] = float(std::clamp((g - 2.5) / 3.5, 0.0, 1.0));
         }
 
-    // Default strength 60 removes the mid band fully on skin; lower strengths leave part of it.
-    // Clamp at the default strength (face 60, body 30): stronger settings broke the fine floors on the gate regions.
-    const double kF = std::min(std::clamp(smooth / 0.72, 0.0, 1.0), 0.6 / 0.72), kB = std::min(std::clamp(body / 0.6, 0.0, 1.0), 0.5);
-    std::vector<float> out(n), wgt(n);
+    // No global clamp: body=0.30 (default sm=60, bsm=50) -> kMid=0.68, kCel=0.68, floor=0.85;
+    // heavy (body=0.50..1.00) scales smoothly to kMid=0.94, kCel=0.95, floor=0.80, with
+    // per-pixel fine-floor protection below so pores stay intact everywhere.
+    const double tB = std::clamp(body / 0.30, 0.0, 1.0);
+    const double hB = std::clamp((body - 0.30) / 0.70, 0.0, 1.0);
+    const double kMidB = 0.68 * tB + 0.26 * std::sqrt(hB);
+    const double kCelB = 0.68 * tB + 0.27 * std::sqrt(hB);
+    const double fineFloorB = 0.85 - 0.05 * std::sqrt(hB);
+
+    const double kMidF = std::clamp(smooth / 0.85, 0.0, 0.90);
+    const double kCelF = 0.12 * kMidF;
+    const double fineFloorF = 0.92;
+
+    std::vector<float> wgtRaw(n, 0.f), wgt(n, 0.f), out(n), noMid(n);
 #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
@@ -823,29 +828,105 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             const double mw = map ? double(map[i]) : 1.0;
             double wt = mw * std::clamp(double(skc[i]) * 1.25, 0.0, 1.0) * (1.0 - prot[i]) * (1.0 - edge[i]);
             if (skc[i] < 0.02f) wt = 0;
-            // Fabric (stockings, lace) is dark and weakly warm: R-B is small, while shadowed skin stays warm.
+            // Fabric (stockings, lace) is dark and weakly warm; neutral/sequin bg is weakly warm at any luma.
+            // Hard-sun skin with cool sky fill still has strong R-G even when R-B is moderate.
             {
-                const double rs = linToSrgb(lin[i]) / 257.0, bs = linToSrgb(lin[2 * n + i]) / 257.0;
+                const double rs = linToSrgb(lin[i]) / 257.0;
+                const double gs = linToSrgb(lin[n + i]) / 257.0;
+                const double bs = linToSrgb(lin[2 * n + i]) / 257.0;
                 const double rb = rs - bs;
-                const double lumS = 0.2126 * rs + 0.7152 * linToSrgb(lin[n + i]) / 257.0 + 0.0722 * bs;
-                if (lumS < 95.0) wt *= std::clamp((rb - 30.0) / 12.0, 0.0, 1.0);
-                // Sequins and neutral background stay weakly warm at any luminance.
-                wt *= std::clamp((rb - 16.0) / 8.0, 0.0, 1.0);
+                const double warm = std::max(rb, rs - gs);
+                const double lumS = 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+                if (lumS < 95.0) wt *= std::clamp((rb - 19.0) / 9.0, 0.0, 1.0);
+                wt *= std::clamp((warm - 10.0) / 8.0, 0.0, 1.0);
             }
-            // Speculars (sweat, oil, water droplets) above ~95% luminance stay as they are.
+            // Speculars (sweat, oil, water droplets) above ~80% linear stay untouched.
             const double lum8 = std::max({lin[i], lin[n + i], lin[2 * n + i]});
             if (lum8 > 0.80) wt *= std::clamp((0.90 - lum8) / 0.10, 0.0, 1.0);
-            const double f = subj.faces.empty() ? 0.0 : fa[i];
-            const double k = f * kF + (1 - f) * kB;
-            wgt[i] = float(wt * (k > 0 ? 1 : 0));
-            const double fine = (f * (Ls[i] - Gf[i]) + (1 - f) * (Ls[i] - GfB[i]));
-            const double midF = Gf[i] - GcF[i], midB = GfB[i] - GcB[i];
-            const double keep = blobKeep[i];
-            const double mid = f * midF * (1 - kF * (1 - keep)) + (1 - f) * midB * (1 - kB * (1 - keep));
-            const double low = f * GcF[i] + (1 - f) * GcB[i];
-            const double target = low + mid + fine;   // fine kept at 1.0, low (tone, contours) kept
-            out[i] = float(Ls[i] + (target - Ls[i]) * wt);
+            wgtRaw[i] = float(wt);
         }
+    // Smooth the mask slightly so weight transitions don't inject artificial mid-band edges,
+    // while keeping hard zeros outside skin/fabric gates.
+    gaussBlur(wgtRaw, wgt, w, h, 1.8);
+#pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n; ++i) {
+        if (wgtRaw[i] < 0.01f) wgt[i] = 0.f;
+        const double wt = wgt[i];
+        const double f = subj.faces.empty() ? 0.0 : fa[i];
+        const double km = f * kMidF + (1.0 - f) * kMidB;
+        const double kc = f * kCelF + (1.0 - f) * kCelB;
+        const double fine = f * (Ls[i] - GfF[i]) + (1.0 - f) * (Ls[i] - GfB[i]);
+        const double mid  = f * (GfF[i] - GcF[i]) + (1.0 - f) * (GfB[i] - Gmid[i]);
+        const double cel  = f * 0.0 + (1.0 - f) * (Gmid[i] - GcB[i]);
+        const double low  = f * GcF[i] + (1.0 - f) * GcB[i];
+        const double target = low + cel * (1.0 - kc) + mid * (1.0 - km) + fine;
+        out[i] = float(Ls[i] + (target - Ls[i]) * wt);
+        noMid[i] = float(Ls[i] - cel * kc * wt);
+    }
+
+    // Per-pixel fine-floor protection: measure local 1px pore RMS ratio and relax mid attenuation
+    // only where fine texture would dip below the floor, keeping cellulite reduction intact.
+    {
+        std::vector<float> G1_0, G1_1;
+        gaussBlur(Ls, G1_0, w, h, 1.0);
+        gaussBlur(out, G1_1, w, h, 1.0);
+        std::vector<float> sq0(n), sq1(n), m0, m1;
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i) {
+            const float d0 = Ls[i] - G1_0[i], d1 = out[i] - G1_1[i];
+            sq0[i] = d0 * d0;
+            sq1[i] = d1 * d1;
+        }
+        boxMean(sq0, m0, w, h, 12);
+        boxMean(sq1, m1, w, h, 12);
+        std::vector<float> alpha(n, 0.f), alphaS;
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i) {
+            if (wgt[i] < 0.01f) continue;
+            const double f = subj.faces.empty() ? 0.0 : fa[i];
+            const double fl = f * fineFloorF + (1.0 - f) * fineFloorB;
+            const double r0 = std::sqrt(std::max(0.f, m0[i]));
+            const double r1 = std::sqrt(std::max(0.f, m1[i]));
+            const double ratio = r1 / std::max(r0, 0.25);
+            if (ratio < fl) alpha[i] = float(std::clamp((fl - ratio) / std::max(1.0 - ratio, 1e-4), 0.0, 1.0));
+        }
+        gaussBlur(alpha, alphaS, w, h, 3.0);
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i)
+            if (alphaS[i] > 1e-4f) out[i] = float(out[i] + alphaS[i] * (noMid[i] - out[i]));
+    }
+
+    // Post-smoothing freckle / beauty-mark blend-back: detect compact dark spots on original Ls
+    // and blend their local contrast back after smoothing, without gating the mid filter elsewhere.
+    {
+        const double sb1 = std::max(1.0, S * 0.0028);
+        const double sb2 = std::max(6.0, S * 0.020);
+        std::vector<float> b1, b2, dog(n), sq(n), var;
+        gaussBlur(Ls, b1, w, h, sb1);
+        gaussBlur(Ls, b2, w, h, sb2);
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i) {
+            dog[i] = b2[i] - b1[i];
+            sq[i] = dog[i] * dog[i];
+        }
+        boxMean(sq, var, w, h, std::max(12, int(std::lround(S * 0.06))));
+        std::vector<float> blob(n, 0.f), blobB;
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i) {
+            if (wgt[i] < 0.01f || Ls[i] >= b2[i] - 1.2f) continue;
+            const double sd = std::sqrt(std::max(0.f, var[i]));
+            const double thr = std::min(3.2, std::max(2.4, 1.45 * sd));
+            blob[i] = float(std::clamp((double(dog[i]) - thr) / 0.85, 0.0, 1.0));
+        }
+        gaussBlur(blob, blobB, w, h, std::max(1.5, sb1 * 1.6));
+        std::vector<float> outB2;
+        gaussBlur(out, outB2, w, h, sb2);
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i) {
+            const double b = std::clamp(std::max(double(blob[i]), double(blobB[i]) * 2.4), 0.0, 1.0) * wgt[i];
+            if (b > 1e-4) out[i] = float(out[i] + b * ((Ls[i] - b2[i]) - (out[i] - outB2[i])));
+        }
+    }
 
     // JPEG blocking gate: if smoothing raised the 8x8 boundary ratio, ease small block seams
     // inside the smoothed area.
@@ -871,7 +952,6 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
                 fix[j] = float(fix[j] + 0.5 * d * m);
                 fix[i] = float(fix[i] - 0.5 * d * m);
             }
-        // Keep the correction low-frequency only, so pore-scale detail is not touched.
         std::vector<float> corr(n), corrB;
         for (size_t i = 0; i < n; ++i) corr[i] = fix[i] - before[i];
         gaussBlur(corr, corrB, w, h, 2.0);
