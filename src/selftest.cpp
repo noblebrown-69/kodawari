@@ -1214,6 +1214,20 @@ int runSelfTest(const QString &samplesDir) {
                       .arg(c.second).arg(lossless, 0, 'f', 3).arg(mean, 0, 'f', 3).arg(over8).arg(oldMean, 0, 'f', 3).arg(oldOver8));
         }
     }
+    // 0.8.0 batch editing: groups, defaults exclude crop, masks and spots.
+    {
+        const Adjust src = Adjust::parse(QStringLiteral("ev=0.5;con=10;sat=5;vig=20;grain=10;ang=2;cl=5;rot=1;spot=0.1,0.1,0.02,0.2,0.2,50,100,0;mask=1,0.5,0.5,0.2,0.2,50,0,0.5,0,0,0,0,100,0,0,1"));
+        const Adjust dst = Adjust::parse(QStringLiteral("ev=-1;ang=-3;cl=9;spot=0.7,0.7,0.02,0.6,0.6,50,100,0"));
+        const Adjust d = syncAdjust(dst, src, SyncDefault);
+        check(SyncDefault == (SyncAll & ~(SyncCrop | SyncMasks | SyncSpots)) && qAbs(d.exposure - 0.5) < 1e-9 && d.contrast == 10 && d.vignette == 20
+                  && d.angle == -3 && d.cropL == 9 && d.rot90 == 0 && d.spots.size() == 1 && d.spots[0].x == 0.7 && d.masks.isEmpty(),
+              "default copy/sync groups carry light, colour and effects but keep each photo's crop, masks and spots");
+        const Adjust all = syncAdjust(dst, src, SyncAll);
+        check(all.angle == 2 && all.cropL == 5 && all.rot90 == 1 && all.spots.size() == 1 && all.spots[0].x == 0.1 && all.masks.size() == 1,
+              "checking crop, masks and spots copies them too");
+        const Adjust sp = syncAdjust(dst, src, SyncSpots);
+        check(sp.spots.size() == 1 && sp.spots[0].x == 0.1 && sp.exposure == -1, "spot heals copy only when picked");
+    }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;

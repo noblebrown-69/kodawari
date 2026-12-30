@@ -1102,10 +1102,19 @@ Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
     if (g & SyncColour) {
         dst.warmth = src.warmth; dst.tint = src.tint; dst.saturation = src.saturation; dst.vibrance = src.vibrance;
         dst.skinSat = src.skinSat; dst.skinLum = src.skinLum; dst.splitSh = src.splitSh; dst.splitHi = src.splitHi;
+        dst.splitShHue = src.splitShHue; dst.splitHiHue = src.splitHiHue; dst.splitBal = src.splitBal;
     }
-    if (g & SyncPresence) { dst.clarity = src.clarity; dst.texture = src.texture; dst.smooth = src.smooth; dst.grain = src.grain; dst.vignette = src.vignette; }
-    if (g & SyncCrop) { dst.angle = src.angle; dst.cropL = src.cropL; dst.cropT = src.cropT; dst.cropR = src.cropR; dst.cropB = src.cropB; }
-    if (g & SyncMasks) dst.masks = src.masks;   // spots are per photo and never synced
+    if (g & SyncPresence) {
+        dst.clarity = src.clarity; dst.texture = src.texture; dst.smooth = src.smooth; dst.grain = src.grain; dst.vignette = src.vignette;
+        dst.vigMid = src.vigMid; dst.vigRound = src.vigRound; dst.vigFeather = src.vigFeather; dst.vigHilite = src.vigHilite;
+        dst.grainSize = src.grainSize; dst.grainRough = src.grainRough;
+    }
+    if (g & SyncCrop) {
+        dst.angle = src.angle; dst.cropL = src.cropL; dst.cropT = src.cropT; dst.cropR = src.cropR; dst.cropB = src.cropB;
+        dst.rot90 = src.rot90; dst.flipH = src.flipH; dst.flipV = src.flipV;
+    }
+    if (g & SyncMasks) dst.masks = src.masks;
+    if (g & SyncSpots) dst.spots = src.spots;   // spots are per photo: off unless picked
     return dst;
 }
 

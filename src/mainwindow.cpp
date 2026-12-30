@@ -289,6 +289,7 @@ QWidget *MainWindow::buildLoupe() {
     connect(m_develop, &DevelopPanel::editStarted, this, [this] {
         QVector<Photo> before;
         for (int r : targetRows()) before << m_model->photo(r);
+        if (m_autoSync) for (int r : selectedSourceRows()) { bool have = false; for (const Photo &b : before) have |= b.id == m_model->photo(r).id; if (!have) before << m_model->photo(r); }
         if (!before.isEmpty()) m_undo << before;
     });
     connect(m_develop, &DevelopPanel::adjustChanged, this, [this](const Adjust &a) {
@@ -324,6 +325,7 @@ QWidget *MainWindow::buildLoupe() {
     connect(m_loupe, &ImageView::editBegan, this, [this] {
         QVector<Photo> before;
         for (int r : targetRows()) before << m_model->photo(r);
+        if (m_autoSync) for (int r : selectedSourceRows()) { bool have = false; for (const Photo &b : before) have |= b.id == m_model->photo(r).id; if (!have) before << m_model->photo(r); }
         if (!before.isEmpty()) m_undo << before;
     });
     connect(m_loupe, &ImageView::cropEdited, this, [this](const QRectF &r) {
@@ -463,6 +465,27 @@ void MainWindow::buildToolbar() {
         ->setToolTip(QStringLiteral("Open the current photo with the editing panel (E)"));
     tb->addSeparator();
     groupLabel(QStringLiteral("EXPORT"));
+    {
+        auto *batch = new QToolButton;
+        batch->setText(QStringLiteral("Batch"));
+        batch->setPopupMode(QToolButton::InstantPopup);
+        batch->setToolTip(QStringLiteral("Copy, paste and sync develop settings across photos"));
+        auto *bm = new QMenu(batch);
+        bm->addAction(QStringLiteral("Copy settings…  Ctrl+Shift+C"), this, [this] { copySettings(); })
+            ->setToolTip(QStringLiteral("Copy the current photo's settings; pick which groups"));
+        bm->addAction(QStringLiteral("Paste settings…  Ctrl+Shift+V"), this, [this] { pasteSettings(); })
+            ->setToolTip(QStringLiteral("Paste copied settings onto the selected photos; pick which groups"));
+        bm->addAction(QStringLiteral("Sync settings…  Ctrl+Shift+S"), this, [this] { syncSettings(); })
+            ->setToolTip(QStringLiteral("Apply the current photo's settings to the other selected photos"));
+        m_autoSyncAction = bm->addAction(QStringLiteral("Auto Sync"));
+        m_autoSyncAction->setCheckable(true);
+        m_autoSyncAction->setToolTip(QStringLiteral("While on, every edit to the current photo is also applied to the other selected photos"));
+        connect(m_autoSyncAction, &QAction::toggled, this, [this](bool on) { if (on != m_autoSync) setAutoSync(on); });
+        bm->addAction(QStringLiteral("Previous  Ctrl+Alt+V"), this, [this] { applyPrevious(); })
+            ->setToolTip(QStringLiteral("Apply the settings of the photo you were on before this one"));
+        batch->setMenu(bm);
+        tb->addWidget(batch);
+    }
     tb->addAction(QStringLiteral("Export…"), this, &MainWindow::exportDialog)
         ->setToolTip(QStringLiteral("Save edited copies as JPEG, TIFF or PNG (Ctrl+Shift+E)"));
     QAction *lr = tb->addAction(QStringLiteral("Share edits with Lightroom"), this, &MainWindow::sidecarsBeside);
@@ -1189,7 +1212,13 @@ void MainWindow::edit(const std::function<void(Photo &)> &fn, bool advance, bool
     }
     if (newUndoStep) m_undo << before;
     if (m_undo.size() > 500) m_undo.removeFirst();
-
+    if (m_autoSync && developChanged && rows.size() == 1 && selectedSourceRows().size() > 1) {
+        QVector<Photo> othersBefore;
+        for (int r : selectedSourceRows()) if (r != rows[0]) othersBefore << m_model->photo(r);
+        autoSyncFrom(before[0].develop, before[0].id);
+        if (newUndoStep && !m_undo.isEmpty()) m_undo.last() << othersBefore;
+        else m_undo << (QVector<Photo>(before) << othersBefore);
+    }
     const int cur = sourceRow(prow);
     const bool stillVisible = m_filter->mapFromSource(m_model->index(cur)).isValid();
     if (!stillVisible) setCurrentProxyRow(qMin(prow, visibleCount() - 1));
@@ -1230,16 +1259,13 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
         case Qt::Key_E: if (shift) { exportDialog(); return true; } return false;
         case Qt::Key_C:
             if (!shift || currentProxyRow() < 0) return false;
-            m_clipboard = m_model->photo(sourceRow(currentProxyRow())).develop;
-            statusBar()->showMessage(QStringLiteral("Copied develop settings"), 2000);
+            copySettings();
             return true;
-        case Qt::Key_V: {
+        case Qt::Key_V:
+            if (mods & Qt::AltModifier) { applyPrevious(); return true; }
             if (!shift) return false;
-            const QString s = m_clipboard;
-            edit([s](Photo &p) { p.develop = s; }, false);
-            statusBar()->showMessage(QStringLiteral("Pasted develop settings"), 2000);
+            pasteSettings();
             return true;
-        }
         default: return false;
         }
     }
@@ -1389,6 +1415,15 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
 void MainWindow::onCurrentChanged() {
     const int row = currentProxyRow();
     if (row >= 0 && row < visibleCount()) {
+        const Photo &cur = m_model->photo(sourceRow(row));
+        if (m_lastId >= 0 && m_lastId != cur.id) {   // remember the frame we came from, for Previous
+            const int pr = m_model->rowOfId(m_lastId);
+            if (pr >= 0) { m_prevId = m_lastId; m_prevDevelop = m_model->photo(pr).develop; }
+        }
+        m_lastId = cur.id;
+        m_lastDevelop = cur.develop;
+    }
+    if (row >= 0 && row < visibleCount()) {
         // One-time migration: pre-0.6 masks were relative to the cropped frame; store them relative to the original.
         Photo p = m_model->photo(sourceRow(row));
         Adjust a = Adjust::parse(p.develop);
@@ -1490,6 +1525,141 @@ void MainWindow::browsePresets(int hoverForShot, const QString &shot) {
     dlg.exec();
 }
 
+
+// ---- 0.8 batch editing -------------------------------------------------------
+QVector<int> MainWindow::selectedSourceRows() const {
+    QVector<int> rows;
+    for (const QModelIndex &i : m_grid->selectionModel()->selectedIndexes()) rows << m_filter->mapToSource(i).row();
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+int MainWindow::pickGroups(const QString &title, const QString &okText, int initial) {
+    QDialog dlg(this);
+    dlg.setWindowTitle(title);
+    auto *v = new QVBoxLayout(&dlg);
+    const std::pair<int, const char *> kGroups[] = {
+        {SyncLight, "Light (exposure, contrast, highlights, shadows)"},
+        {SyncCurve, "Tone curve and point curve"},
+        {SyncColour, "Colour, skin and split toning"},
+        {SyncPresence, "Detail and effects (clarity, texture, skin smoothing, vignette, grain)"},
+        {SyncCrop, "Crop, straighten, rotate and flip"},
+        {SyncMasks, "Masks (local adjustments)"},
+        {SyncSpots, "Spot heals"}};
+    QVector<QPair<QCheckBox *, int>> boxes;
+    for (const auto &g : kGroups) {
+        auto *cb = new QCheckBox(QString::fromUtf8(g.second));
+        cb->setChecked(initial & g.first);
+        if (g.first & (SyncCrop | SyncMasks | SyncSpots))
+            cb->setToolTip(QStringLiteral("Off by default: each photo usually keeps its own crop, masks and spot heals."));
+        v->addWidget(cb);
+        boxes.push_back({cb, g.first});
+    }
+    auto *all = new QHBoxLayout;
+    auto *bAll = new QPushButton(QStringLiteral("Check all")), *bNone = new QPushButton(QStringLiteral("Uncheck all"));
+    all->addWidget(bAll); all->addWidget(bNone); all->addStretch();
+    v->addLayout(all);
+    connect(bAll, &QPushButton::clicked, &dlg, [boxes] { for (const auto &b : boxes) b.first->setChecked(true); });
+    connect(bNone, &QPushButton::clicked, &dlg, [boxes] { for (const auto &b : boxes) b.first->setChecked(false); });
+    auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    bb->button(QDialogButtonBox::Ok)->setText(okText);
+    v->addWidget(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return -1;
+    int groups = 0;
+    for (const auto &b : boxes) if (b.first->isChecked()) groups |= b.second;
+    return groups;
+}
+
+void MainWindow::copySettings() {
+    const int row = currentProxyRow();
+    if (row < 0) return;
+    QSettings st;
+    const int initial = st.value("sync/copyGroups", SyncDefault).toInt();
+    const int g = pickGroups(QStringLiteral("Copy settings"), QStringLiteral("Copy"), initial);
+    if (g < 0) return;
+    st.setValue("sync/copyGroups", g);
+    m_clipboard = m_model->photo(sourceRow(row)).develop;
+    m_clipGroups = g;
+    m_clipValid = true;
+    statusBar()->showMessage(QStringLiteral("Copied settings. Paste with Ctrl+Shift+V."), 2500);
+}
+
+void MainWindow::pasteSettings(int groups) {
+    if (!m_clipValid) { statusBar()->showMessage(QStringLiteral("Nothing copied yet (Ctrl+Shift+C)"), 2500); return; }
+    QVector<int> rows = selectedSourceRows();
+    if (rows.isEmpty() && currentProxyRow() >= 0) rows << sourceRow(currentProxyRow());
+    if (rows.isEmpty()) return;
+    if (groups < 0) {
+        groups = pickGroups(QStringLiteral("Paste settings onto %1 photo%2").arg(rows.size()).arg(rows.size() == 1 ? "" : "s"),
+                            QStringLiteral("Paste"), m_clipGroups);
+        if (groups < 0) return;
+    }
+    const Adjust src = Adjust::parse(m_clipboard);
+    QVector<Photo> before;
+    for (int r : rows) {
+        Photo ph = m_model->photo(r);
+        before << ph;
+        ph.develop = syncAdjust(Adjust::parse(ph.develop), src, groups).serialize();
+        commit(r, ph);
+    }
+    m_undo << before;
+    refreshViews();
+    if (currentProxyRow() >= 0) m_develop->setAdjust(Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop));
+    statusBar()->showMessage(QStringLiteral("Pasted settings onto %1 photo%2").arg(rows.size()).arg(rows.size() == 1 ? "" : "s"), 2500);
+}
+
+void MainWindow::applyPrevious() {
+    const int row = currentProxyRow();
+    if (row < 0) return;
+    if (m_prevId < 0) { statusBar()->showMessage(QStringLiteral("No previous photo yet"), 2500); return; }
+    const Adjust src = Adjust::parse(m_prevDevelop);
+    const int groups = QSettings().value("sync/groups", SyncDefault).toInt();
+    QVector<int> rows = selectedSourceRows();
+    const int cur = sourceRow(row);
+    if (!rows.contains(cur)) rows << cur;
+    QVector<Photo> before;
+    for (int r : rows) {
+        Photo ph = m_model->photo(r);
+        before << ph;
+        ph.develop = syncAdjust(Adjust::parse(ph.develop), src, groups).serialize();
+        commit(r, ph);
+    }
+    m_undo << before;
+    refreshViews();
+    m_develop->setAdjust(Adjust::parse(m_model->photo(cur).develop));
+    statusBar()->showMessage(QStringLiteral("Applied the previous photo's settings"), 2500);
+}
+
+void MainWindow::setAutoSync(bool on) {
+    m_autoSync = on;
+    if (m_autoSyncAction && m_autoSyncAction->isChecked() != on) m_autoSyncAction->setChecked(on);
+    statusBar()->showMessage(on ? QStringLiteral("Auto Sync on: edits apply to all selected photos") : QStringLiteral("Auto Sync off"), 2500);
+}
+
+// After the current photo changed from beforeDevelop, carry the same change to the other selected photos.
+void MainWindow::autoSyncFrom(const QString &beforeDevelop, qint64 editedId) {
+    if (!m_autoSync) return;
+    const int er = m_model->rowOfId(editedId);
+    if (er < 0) return;
+    const QString now = m_model->photo(er).develop;
+    if (now == beforeDevelop) return;
+    const Adjust a0 = Adjust::parse(beforeDevelop), a1 = Adjust::parse(now);
+    int changed = 0;
+    auto differs = [](const Adjust &x, const Adjust &y, int g) { return syncAdjust(x, y, g).serialize() != x.serialize(); };
+    for (int g : {SyncLight, SyncCurve, SyncColour, SyncPresence, SyncCrop, SyncMasks, SyncSpots})
+        if (differs(a0, a1, g)) changed |= g;
+    const int groups = changed & m_syncGroups;
+    if (!groups) return;
+    for (int r : selectedSourceRows()) {
+        if (r == er) continue;
+        Photo ph = m_model->photo(r);
+        ph.develop = syncAdjust(Adjust::parse(ph.develop), a1, groups).serialize();
+        commit(r, ph);
+    }
+}
+
 void MainWindow::syncSettings(int groups) {
     // Sync works from the grid or the filmstrip selection, in any view.
     const int row = currentProxyRow();
@@ -1503,10 +1673,10 @@ void MainWindow::syncSettings(int groups) {
         auto *v = new QVBoxLayout(&dlg);
         const std::pair<int, const char *> kGroups[] = {{SyncLight, "Light (exposure, contrast, highlights, shadows)"},
             {SyncCurve, "Tone curve and point curve"}, {SyncColour, "Colour and skin"}, {SyncPresence, "Clarity, texture, skin smoothing"},
-            {SyncCrop, "Crop and straighten"}, {SyncMasks, "Local adjustments"}};
+            {SyncCrop, "Crop, straighten, rotate and flip"}, {SyncMasks, "Masks (local adjustments)"}, {SyncSpots, "Spot heals"}};
         QVector<QPair<QCheckBox *, int>> boxes;
         QSettings st;
-        const int last = st.value("sync/groups", SyncAll & ~SyncCrop & ~SyncMasks).toInt();
+        const int last = st.value("sync/groups", SyncDefault).toInt();
         for (const auto &g : kGroups) {
             auto *cb = new QCheckBox(QString::fromUtf8(g.second));
             cb->setChecked(last & g.first);
@@ -1994,6 +2164,28 @@ bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
         return false;
     }
     if (verb == "sync") { syncSettings(arg.toInt()); return true; }
+    if (verb == "copy") {   // copy:<groups>  (no dialog)
+        if (currentProxyRow() < 0) return false;
+        m_clipboard = m_model->photo(sourceRow(currentProxyRow())).develop; m_clipGroups = arg.toInt(); m_clipValid = true; return true;
+    }
+    if (verb == "paste") { pasteSettings(arg.isEmpty() ? m_clipGroups : arg.toInt()); return true; }
+    if (verb == "prev") { applyPrevious(); return true; }
+    if (verb == "autosync") { if (!arg.isEmpty() && arg != "toggle") m_syncGroups = arg.toInt(); setAutoSync(arg == "toggle" ? !m_autoSync : true); return true; }
+    if (verb == "select") {   // select:a,b,c  proxy rows; current stays the first
+        const QStringList f = arg.split(',', Qt::SkipEmptyParts);
+        if (f.isEmpty()) return false;
+        auto *sm = m_grid->selectionModel();
+        sm->select(m_filter->index(f[0].toInt(), 0), QItemSelectionModel::ClearAndSelect);
+        sm->setCurrentIndex(m_filter->index(f[0].toInt(), 0), QItemSelectionModel::NoUpdate);
+        for (int i = 1; i < f.size(); ++i) sm->select(m_filter->index(f[i].toInt(), 0), QItemSelectionModel::Select);
+        return true;
+    }
+    if (verb == "develop") {   // develop:<proxy row>  prints the develop string
+        const int pr = arg.toInt();
+        if (pr < 0 || pr >= visibleCount()) return false;
+        std::printf("develop[%d]=%s\n", pr, m_model->photo(sourceRow(pr)).develop.toUtf8().constData()); std::fflush(stdout);
+        return true;
+    }
     if (verb == "presetshot") { browsePresets(arg.section(',', 0, 0).toInt(), arg.section(',', 1)); return true; }
     if (verb == "mask") { m_develop->selectMask(arg.toInt()); return true; }
     if (verb == "drag") {   // drag:x0,y0,x1,y1,steps  real mouse events on the loupe (0..1 of the widget)

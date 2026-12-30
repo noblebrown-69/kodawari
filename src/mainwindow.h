@@ -72,6 +72,14 @@ private:
     void applyPresetAmount(int pct);
     void browsePresets(int hoverForShot = -1, const QString &shot = {});
     void syncSettings(int groups = -1);   // -1: ask
+    // 0.8 batch editing. pickGroups shows the checkbox picker; -1 = cancelled.
+    int pickGroups(const QString &title, const QString &okText, int initial);
+    void copySettings();                  // Ctrl+Shift+C: picker, then remember the chosen groups
+    void pasteSettings(int groups = -1);  // Ctrl+Shift+V: picker (or given groups), onto the selection
+    void applyPrevious();                 // settings of the frame edited or viewed before this one
+    void setAutoSync(bool on);
+    QVector<int> selectedSourceRows() const;
+    void autoSyncFrom(const QString &beforeDevelop, qint64 editedId);
     QImage currentBase() const;
     void showIn(ImageView *view, int proxyRow);
     QImage developed(const Photo &p, const QImage &img) const;
@@ -181,6 +189,16 @@ private:
     bool m_info = true;               // "I" info overlay
     QVector<int> m_surveyRows;        // source rows shown in survey
     QString m_clipboard;              // copied develop settings
+    int m_clipGroups = 0;             // groups chosen when copying
+    bool m_clipValid = false;
+    bool m_autoSync = false;
+    int m_syncGroups = 15;            // Auto Sync groups (default: all but crop, masks, spots)
+    QString m_prevDevelop;            // develop string of the previously viewed frame
+    QString m_prevBefore;             // ... and what it had before its last edit
+    qint64 m_prevId = -1, m_lastId = -1;
+    QString m_lastDevelop;
+    class QProgressBar *m_exportBar = nullptr;
+    class QAction *m_autoSyncAction = nullptr;
     QVector<QVector<Photo>> m_undo;   // each step: photos before the edit
     // Loupe preview cache (embedded JPEG at native size), most recent last.
     QHash<qint64, imageio::Preview> m_previews;
