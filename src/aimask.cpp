@@ -37,7 +37,7 @@ const Model kFace{"face_detection_yunet_2023mar.onnx", "https://github.com/openc
 const Model kEye{"open_closed_eye.onnx", "https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/open-closed-eye-0001/open_closed_eye.onnx",
                  "4daa100034482525a26c9afb9297c16580a531189e66e3d2b2ac7d32becfd593"};
 const Model &modelFor(int kind) { return kind == 5 ? kSamEnc : kind == 2 || kind == 3 ? kPerson : kSubject; }
-bool present(const Model &m) { return QFileInfo::exists(modelDir() + '/' + QString::fromLatin1(m.file)); }
+bool present(const Model &m) { return QFileInfo::exists(findModel(QString::fromLatin1(m.file))); }
 constexpr int kSide = 320;
 
 std::mutex g_mu;
@@ -102,7 +102,7 @@ Ort::Env &env() { static Ort::Env e(ORT_LOGGING_LEVEL_WARNING, "kodawari"); retu
 std::map<QString, std::unique_ptr<Ort::Session>> g_sessions;
 
 Ort::Session *sessionFor(const Model &m) {
-    const QString path = modelDir() + '/' + QString::fromLatin1(m.file);
+    const QString path = findModel(QString::fromLatin1(m.file));
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_sessions.find(path);
     if (it == g_sessions.end()) {
@@ -322,6 +322,38 @@ bool available() {
 }
 
 QString modelDir() { return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/kodawari/models"); }
+
+QString sharedModelDir() {
+    const QString envDir = qEnvironmentVariable("KODAWARI_MODELS_DIR");
+    if (!envDir.isEmpty()) return envDir;
+    const QString appImage = qEnvironmentVariable("APPIMAGE");
+    if (!appImage.isEmpty()) return QFileInfo(appImage).absolutePath() + QStringLiteral("/models");
+    const QString binDir = QCoreApplication::applicationDirPath();
+    if (!binDir.isEmpty()) {
+        if (QFileInfo::exists(binDir + QStringLiteral("/models"))) return binDir + QStringLiteral("/models");
+        if (QFileInfo::exists(binDir + QStringLiteral("/../dist/models"))) return QDir::cleanPath(binDir + QStringLiteral("/../dist/models"));
+        return binDir + QStringLiteral("/models");
+    }
+    return modelDir();
+}
+
+QString findModel(const QString &file) {
+    const QString envDir = qEnvironmentVariable("KODAWARI_MODELS_DIR");
+    if (!envDir.isEmpty() && QFileInfo::exists(envDir + '/' + file)) return envDir + '/' + file;
+    const QString appImage = qEnvironmentVariable("APPIMAGE");
+    if (!appImage.isEmpty()) {
+        const QString p = QFileInfo(appImage).absolutePath() + QStringLiteral("/models/") + file;
+        if (QFileInfo::exists(p)) return p;
+    }
+    const QString binDir = QCoreApplication::applicationDirPath();
+    if (!binDir.isEmpty()) {
+        const QString p1 = binDir + QStringLiteral("/models/") + file;
+        if (QFileInfo::exists(p1)) return p1;
+        const QString p2 = QDir::cleanPath(binDir + QStringLiteral("/../dist/models/") + file);
+        if (QFileInfo::exists(p2)) return p2;
+    }
+    return modelDir() + '/' + file;
+}
 bool modelPresent(int kind) { return present(modelFor(kind)) && (kind != 5 || present(kSamDec)); }
 
 std::vector<FaceInfo> detectFaces(const QImage &src) {
@@ -530,8 +562,7 @@ std::vector<float> clipRemovalMask(const std::vector<float> &mask, const std::ve
 }
 
 QString lamaModelPath() {
-    const QString a = modelDir() + QStringLiteral("/lama_fp32.onnx");
-    return a;
+    return findModel(QStringLiteral("lama_fp32.onnx"));
 }
 bool lamaPresent() { return QFileInfo::exists(lamaModelPath()); }
 
@@ -551,7 +582,7 @@ QImage lamaRemove(const QImage &src, std::vector<float> mask, bool overrideSubje
             if (mask[size_t(y) * w + x] > 0.5f) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
     if (x1 < 0) return src;
 #ifdef KODAWARI_HAVE_ORT
-    if (!lamaPresent()) return fail(QStringLiteral("LaMa model not installed"));
+    if (!lamaPresent()) return fail(QStringLiteral("LaMa model (lama_fp32.onnx) missing: place it in %1 or %2").arg(sharedModelDir(), modelDir()));
     // Context crop: the masked box plus as much surrounding background as fits, square.
     const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
     int side = int(std::max(bw, bh) * 1.8);

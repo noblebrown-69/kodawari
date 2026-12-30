@@ -146,7 +146,7 @@ fees and beta-testing options are *(unverified)*. It's not worth it over Play in
   (https://developer.android.com/blog/posts/android-developer-verification-building-a-safer-ecosystem-together).
 
 ## Emulation on Aegis
-- **Checked 2026-10-26:** `/dev/kvm` exists and `user` is in the `kvm` group; the CPU has virtualisation
+- **Checked 2026-10-26:** `/dev/kvm` exists and the user is in the `kvm` group; the CPU has virtualisation
   (24 threads with vmx/svm); 30 GB RAM; 382 GB disk free. Not installed yet: `emulator` (37.2.12) and any system image.
 - **Images available** (`sdkmanager --list`): Android 36/36.1 Google APIs and Play images, including **16 KB page-size**
   `ps16k` variants, and `android-37.2;google_apis_playstore_ps16k;x86_64` (Android 17). The Android 17 16 KB x86_64 image

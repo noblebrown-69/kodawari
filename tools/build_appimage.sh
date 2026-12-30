@@ -10,10 +10,10 @@ cd "$CACHE"
 [[ -x linuxdeploy-plugin-qt-x86_64.AppImage ]] || curl -fsSLO https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
 chmod +x linuxdeploy*.AppImage
 cmake -S "$ROOT" -B "$ROOT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr >/dev/null
-cmake --build "$ROOT/build"
+cmake --build "$ROOT/build" -j4
 rm -rf "$CACHE/AppDir"
 DESTDIR="$CACHE/AppDir" cmake --install "$ROOT/build" >/dev/null
-export EXTRA_PLATFORM_PLUGINS="libqoffscreen.so;libqwayland-generic.so" APPIMAGE_EXTRACT_AND_RUN=1 QMAKE=/usr/bin/qmake6 OUTPUT="$ROOT/dist/.Kodawari-x86_64.AppImage.new"
+export EXTRA_QT_PLUGINS="tls" EXTRA_PLATFORM_PLUGINS="libqoffscreen.so;libqwayland-generic.so" APPIMAGE_EXTRACT_AND_RUN=1 QMAKE=/usr/bin/qmake6 OUTPUT="$ROOT/dist/.Kodawari-x86_64.AppImage.new"
 ./linuxdeploy-x86_64.AppImage --appdir "$CACHE/AppDir" \
   -d "$ROOT/packaging/kodawari.desktop" -i "$ROOT/assets/kodawari.png" \
   --plugin qt --output appimage

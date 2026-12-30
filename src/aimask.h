@@ -11,6 +11,8 @@
 namespace aimask {
 bool available();                       // built with ONNX Runtime
 QString modelDir();                     // <cache>/kodawari/models
+QString sharedModelDir();               // models/ next to the AppImage or binary
+QString findModel(const QString &file); // shared models/ first, then user cache
 bool modelPresent(int kind);
 int modelSizeMB(int kind);              // download size of the model a kind needs
 void downloadModel(int kind);           // starts the one-time download (no-op if present or running)

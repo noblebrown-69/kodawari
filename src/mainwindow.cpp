@@ -357,7 +357,9 @@ QWidget *MainWindow::buildLoupe() {
         const Adjust a = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
         if (i < a.masks.size() && a.masks[i].type == 4) {
             if (!aimask::available()) statusBar()->showMessage(QStringLiteral("AI masks need ONNX Runtime (this build has none)"), 5000);
-            else if (!aimask::modelPresent(a.masks[i].ai)) statusBar()->showMessage(QStringLiteral("Downloading the AI model (first use)…"), 8000);
+            else if (!aimask::modelPresent(a.masks[i].ai)) statusBar()->showMessage(QStringLiteral("AI model missing from %1; downloading to cache…").arg(aimask::sharedModelDir()), 8000);
+        } else if (i < a.masks.size() && a.masks[i].type == 3 && a.masks[i].ai == 6) {
+            if (!aimask::lamaPresent()) statusBar()->showMessage(QStringLiteral("LaMa model (lama_fp32.onnx) missing: put it in %1").arg(aimask::sharedModelDir()), 8000);
         }
     });
     connect(m_loupe, &ImageView::editBegan, this, [this] {
