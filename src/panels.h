@@ -136,6 +136,11 @@ Q_SIGNALS:
     void cropAction(int action);          // 0 rotate left, 1 rotate right, 2 flip horizontal, 3 flip vertical, 4 swap orientation
     void straightenDragged(bool active);  // straighten slider held: show the grid
     void savePresetRequested();
+    void pickToolRequested(int mode);     // 0 off, 2 targeted-adjust drag
+public:
+    void addGradient(int type);           // 1 radial, 2 linear (M / Shift+M)
+    void setPickTool(int mode);
+    void targetedAdjust(int band, double delta);   // targeted-adjust drag: moves luminance of the band
 private:
     struct Row { QSlider *slider; QLabel *value; double scale; };
     void refreshMasks();
@@ -167,6 +172,12 @@ public:
     void cycleAspectOrientation();   // swaps the chosen aspect between portrait and landscape
     bool aspectPortrait() const { return m_portrait; }
 private:
+    void refreshColour();
+    QComboBox *m_hslBand = nullptr, *m_cgRange = nullptr, *m_maskBand = nullptr;
+    QSlider *m_hsl[3] = {}, *m_cg[5] = {}, *m_maskHsl[3] = {};
+    class QCheckBox *m_bw = nullptr;
+    QPushButton *m_tat = nullptr;
+    QPushButton *m_wbPick = nullptr;
     QVector<Preset> m_presetList;
     bool m_quiet = false;
     HistogramWidget *m_hist = nullptr;

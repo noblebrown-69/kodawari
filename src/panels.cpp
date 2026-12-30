@@ -187,8 +187,8 @@ void CurveEditor::mouseDoubleClickEvent(QMouseEvent *e) {
 
 namespace {
 // Presets keep the photo's own crop/straighten.
-Adjust withPreset(const Adjust &current, const Adjust &preset) {
-    return syncAdjust(current, preset, SyncAll & ~SyncCrop);
+Adjust withPreset(const Adjust &current, const Preset &preset) {
+    return syncAdjust(current, preset.adjust, preset.groups & ~SyncCrop);
 }
 }
 
@@ -226,7 +226,7 @@ PresetBrowser::PresetBrowser(const QImage &base, const Adjust &current, QWidget 
     };
     auto addPreset = [this, &thumbSrc](const Preset &p) {
         auto *it = new QListWidgetItem(p.name);
-        if (!thumbSrc.isNull()) it->setIcon(QPixmap::fromImage(applyAdjust(thumbSrc, withPreset(m_current, p.adjust))));
+        if (!thumbSrc.isNull()) it->setIcon(QPixmap::fromImage(applyAdjust(thumbSrc, withPreset(m_current, p))));
         m_listWidget->addItem(it);
         m_list.push_back(p);
     };
@@ -254,7 +254,7 @@ void PresetBrowser::hoverIndex(int i) {
     const bool valid = i >= 0 && i < m_list.size() && !m_list[i].name.isEmpty();
     m_name->setText(valid ? m_list[i].name : QStringLiteral("Current settings (hover a preset to preview)"));
     if (m_base.isNull()) { m_preview->setText(QStringLiteral("No preview")); return; }
-    const QImage img = applyAdjust(m_base, valid ? withPreset(m_current, m_list[i].adjust) : m_current);
+    const QImage img = applyAdjust(m_base, valid ? withPreset(m_current, m_list[i]) : m_current);
     m_preview->setPixmap(QPixmap::fromImage(img).scaled(m_preview->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
 
@@ -266,6 +266,7 @@ struct SliderDef { const char *section; const char *label; double &(*ref)(Adjust
 const SliderDef kSliders[] = {
     {"LIGHT", "Exposure", KREF(exposure), 100, -500, 500}, {nullptr, "Contrast", KREF(contrast), 1, -100, 100},
     {nullptr, "Highlights", KREF(highlights), 1, -100, 100}, {nullptr, "Shadows", KREF(shadows), 1, -100, 100},
+    {nullptr, "Whites level", KREF(whites), 1, -100, 100}, {nullptr, "Blacks level", KREF(blacks), 1, -100, 100},
     {"TONE CURVE", "Blacks", KREF(curve[0]), 1, -50, 50}, {nullptr, "Darks", KREF(curve[1]), 1, -50, 50},
     {nullptr, "Mids", KREF(curve[2]), 1, -50, 50}, {nullptr, "Lights", KREF(curve[3]), 1, -50, 50},
     {nullptr, "Whites", KREF(curve[4]), 1, -50, 50},
@@ -273,6 +274,7 @@ const SliderDef kSliders[] = {
     {nullptr, "Vibrance", KREF(vibrance), 1, -100, 100}, {nullptr, "Saturation", KREF(saturation), 1, -100, 100},
     {nullptr, "Skin saturation", KREF(skinSat), 1, -100, 100}, {nullptr, "Skin brightness", KREF(skinLum), 1, -100, 100},
     {"PRESENCE", "Clarity", KREF(clarity), 1, -100, 100}, {nullptr, "Texture", KREF(texture), 1, -100, 100},
+    {nullptr, "Dehaze", KREF(dehaze), 1, -100, 100},
     {nullptr, "Skin smoothing", KREF(smooth), 1, 0, 100},
     {"EFFECTS · VIGNETTE", "Vignette", KREF(vignette), 1, -100, 100},
     {nullptr, "Midpoint", KREF(vigMid), 1, 0, 100}, {nullptr, "Roundness", KREF(vigRound), 1, -100, 100},
@@ -304,6 +306,9 @@ QString plainTip(const QString &label) {
         {"Texture", "Fine detail such as skin pores and fabric: crisper (+) or smoother (-)."},
         {"Skin smoothing", "Evens out skin while keeping pores; applies to skin tones only."},
         {"Straighten °", "Rotate to level the horizon."},
+        {"Whites level", "The very brightest tones: lift or pull back the white point."},
+        {"Blacks level", "The very darkest tones: deepen or lift the black point."},
+        {"Dehaze", "Cuts haze and glare (+) or adds a soft haze (-)."},
         {"Vignette", "Darkens (+) or lightens (-) the edges of the cropped photo."},
         {"Midpoint", "How far from the centre the vignette starts."},
         {"Roundness", "Round (+) or more rectangular (-) vignette shape."},
@@ -375,6 +380,10 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
                 *atone = mkBtn(QStringLiteral("Auto tone"), QStringLiteral("Starting exposure, highlights, shadows and contrast"));
     tools->addWidget(m_cropBtn, 0, 0);
     tools->addWidget(m_aspectBox, 0, 1);
+    m_wbPick = mkBtn(QStringLiteral("WB picker"), QStringLiteral("White-balance eyedropper: click a neutral spot (grey card or white) on the photo"));
+    m_wbPick->setCheckable(true);
+    tools->addWidget(m_wbPick, 1, 1);
+    connect(m_wbPick, &QPushButton::toggled, this, [this](bool on) { Q_EMIT pickToolRequested(on ? 1 : 0); });
     tools->addWidget(awb, 1, 0);
     tools->addWidget(atone, 1, 1);
     v->addLayout(tools);
@@ -529,6 +538,105 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     connect(m_curve, &CurveEditor::editStarted, this, [this] { Q_EMIT editStarted(); });
     connect(m_curve, &CurveEditor::changed, this, [this] { m_extra.points = m_curve->points(); emitChange(); });
 
+    auto mkSliderRow = [&](const QString &label, int lo, int hi) {
+        auto *name = new QLabel(label);
+        auto *val = new QLabel(QStringLiteral("0"));
+        val->setAlignment(Qt::AlignRight);
+        auto *sl = new QSlider(Qt::Horizontal);
+        sl->setFocusPolicy(Qt::NoFocus);
+        sl->setRange(lo, hi);
+        grid->addWidget(name, r, 0);
+        grid->addWidget(val, r, 1);
+        grid->addWidget(sl, r + 1, 0, 1, 2);
+        r += 2;
+        connect(sl, &QSlider::sliderPressed, this, [this] { Q_EMIT editStarted(); });
+        connect(sl, &QSlider::valueChanged, this, [val](int v) { val->setText(QString::number(v)); });
+        return sl;
+    };
+    auto markSection = [&] {
+        if (QWidget *w = grid->itemAt(grid->count() - 1)->widget()) w->setProperty("developSection", true);
+    };
+    {   // COLOUR MIXER: 8 bands x hue/saturation/luminance, plus the B&W mixer
+        section("COLOUR MIXER (HSL)");
+        markSection();
+        auto *top = new QHBoxLayout;
+        m_hslBand = new QComboBox;
+        m_hslBand->setFocusPolicy(Qt::NoFocus);
+        for (const char *b : {"Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"}) m_hslBand->addItem(QString::fromUtf8(b));
+        m_hslBand->setCurrentIndex(1);
+        m_bw = new QCheckBox(QStringLiteral("Black && white"));
+        m_bw->setFocusPolicy(Qt::NoFocus);
+        m_bw->setToolTip(QStringLiteral("Convert to black and white; the mixer then sets how bright each colour becomes"));
+        m_tat = new QPushButton(QStringLiteral("Targeted"));
+        m_tat->setCheckable(true);
+        m_tat->setFocusPolicy(Qt::NoFocus);
+        m_tat->setToolTip(QStringLiteral("Targeted adjustment: drag up or down on the photo to change the colour under the pointer"));
+        top->addWidget(m_hslBand, 1); top->addWidget(m_bw); top->addWidget(m_tat);
+        grid->addLayout(top, r++, 0, 1, 2);
+        m_hsl[0] = mkSliderRow(QStringLiteral("Hue"), -100, 100);
+        m_hsl[1] = mkSliderRow(QStringLiteral("Saturation"), -100, 100);
+        m_hsl[2] = mkSliderRow(QStringLiteral("Luminance"), -100, 100);
+        connect(m_hslBand, &QComboBox::currentIndexChanged, this, [this] { refreshColour(); });
+        for (int k = 0; k < 3; ++k)
+            connect(m_hsl[k], &QSlider::valueChanged, this, [this, k](int v) {
+                if (m_quiet) return;
+                if (!m_hsl[k]->isSliderDown()) Q_EMIT editStarted();
+                const int b = m_hslBand->currentIndex();
+                if (m_bw->isChecked()) { if (k == 2) m_extra.bwMix[b] = v; }
+                else (k == 0 ? m_extra.hslHue : k == 1 ? m_extra.hslSat : m_extra.hslLum)[b] = v;
+                emitChange();
+            });
+        connect(m_bw, &QCheckBox::toggled, this, [this](bool on) {
+            if (m_quiet) return;
+            Q_EMIT editStarted();
+            m_extra.bw = on;
+            refreshColour();
+            emitChange();
+        });
+        connect(m_tat, &QPushButton::toggled, this, [this](bool on) { Q_EMIT pickToolRequested(on ? 2 : 0); });
+    }
+    {   // COLOUR GRADING: shadows, midtones, highlights
+        section("COLOUR GRADING");
+        markSection();
+        m_cgRange = new QComboBox;
+        m_cgRange->setFocusPolicy(Qt::NoFocus);
+        for (const char *b : {"Shadows", "Midtones", "Highlights"}) m_cgRange->addItem(QString::fromUtf8(b));
+        grid->addWidget(m_cgRange, r++, 0, 1, 2);
+        m_cg[0] = mkSliderRow(QStringLiteral("Grading hue"), 0, 360);
+        m_cg[1] = mkSliderRow(QStringLiteral("Grading saturation"), 0, 100);
+        m_cg[2] = mkSliderRow(QStringLiteral("Grading luminance"), -100, 100);
+        m_cg[3] = mkSliderRow(QStringLiteral("Blending"), 0, 100);
+        m_cg[4] = mkSliderRow(QStringLiteral("Grading balance"), -100, 100);
+        m_cg[3]->setValue(50);
+        connect(m_cgRange, &QComboBox::currentIndexChanged, this, [this] { refreshColour(); });
+        for (int k = 0; k < 5; ++k)
+            connect(m_cg[k], &QSlider::valueChanged, this, [this, k](int v) {
+                if (m_quiet) return;
+                if (!m_cg[k]->isSliderDown()) Q_EMIT editStarted();
+                const int g = m_cgRange->currentIndex();
+                if (k == 0) m_extra.cgHue[g] = v; else if (k == 1) m_extra.cgSat[g] = v; else if (k == 2) m_extra.cgLum[g] = v;
+                else if (k == 3) m_extra.cgBlend = v; else m_extra.cgBalance = v;
+                emitChange();
+            });
+    }
+    {   // MASK COLOUR MIXER for the selected mask
+        section("MASK COLOUR MIXER");
+        m_maskBand = new QComboBox;
+        m_maskBand->setFocusPolicy(Qt::NoFocus);
+        for (const char *b : {"Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"}) m_maskBand->addItem(QString::fromUtf8(b));
+        m_maskBand->setCurrentIndex(1);
+        grid->addWidget(m_maskBand, r++, 0, 1, 2);
+        for (int k = 0; k < 3; ++k) m_maskHsl[k] = mkSliderRow(QString::fromUtf8(k == 0 ? "Mask hue" : k == 1 ? "Mask saturation" : "Mask luminance"), -100, 100);
+        connect(m_maskBand, &QComboBox::currentIndexChanged, this, [this] { refreshMasks(); });
+        for (int k = 0; k < 3; ++k)
+            connect(m_maskHsl[k], &QSlider::valueChanged, this, [this, k](int v) {
+                if (m_quiet || m_maskIndex < 0 || m_maskIndex >= m_extra.masks.size()) return;
+                if (!m_maskHsl[k]->isSliderDown()) Q_EMIT editStarted();
+                Adjust::Mask &m = m_extra.masks[m_maskIndex];
+                (k == 0 ? m.hslHue : k == 1 ? m.hslSat : m.hslLum)[m_maskBand->currentIndex()] = v;
+                emitChange();
+            });
+    }
     section("LOCAL (drag the handles on the photo)");
     m_maskBox = new QComboBox;
     m_maskBox->setFocusPolicy(Qt::NoFocus);
@@ -580,7 +688,11 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         {"Mask warmth", &Adjust::Mask::warmth, 1, -100, 100}, {"Mask saturation", &Adjust::Mask::saturation, 1, -100, 100},
         {"Mask skin smoothing", &Adjust::Mask::smooth, 1, 0, 100}, {"Mask sharpen", &Adjust::Mask::sharpen, 1, 0, 100},
         {"Mask blur", &Adjust::Mask::blur, 1, 0, 100},
-        {"Density (brush/AI)", &Adjust::Mask::density, 1, 0, 100}, {"Feather (edge softness)", &Adjust::Mask::feather, 1, 0, 100}};
+        {"Density (brush/AI)", &Adjust::Mask::density, 1, 0, 100}, {"Feather (edge softness)", &Adjust::Mask::feather, 1, 0, 100},
+        {"Mask contrast", &Adjust::Mask::contrast, 1, -100, 100}, {"Mask highlights", &Adjust::Mask::highlights, 1, -100, 100},
+        {"Mask whites", &Adjust::Mask::whites, 1, -100, 100}, {"Mask blacks", &Adjust::Mask::blacks, 1, -100, 100},
+        {"Mask tint", &Adjust::Mask::tint, 1, -100, 100}, {"Mask vibrance", &Adjust::Mask::vibrance, 1, -100, 100},
+        {"Mask texture", &Adjust::Mask::texture, 1, -100, 100}, {"Mask dehaze", &Adjust::Mask::dehaze, 1, -100, 100}};
     for (const MaskDef &d : kMaskDefs) {
         auto *name = new QLabel(QString::fromUtf8(d.label));
         auto *val = new QLabel(QStringLiteral("0"));
@@ -796,6 +908,67 @@ void HistogramWidget::paintEvent(QPaintEvent *) {
 bool DevelopPanel::cropTool() const { return m_cropBtn->isChecked(); }
 void DevelopPanel::setCropTool(bool on) { m_cropBtn->setChecked(on); }
 
+
+namespace {
+void copyColour(Adjust &d, const Adjust &s) {
+    for (int i = 0; i < 8; ++i) { d.hslHue[i] = s.hslHue[i]; d.hslSat[i] = s.hslSat[i]; d.hslLum[i] = s.hslLum[i]; d.bwMix[i] = s.bwMix[i]; }
+    d.bw = s.bw;
+    for (int i = 0; i < 3; ++i) { d.cgHue[i] = s.cgHue[i]; d.cgSat[i] = s.cgSat[i]; d.cgLum[i] = s.cgLum[i]; }
+    d.cgBlend = s.cgBlend; d.cgBalance = s.cgBalance;
+}
+}
+
+void DevelopPanel::refreshColour() {
+    if (!m_hslBand) return;
+    const bool was = m_quiet;
+    m_quiet = true;
+    const int b = m_hslBand->currentIndex();
+    m_bw->setChecked(m_extra.bw);
+    if (m_extra.bw) {
+        m_hsl[0]->setEnabled(false); m_hsl[1]->setEnabled(false);
+        m_hsl[0]->setValue(0); m_hsl[1]->setValue(0);
+        m_hsl[2]->setValue(int(std::lround(m_extra.bwMix[b])));
+    } else {
+        m_hsl[0]->setEnabled(true); m_hsl[1]->setEnabled(true);
+        m_hsl[0]->setValue(int(std::lround(m_extra.hslHue[b])));
+        m_hsl[1]->setValue(int(std::lround(m_extra.hslSat[b])));
+        m_hsl[2]->setValue(int(std::lround(m_extra.hslLum[b])));
+    }
+    const int g = m_cgRange->currentIndex();
+    m_cg[0]->setValue(int(std::lround(m_extra.cgHue[g])));
+    m_cg[1]->setValue(int(std::lround(m_extra.cgSat[g])));
+    m_cg[2]->setValue(int(std::lround(m_extra.cgLum[g])));
+    m_cg[3]->setValue(int(std::lround(m_extra.cgBlend)));
+    m_cg[4]->setValue(int(std::lround(m_extra.cgBalance)));
+    m_quiet = was;
+}
+
+void DevelopPanel::addGradient(int type) {
+    if (m_extra.masks.size() >= 16) return;
+    Q_EMIT editStarted();
+    Adjust::Mask m;
+    m.type = type;
+    if (type == 2) { m.a = .5; m.b = 0; m.c = .5; m.d = .45; }
+    m.exposure = type == 2 ? -0.5 : 0.3;
+    m_extra.masks << m;
+    selectMask(int(m_extra.masks.size()) - 1);
+    emitChange();
+}
+
+void DevelopPanel::setPickTool(int mode) {
+    if (m_tat) { const QSignalBlocker b(m_tat); m_tat->setChecked(mode == 2); }
+    if (m_wbPick) { const QSignalBlocker b(m_wbPick); m_wbPick->setChecked(mode == 1); }
+}
+
+void DevelopPanel::targetedAdjust(int band, double delta) {
+    if (band < 0 || band > 7) return;
+    if (m_extra.bw) m_extra.bwMix[band] = std::clamp(m_extra.bwMix[band] + delta, -100.0, 100.0);
+    else m_extra.hslLum[band] = std::clamp(m_extra.hslLum[band] + delta, -100.0, 100.0);
+    { const QSignalBlocker b(m_hslBand); m_hslBand->setCurrentIndex(band); }
+    refreshColour();
+    emitChange();
+}
+
 void DevelopPanel::emitChange() { if (!m_quiet) Q_EMIT adjustChanged(adjust()); }
 
 void DevelopPanel::selectMask(int i) {
@@ -821,7 +994,8 @@ void DevelopPanel::refreshMasks() {
     m_maskBox->setCurrentIndex(m_maskIndex + 1);
     const bool on = m_maskIndex >= 0;
     const Adjust::Mask m = on ? m_extra.masks[m_maskIndex] : Adjust::Mask{};
-    const double vals[] = {m.exposure, m.shadows, m.clarity, m.warmth, m.saturation, m.density, m.feather};
+    const double vals[] = {m.exposure, m.shadows, m.clarity, m.warmth, m.saturation, m.density, m.feather,
+                           m.contrast, m.highlights, m.whites, m.blacks, m.tint, m.vibrance, m.texture, m.dehaze};
     for (int k = 0; k < m_maskRows.size(); ++k) {
         m_maskRows[k].slider->setEnabled(on);
         m_maskRows[k].slider->setValue(int(std::lround(vals[k] * m_maskRows[k].scale)));
@@ -833,6 +1007,11 @@ void DevelopPanel::refreshMasks() {
         m_maskRows[6].slider->setEnabled(on && m.type == 1);
     }
     if (on && m.type == 3) m_autoMask->setChecked(m.autoMask);
+    if (m_maskBand) {
+        const int b = m_maskBand->currentIndex();
+        const double mv[] = {m.hslHue[b], m.hslSat[b], m.hslLum[b]};
+        for (int k = 0; k < 3; ++k) { m_maskHsl[k]->setEnabled(on); m_maskHsl[k]->setValue(int(std::lround(mv[k]))); }
+    }
     m_quiet = was;
 }
 
@@ -853,6 +1032,8 @@ void DevelopPanel::setAdjust(const Adjust &a) {
     m_extra.spots = a.spots;
     m_extra.rot90 = a.rot90; m_extra.flipH = a.flipH; m_extra.flipV = a.flipV;
     m_curve->setPoints(a.points);
+    copyColour(m_extra, a);
+    refreshColour();
     refreshMasks();
     m_quiet = false;
 }
@@ -864,6 +1045,7 @@ Adjust DevelopPanel::adjust() const {
     a.masks = m_extra.masks;
     a.spots = m_extra.spots;
     a.rot90 = m_extra.rot90; a.flipH = m_extra.flipH; a.flipV = m_extra.flipV;
+    copyColour(a, m_extra);
     return a;
 }
 

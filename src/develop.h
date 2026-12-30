@@ -42,6 +42,9 @@ struct Adjust {
         QVector<Dab> dabs;                                 // brush strokes; on AI masks, refine add/subtract strokes
         int ai = 0;                                        // 1 subject, 2 person, 3 skin, 4 background
         bool src = true;                                   // coordinates relative to the original image
+        // 0.8.1: the rest of the develop sliders, inside the mask (0 = no change).
+        double contrast = 0, highlights = 0, whites = 0, blacks = 0, tint = 0, vibrance = 0, texture = 0, dehaze = 0;
+        double hslHue[8] = {}, hslSat[8] = {}, hslLum[8] = {};
     };
     QVector<Mask> masks;
     // Spot heal / clone, in 0..1 coordinates of the original (unstraightened, uncropped) image.
@@ -62,6 +65,16 @@ struct Adjust {
     double splitBal = 0;       // split tone balance -100..100 (+ favours the highlight tone)
     quint32 seed = 0;          // grain seed, set per photo by the renderer (not stored)
 
+    // 0.8.1 colour. Defaults leave 0.8.0 results unchanged.
+    double whites = 0, blacks = 0;          // -100..100, the ends of the tone range
+    double dehaze = 0;                     // -100..100 (dark-channel-lite)
+    double hslHue[8] = {}, hslSat[8] = {}, hslLum[8] = {};   // Red Orange Yellow Green Aqua Blue Purple Magenta, -100..100
+    bool bw = false;                       // black and white, using the B&W mixer
+    double bwMix[8] = {};                  // B&W mixer, -100..100 per colour
+    double cgHue[3] = {}, cgSat[3] = {};   // colour grading wheels: shadows, midtones, highlights (hue 0..360, sat 0..100)
+    double cgLum[3] = {};                  // grading luminance -100..100
+    double cgBlend = 50, cgBalance = 0;    // grading blending 0..100, balance -100..100
+
     bool isIdentity() const;
     QString serialize() const;              // "ev=0.5;con=10" (only non-zero values)
     static Adjust parse(const QString &s);
@@ -77,6 +90,8 @@ QImage applyAdjust(const QImage &src, const Adjust &a, quint32 seed);
 quint32 photoSeed(const QString &path);
 // Straighten + crop only.
 QImage applyGeometry(const QImage &src, const Adjust &a);
+int hueBand(double hue);                                   // 0.8.1: HSL band (0..7) with the largest cosine weight at this hue
+void whiteBalanceFromPixel(Adjust &a, double r, double g, double b);   // 0.8.1: WB eyedropper, r/g/b 0..1 gamma
 // 0..1 weight of a radial/linear mask at normalised point (u,v).
 double maskWeight(const Adjust::Mask &m, double u, double v);
 // Full weight map (w*h floats, 0..1) for any mask type. `ref` (same size, any format) is the
@@ -125,6 +140,8 @@ struct Preset {
     QString name;
     Adjust adjust;
     QStringList unmapped;   // Camera Raw settings we could not translate
+    // Which groups the preset stores (SyncGroup bits). Applying never touches crop, spots or masks unless stored.
+    int groups = 15;   // SyncDefault: light, curve, colour, presence
 };
 // Reads a Lightroom / Camera Raw .xmp preset (crs: namespace).
 Preset importAcrPreset(const QString &xmpPath);

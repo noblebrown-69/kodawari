@@ -2,7 +2,7 @@
 # Builds dist/Kodawari-x86_64.AppImage (Qt bundled, runs from Dropbox on any
 # recent x86_64 Linux). Tools are cached in tools/cache (git-ignored).
 set -euo pipefail
-ROOT=~/Dropbox/Development/Apps/kodawari
+ROOT=$HOME/Dropbox/Development/Apps/kodawari
 CACHE=$ROOT/tools/cache
 mkdir -p "$CACHE" "$ROOT/dist"
 cd "$CACHE"

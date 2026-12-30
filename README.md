@@ -198,7 +198,7 @@ was a WebP image saved with a `.jpg` name; since 0.6 WebP is detected by content
 cmake -S . -B build -G Ninja && cmake --build build
 build/kodawari /path/to/shoot          # or use Open folder…
 build/kodawari --self-test             # headless checks (+ sample RAWs if present)
-tools/fetch_samples.sh                 # public CC0 RAWs into ~/kodawari-samples
+tools/fetch_samples.sh                 # public CC0 RAWs into $HOME/kodawari-samples
 tools/fetch_onnxruntime.sh             # optional: ONNX Runtime (MIT) for AI masks, into tools/cache
 tools/build_appimage.sh                # dist/Kodawari-x86_64.AppImage
 ```

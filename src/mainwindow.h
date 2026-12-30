@@ -47,6 +47,10 @@ public:
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
+    void setPickMode(int mode);           // 0 off, 1 WB eyedropper, 2 targeted-adjust drag
+    int m_pickMode = 0, m_pickBand = -1;
+    double m_pickY = 0;
+    bool m_pickStarted = false;
 
 private:
     QWidget *buildLoupe();

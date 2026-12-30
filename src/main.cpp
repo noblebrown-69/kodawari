@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
     cli.addVersionOption();
     QCommandLineOption selfTest("self-test", "Run headless checks and exit.");
     QCommandLineOption samples("samples", "Sample RAW folder for --self-test.", "dir",
-                               QStringLiteral("~/kodawari-samples"));
+                               QDir::homePath() + QStringLiteral("/kodawari-samples"));
     QCommandLineOption makeSamplesOpt("make-samples", "Write synthetic JPEGs into <dir> and exit.", "dir");
     QCommandLineOption catalogOpt("catalog", "Catalog file.", "file");
     QCommandLineOption screenshot("screenshot", "Render the window to <png> and exit.", "png");

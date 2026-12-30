@@ -209,7 +209,7 @@ Posting is his explicit act through the share sheet.
 Stages 0–4 give a usable field app in about 2–2.5 weeks.
 
 ## Toolchain on Aegis (checked 2026-10-26)
-Present: `~/Android/Sdk` (cmdline-tools, platform-tools, build-tools, platforms) and JDK 17 (which Qt 6.10 requires).
+Present: `$HOME/Android/Sdk` (cmdline-tools, platform-tools, build-tools, platforms) and JDK 17 (which Qt 6.10 requires).
 Missing: the NDK and Qt for Android. They can be installed with `sdkmanager "ndk;27.2.12479018"` and Qt's installer or `aqt`. Disk: 382 GB free.
 
 ## Decisions (Noble, 2026-10-26)
@@ -219,20 +219,20 @@ Missing: the NDK and Qt for Android. They can be installed with `sdkmanager "ndk
 - Approved and done: emulator and Android 17 image on Aegis (below).
 
 ## Stage 0 status (2026-10-26)
-Installed under `~/Android/Sdk` with sdkmanager (standard Google SDK licenses only):
+Installed under `$HOME/Android/Sdk` with sdkmanager (standard Google SDK licenses only):
 | Package | Disk |
 |---|---|
 | `emulator` 37.2.12 | 863 MB |
 | `system-images;android-37.2;google_apis_playstore_ps16k;x86_64` | 8.2 GB unpacked (~2.46 GB download) |
 | `ndk;27.2.12479018` (r27c, Qt's NDK) | 2.0 GB |
 | `platforms;android-37.2` | 167 MB |
-AVD **`s25-sim`** (`~/.android/avd`, 1.1 GB): 1440×3120 at 480 dpi, `hw.ramSize=12288`, KVM.
+AVD **`s25-sim`** (`$HOME/.android/avd`, 1.1 GB): 1440×3120 at 480 dpi, `hw.ramSize=12288`, KVM.
 Headless boot (`-no-window -no-audio -no-snapshot -gpu swiftshader_indirect`) took under 30 s. adb results:
 `sys.boot_completed=1`, `ro.build.version.sdk=37` (Android 17), `getconf PAGE_SIZE=16384` (16 KB pages), MemTotal ≈ 11.7 GiB.
 Harmless swiftshader log noise ("Failed to find ColorBuffer"); `wm size` is only ready a few seconds after boot_completed.
 Shut down cleanly (`adb emu kill`). No images were pushed.
 Still to do in Stage 0: install the Qt for Android kit and build the hello-world APK (not started, by decision).
-Launch: `~/Android/Sdk/emulator/emulator -avd s25-sim -no-window -no-audio -no-snapshot -gpu swiftshader_indirect`.
+Launch: `$HOME/Android/Sdk/emulator/emulator -avd s25-sim -no-window -no-audio -no-snapshot -gpu swiftshader_indirect`.
 
 ## Open questions
 None right now. All earlier questions are answered (see Decisions).

@@ -3,8 +3,8 @@
 # JPEGs, so Kodawari can be tried before real shoots are imported.
 # Never touches any photo folder other than the one below.
 set -euo pipefail
-DEST=~/kodawari-samples
-BIN=${1:-~/Dropbox/Development/Apps/kodawari/build/kodawari}
+DEST=$HOME/kodawari-samples
+BIN=${1:-$HOME/Dropbox/Development/Apps/kodawari/build/kodawari}
 mkdir -p "$DEST"
 BASE=https://raw.pixls.us/data
 files=(

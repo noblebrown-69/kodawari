@@ -343,6 +343,7 @@ QWidget *MainWindow::buildLoupe() {
         updateCropReadout();
     });
     connect(m_develop, &DevelopPanel::autoWhiteBalanceRequested, this, [this] { autoAdjust(true); });
+    connect(m_develop, &DevelopPanel::pickToolRequested, this, [this](int mode) { setPickMode(mode); });
     connect(m_develop, &DevelopPanel::autoToneRequested, this, [this] { autoAdjust(false); });
     connect(m_develop, &DevelopPanel::maskSelected, this, [this](int i) {
         refreshViews();   // a selected mask shows the whole uncropped photo
@@ -1348,6 +1349,13 @@ bool MainWindow::handleKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_F: findSimilar(); return true;
     case Qt::Key_Tab: m_sidebar->setVisible(!m_sidebar->isVisible()); return true;
     case Qt::Key_R: if (m_healMode) setHealMode(false); setCropMode(!m_cropMode); return true;
+    case Qt::Key_M:   // M linear gradient, Shift+M radial gradient
+        if (m_view != Loupe) showView(Loupe);
+        if (m_cropMode) setCropMode(false);
+        if (m_healMode) setHealMode(false);
+        m_develop->addGradient(shift ? 1 : 2);
+        statusBar()->showMessage(shift ? QStringLiteral("Radial gradient added: drag its handles on the photo") : QStringLiteral("Linear gradient added: drag its handles on the photo"), 2500);
+        return true;
     case Qt::Key_H: if (m_view != Grid) { setHealMode(!m_healMode); return true; } return false;
     case Qt::Key_J:
         if (m_view == Grid) return false;
@@ -1418,6 +1426,54 @@ QString MainWindow::timingReport() const {
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
+    if (m_pickMode && obj == m_loupe && m_view == Loupe) {
+        if (ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseMove || ev->type() == QEvent::MouseButtonRelease) {
+            auto *me = static_cast<QMouseEvent *>(ev);
+            const QPointF n = m_loupe->mapToImage(me->position());
+            if (ev->type() == QEvent::MouseButtonPress && me->button() == Qt::LeftButton) {
+                m_pickY = me->position().y();
+                m_pickBand = -1;
+                const QImage base = applyGeometry(currentBase(), Adjust::parse(currentProxyRow() >= 0 ? m_model->photo(sourceRow(currentProxyRow())).develop : QString()));
+                if (!base.isNull() && n.x() >= 0 && n.x() <= 1 && n.y() >= 0 && n.y() <= 1) {
+                    const int cx = std::clamp(int(n.x() * base.width()), 0, base.width() - 1), cy = std::clamp(int(n.y() * base.height()), 0, base.height() - 1);
+                    double sr = 0, sg = 0, sb = 0; int cnt = 0;
+                    for (int y = std::max(0, cy - 2); y <= std::min(base.height() - 1, cy + 2); ++y)
+                        for (int x = std::max(0, cx - 2); x <= std::min(base.width() - 1, cx + 2); ++x) {
+                            const QColor c = base.pixelColor(x, y); sr += c.redF(); sg += c.greenF(); sb += c.blueF(); ++cnt;
+                        }
+                    sr /= cnt; sg /= cnt; sb /= cnt;
+                    if (m_pickMode == 1) {
+                        editDevelop([&](Adjust &a) { whiteBalanceFromPixel(a, sr, sg, sb); }, true);
+                        statusBar()->showMessage(QStringLiteral("White balance set from the picked spot"), 2500);
+                        setPickMode(0);
+                    } else {
+                        const double mx = std::max({sr, sg, sb}), mn = std::min({sr, sg, sb}), d = mx - mn;
+                        double hue = 0;
+                        if (d > 1e-6) {
+                            if (mx == sr) hue = 60 * std::fmod((sg - sb) / d, 6.0);
+                            else if (mx == sg) hue = 60 * ((sb - sr) / d + 2);
+                            else hue = 60 * ((sr - sg) / d + 4);
+                        }
+                        if (hue < 0) hue += 360;
+                        m_pickBand = hueBand(hue);
+                        m_pickStarted = false;
+                    }
+                }
+                return true;
+            }
+            if (ev->type() == QEvent::MouseMove && m_pickMode == 2 && m_pickBand >= 0 && (me->buttons() & Qt::LeftButton)) {
+                const double dy = m_pickY - me->position().y();
+                if (std::abs(dy) >= 1) {
+                    if (!m_pickStarted) { QVector<Photo> before; for (int r : targetRows()) before << m_model->photo(r); if (!before.isEmpty()) m_undo << before; m_pickStarted = true; }
+                    m_develop->targetedAdjust(m_pickBand, dy * 0.5);
+                    m_pickY = me->position().y();
+                }
+                return true;
+            }
+            if (ev->type() == QEvent::MouseButtonRelease) { m_pickBand = -1; return true; }
+            if (ev->type() == QEvent::MouseMove) return true;
+        }
+    }
     if (obj == m_grid->viewport() && (ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseButtonDblClick)) {
         auto *me = static_cast<QMouseEvent *>(ev);
         const QModelIndex idx = m_grid->indexAt(me->pos());
@@ -1565,10 +1621,11 @@ void MainWindow::applyPresetAmount(int pct) {
     if (m_lastPreset.name.isEmpty()) return;
     const Preset &pr = m_lastPreset;
     const Adjust look = scaleAdjust(pr.adjust, pct / 100.0);
+    const int groups = pr.groups;
     const QHash<qint64, QString> before = m_presetBefore;
-    edit([look, before](Photo &ph) {
+    edit([look, before, groups](Photo &ph) {
         const QString base = before.contains(ph.id) ? before.value(ph.id) : ph.develop;
-        ph.develop = syncAdjust(Adjust::parse(base), look, SyncAll & ~SyncCrop).serialize();
+        ph.develop = syncAdjust(Adjust::parse(base), look, groups & ~SyncCrop).serialize();   // only the groups the preset stored
     }, false);
     if (currentProxyRow() >= 0) m_develop->setAdjust(Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop));
     statusBar()->showMessage(QStringLiteral("Preset: %1 at %4% (%2 photo%3)").arg(pr.name).arg(pct).arg(targetRows().size()).arg(targetRows().size() == 1 ? "" : "s"), 2500);
@@ -2044,7 +2101,32 @@ void MainWindow::savePreset() {
     const QString name = QInputDialog::getText(this, QStringLiteral("Save preset"), QStringLiteral("Preset name:"),
                                                QLineEdit::Normal, {}, &ok);
     if (!ok || name.trimmed().isEmpty()) return;
-    ::savePreset(Preset{name.trimmed(), m_develop->adjust(), {}});
+    // Pick which groups the preset stores. Crop, spots and masks start unchecked.
+    QDialog d(this);
+    d.setWindowTitle(QStringLiteral("Save preset"));
+    auto *lay = new QVBoxLayout(&d);
+    lay->addWidget(new QLabel(QStringLiteral("Preset \"%1\" stores:").arg(name.trimmed())));
+    struct G { const char *label; int bit; bool on; };
+    const G gs[] = {{"Light (exposure, contrast, highlights, shadows, whites, blacks)", SyncLight, true},
+                    {"Tone curve", SyncCurve, true},
+                    {"Colour (white balance, HSL, B&W, grading, dehaze)", SyncColour, true},
+                    {"Presence and effects (clarity, texture, vignette, grain)", SyncPresence, true},
+                    {"Crop and straighten", SyncCrop, false},
+                    {"Masks", SyncMasks, false},
+                    {"Spot heals", SyncSpots, false}};
+    QVector<QCheckBox *> boxes;
+    for (const G &g : gs) { auto *c = new QCheckBox(QString::fromUtf8(g.label)); c->setChecked(g.on); lay->addWidget(c); boxes << c; }
+    auto *bb = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+    lay->addWidget(bb);
+    connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    if (d.exec() != QDialog::Accepted) return;
+    int groups = 0;
+    for (int i = 0; i < boxes.size(); ++i) if (boxes[i]->isChecked()) groups |= gs[i].bit;
+    if (!groups) return;
+    Preset pr{name.trimmed(), m_develop->adjust(), {}};
+    pr.groups = groups;
+    ::savePreset(pr);
 }
 
 void MainWindow::exportDialog() {
@@ -2405,4 +2487,14 @@ QString MainWindow::debugState() const {
              .arg(m_collectionList->currentItem() ? m_collectionList->currentItem()->text() : QString(),
                   m_recentList->currentItem() ? m_recentList->currentItem()->text() : QString(), statusBar()->currentMessage());
     return s;
+}
+
+void MainWindow::setPickMode(int mode) {
+    if (mode && m_view != Loupe) showView(Loupe);
+    m_pickMode = mode;
+    m_pickBand = -1;
+    m_develop->setPickTool(mode);
+    if (mode) m_loupe->setCursor(Qt::CrossCursor); else m_loupe->unsetCursor();
+    if (mode == 1) statusBar()->showMessage(QStringLiteral("White-balance picker: click a neutral spot on the photo"), 4000);
+    if (mode == 2) statusBar()->showMessage(QStringLiteral("Targeted adjustment: drag up or down on a colour to change its luminance"), 4000);
 }

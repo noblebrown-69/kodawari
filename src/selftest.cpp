@@ -545,17 +545,22 @@ int runSelfTest(const QString &samplesDir) {
             return s / (scene.width() * scene.height());
         };
         double weakest = 1e9, strongest = 0; QString weakName; QStringList deltas;
+        double russellWeakest = 1e9;
         bool scales = true;
         for (const Preset &bp : bi) {
             const double d = meanDelta(bp.adjust);
             deltas << QString::number(d, 'f', 1);
-            if (bp.name != QStringLiteral("Skin retouch") && d < weakest) { weakest = d; weakName = bp.name; }
+            // Russell's 0.8.1 looks are deliberately gentle (SI Clean, Window Soft, Film Portra...); they must still move the image.
+            const bool gentle = QStringList{"Phoenix Sun", "Pool Blue", "Golden Hour", "SI Clean", "Desert Matte", "Window Soft", "Low Key", "Hotel Night", "Classic B&W mixer", "Film Portra", "Matte Lace"}.contains(bp.name);
+            if (gentle) russellWeakest = std::min(russellWeakest, d);
+            if (!gentle && bp.name != QStringLiteral("Skin retouch") && d < weakest) { weakest = d; weakName = bp.name; }
             strongest = std::max(strongest, d);
             if (bp.adjust.smooth < 50) scales &= meanDelta(scaleAdjust(bp.adjust, 1.5)) > d && meanDelta(scaleAdjust(bp.adjust, 0.5)) < d;
         }
         qInfo().noquote() << QStringLiteral("  preset mean change (levels): %1").arg(deltas.join(' '));
         // "Skin retouch" only smooths texture, so flat test tones barely move by design; every other look must be obvious.
         check(weakest >= 6, QStringLiteral("every look preset moves the image >= 6 levels (weakest %1 = %2, strongest %3)").arg(weakest, 0, 'f', 1).arg(weakName).arg(strongest, 0, 'f', 1));
+        check(russellWeakest >= 2, QStringLiteral("Russell gentle looks still move the image >= 2 levels (weakest %1)").arg(russellWeakest, 0, 'f', 1));
         check(scaleAdjust(bi[0].adjust, 0).isIdentity() || meanDelta(scaleAdjust(bi[0].adjust, 0)) < 0.5, "preset amount 0% leaves the photo alone");
         check(scales, "preset amount: 150% is stronger and 50% weaker than 100% for every preset");
         for (const char *nm : {"Golden-hour glow", "Clean bright commercial", "Dark & dramatic", "Soft matte film", "Cinematic teal & orange", "High-contrast B&W"})
@@ -1113,7 +1118,7 @@ int runSelfTest(const QString &samplesDir) {
     }
 #endif
     {   // 0.6 eye check: public-domain test portrait (NASA) and the same with painted-over eyes
-        const QString dir = qEnvironmentVariable("KODAWARI_FACE_SAMPLES", QStringLiteral("~/kodawari-test/faces"));
+        const QString dir = qEnvironmentVariable("KODAWARI_FACE_SAMPLES", QDir::homePath() + QStringLiteral("/kodawari-test/faces"));
         const QImage open(dir + QStringLiteral("/astronaut.png")), shut(dir + QStringLiteral("/closed_synth.png"));
         if (aimask::available() && aimask::eyeModelsPresent() && !open.isNull() && !shut.isNull()) {
             QElapsedTimer et; et.start();
@@ -1329,6 +1334,85 @@ int runSelfTest(const QString &samplesDir) {
         const double edgePlain = energy(plain, 290, 310) - energy(sk, 290, 310), edgeSafe = energy(safe, 290, 310) - energy(sk, 290, 310);
         check(skinSafe < skinPlain * 0.5 && edgeSafe > edgePlain * 0.5,
               QStringLiteral("skin-safe sharpening: skin detail gain %1 vs %2 plain; edge gain %3 vs %4").arg(skinSafe, 0, 'f', 0).arg(skinPlain, 0, 'f', 0).arg(edgeSafe, 0, 'f', 0).arg(edgePlain, 0, 'f', 0));
+    }
+    {   // 0.8.1: develop strings round-trip the new colour and mask settings
+        const QString d = QStringLiteral("wh=-10;bk=5;dh=12;hh=1,2,3,4,5,6,7,8;hs=0,-5,0,0,15,15,0,0;hl=0,8,0,0,0,0,0,0;bw=1;bwm=10,15,0,0,0,-5,0,0;cg=40,25,0,0,0,0,45,30,0,50,10;mask=2,0.5,0,0.5,0.45,50,0,-0.5,0,0,0,0,100,0,0,1;mx=0,5,6,7,8,9,10,11,12,1,2,3,4,5,6,7,8,8,7,6,5,4,3,2,1,1,1,1,1,1,1,1,1");
+        const Adjust a = Adjust::parse(d);
+        const Adjust b = Adjust::parse(a.serialize());
+        const bool ok = b.serialize() == a.serialize() && a.whites == -10 && a.blacks == 5 && a.dehaze == 12 && a.bw
+            && a.hslSat[1] == -5 && a.hslSat[4] == 15 && a.bwMix[1] == 15 && a.cgHue[0] == 40 && a.cgBalance == 10
+            && a.masks.size() == 1 && a.masks[0].contrast == 5 && a.masks[0].dehaze == 12 && a.masks[0].hslHue[0] == 1 && a.masks[0].hslLum[7] == 1;
+        check(ok, QStringLiteral("0.8.1 colour and mask settings survive a develop-string round trip (%1)").arg(a.serialize()));
+        bool looks = true; int n = 0;
+        for (const Preset &p : builtinPresets())
+            for (const char *nm : {"Phoenix Sun", "Pool Blue", "Golden Hour", "SI Clean", "Desert Matte", "Window Soft", "Low Key", "Hotel Night", "Classic B&W mixer", "Film Portra", "Matte Lace"})
+                if (p.name == QLatin1String(nm)) { ++n; looks &= (p.groups & (SyncCrop | SyncSpots | SyncMasks)) == 0; }
+        check(n == 11 && looks, QStringLiteral("Russell's 11 looks are built in and none of them touches crop, spots or masks (%1 found)").arg(n));
+        Adjust base = Adjust::parse(QStringLiteral("cl=10;spot=0.4,0.3,0.03,0.5,0.3,50,100,0;mask=1,0.5,0.5,0.2,0.2,50,0,0.5,0,0,0,0,100,0,0,1"));
+        Preset sun;
+        for (const Preset &p : builtinPresets()) if (p.name == QLatin1String("Phoenix Sun")) sun = p;
+        const Adjust out = syncAdjust(base, sun.adjust, sun.groups & ~SyncCrop);
+        check(out.cropL == 10 && out.spots.size() == 1 && out.masks.size() == 1 && out.highlights == -60 && out.whites == -10,
+              QStringLiteral("applying Phoenix Sun keeps the photo's crop, spot and mask"));
+        check(hueBand(25) == 1 && hueBand(5) == 0 && hueBand(215) == 5, QStringLiteral("skin hues land in the orange band, red in red, blue in blue"));
+    }
+    {   // 0.8.1: HSL falloff is smooth (no banding) and a mask can carry every basic slider
+        QImage ramp(720, 40, QImage::Format_RGB32);
+        for (int x = 0; x < 720; ++x) {
+            const double h = x * 0.5;   // hue 0..360 across the ramp
+            QColor c = QColor::fromHslF(h / 360.0, 0.6, 0.5);
+            for (int y = 0; y < 40; ++y) ramp.setPixel(x, y, c.rgb());
+        }
+        const QImage o = applyAdjust(ramp, Adjust::parse(QStringLiteral("hs=-60,40,-60,40,-60,40,-60,40")), 1);
+        int jump = 0;
+        for (int x = 1; x < 720; ++x) jump = std::max(jump, std::abs(qRed(o.pixel(x, 20)) - qRed(o.pixel(x - 1, 20))) + std::abs(qGreen(o.pixel(x, 20)) - qGreen(o.pixel(x - 1, 20))));
+        int srcJump = 0;
+        for (int x = 1; x < 720; ++x) srcJump = std::max(srcJump, std::abs(qRed(ramp.pixel(x, 20)) - qRed(ramp.pixel(x - 1, 20))) + std::abs(qGreen(ramp.pixel(x, 20)) - qGreen(ramp.pixel(x - 1, 20))));
+        check(jump <= srcJump + 6, QStringLiteral("HSL mixer: neighbouring hues stay smooth (max step %1, source %2)").arg(jump).arg(srcJump));
+    }
+    {   // 0.8.1: skin-safe output sharpening keeps real skin within 1.01 fine detail, and still sharpens edges
+        const QString photoA = QDir::homePath() + QStringLiteral("/.cache/kodawari-audit/full/A_orig.jpg");
+        if (QFileInfo::exists(photoA)) {
+            QImageReader rd(photoA); rd.setAutoTransform(true);
+            const QImage src = rd.read().convertToFormat(QImage::Format_RGB32);
+            QElapsedTimer ts; ts.start();
+            const QImage sharp = sharpenOutputMasked(src, 40, nullptr);
+            const double ms = ts.nsecsElapsed() / 1e6;
+            auto fine = [](const QImage &im, QRect box) {
+                const int w = box.width(), h = box.height();
+                std::vector<double> L(size_t(w) * h);
+                for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                    const QRgb p = im.pixel(box.x() + x, box.y() + y);
+                    L[size_t(y) * w + x] = 0.2126 * qRed(p) + 0.7152 * qGreen(p) + 0.0722 * qBlue(p);
+                }
+                const double sg = 1.0; const int rr = int(std::ceil(3 * sg));
+                std::vector<double> k(2 * rr + 1); double ks = 0;
+                for (int i = -rr; i <= rr; ++i) { k[i + rr] = std::exp(-i * i / (2 * sg * sg)); ks += k[i + rr]; }
+                for (double &v : k) v /= ks;
+                std::vector<double> t(L.size()), B(L.size());
+                for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { double v = 0; for (int i = -rr; i <= rr; ++i) v += k[i + rr] * L[size_t(y) * w + std::clamp(x + i, 0, w - 1)]; t[size_t(y) * w + x] = v; }
+                for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { double v = 0; for (int i = -rr; i <= rr; ++i) v += k[i + rr] * t[size_t(std::clamp(y + i, 0, h - 1)) * w + x]; B[size_t(y) * w + x] = v; }
+                double e = 0; for (size_t i = 0; i < L.size(); ++i) e += (L[i] - B[i]) * (L[i] - B[i]);
+                return std::sqrt(e / double(L.size()));
+            };
+            auto edgeGrad = [](const QImage &im, QRect box) {   // mean gradient magnitude on the strongest 20% of edges
+                std::vector<double> g;
+                auto lum = [&](int x, int y) { const QRgb p = im.pixel(x, y); return 0.2126 * qRed(p) + 0.7152 * qGreen(p) + 0.0722 * qBlue(p); };
+                for (int y = box.top() + 1; y < box.bottom(); ++y) for (int x = box.left() + 1; x < box.right(); ++x)
+                    g.push_back(std::hypot((lum(x + 1, y) - lum(x - 1, y)) / 2, (lum(x, y + 1) - lum(x, y - 1)) / 2));
+                std::vector<double> srt = g; std::sort(srt.begin(), srt.end());
+                const double thr = srt[size_t(0.8 * double(srt.size() - 1))];
+                double sum = 0; int n = 0; for (double v : g) if (v >= thr) { sum += v; ++n; }
+                return n ? sum / n : 0.0;
+            };
+            const double sx = src.width() / 6000.0, sy = src.height() / 4000.0;
+            auto box = [&](int x0, int y0, int x1, int y1) { return QRect(QPoint(int(x0 * sx), int(y0 * sy)), QPoint(int(x1 * sx) - 1, int(y1 * sy) - 1)); };
+            const QRect cheek = box(2780, 790, 2900, 970), thigh = box(2800, 3200, 3100, 3500), eyes = box(2530, 550, 2930, 750), lips = box(2520, 860, 2770, 950);
+            const double rc = fine(sharp, cheek) / fine(src, cheek), rt = fine(sharp, thigh) / fine(src, thigh);
+            const double ge = edgeGrad(sharp, eyes) - edgeGrad(src, eyes), gl = edgeGrad(sharp, lips) - edgeGrad(src, lips);
+            check(rc <= 1.01 && rt <= 1.01, QStringLiteral("skin-safe sharpening on photo A: fine-detail ratio cheek %1, thigh %2 (limit 1.01), %3 ms").arg(rc, 0, 'f', 4).arg(rt, 0, 'f', 4).arg(ms, 0, 'f', 0));
+            check(ge > 0.05 && gl > 0.05, QStringLiteral("skin-safe sharpening on photo A keeps edge gain: eyes %1, lips %2").arg(ge, 0, 'f', 3).arg(gl, 0, 'f', 3));
+        } else std::printf("note  photo A missing; skin ratio check skipped\n");
     }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
