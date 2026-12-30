@@ -848,7 +848,7 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
         const double cell0 = std::max(1.0, std::min(W, H) / 1200.0);
         const double cellF = std::max(0.5, cell0 * std::clamp(a.grainSize, 0.0, 100.0) / 25.0);
         const int cell = std::max(1, int(cellF));
-        const bool legacyGrain = std::abs(a.grainSize - 25) < 1e-9 && std::abs(a.grainRough - 50) < 1e-9 && a.seed == 0;
+        const bool legacyGrain = std::abs(a.grainSize - 25) < 1e-9 && std::abs(a.grainRough - 50) < 1e-9;   // default grain keeps the 0.7 pattern
         const double rough = std::clamp(a.grainRough, 0.0, 100.0) / 100.0;
         const quint32 gseed = a.seed;
         // Vignette shape.

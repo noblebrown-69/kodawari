@@ -20,6 +20,7 @@
 #include "xmp.h"
 #include <QApplication>
 #include <QDir>
+#include <QProcess>
 #include <QKeyEvent>
 #include <QRegularExpression>
 #include <QStatusBar>
@@ -1227,6 +1228,90 @@ int runSelfTest(const QString &samplesDir) {
               "checking crop, masks and spots copies them too");
         const Adjust sp = syncAdjust(dst, src, SyncSpots);
         check(sp.spots.size() == 1 && sp.spots[0].x == 0.1 && sp.exposure == -1, "spot heals copy only when picked");
+    }
+    // 0.8.0 orientation, effects compatibility, export presets, metadata, skin-safe sharpening.
+    {
+        QImage q(60, 40, QImage::Format_RGB32);
+        for (int y = 0; y < 40; ++y) for (int x = 0; x < 60; ++x) q.setPixel(x, y, qRgb(x * 4, y * 6, 128));
+        Adjust r1; r1.rot90 = 1;
+        const QImage rot = applyGeometry(q, r1);
+        Adjust fh; fh.flipH = true;
+        const QImage fl = applyGeometry(q, fh);
+        check(rot.size() == QSize(40, 60) && qRed(rot.pixel(39, 0)) == qRed(q.pixel(0, 0)) && qRed(fl.pixel(59, 5)) == qRed(q.pixel(0, 5)),
+              "rotate 90 clockwise and flip horizontal move the pixels correctly");
+        bool rt = true;
+        for (int rot = 0; rot < 4; ++rot) for (int f = 0; f < 4; ++f) {
+            Adjust a; a.rot90 = rot; a.flipH = f & 1; a.flipV = f & 2; a.angle = 3; a.cropL = 10; a.cropB = 5;
+            const QPointF src(0.3, 0.7);
+            const QPointF back = frameToSource(a, QSizeF(60, 40), sourceToFrame(a, QSizeF(60, 40), src));
+            rt &= std::hypot(back.x() - src.x(), back.y() - src.y()) < 1e-6;
+            // a marker in the source lands where sourceToFrame says
+            QImage m = q; m.setPixel(18, 28, qRgb(255, 0, 255));
+            const QImage g = applyGeometry(m, a);
+            const QPointF fp = sourceToFrame(a, QSizeF(60, 40), QPointF(18.5 / 60, 28.5 / 40));
+            int bx = -1, by = -1;
+            for (int y = 0; y < g.height(); ++y) for (int x = 0; x < g.width(); ++x) if (g.pixel(x, y) == qRgb(255, 0, 255)) { bx = x; by = y; }
+            if (bx >= 0) rt &= std::hypot(bx + 0.5 - fp.x() * g.width(), by + 0.5 - fp.y() * g.height()) < 2.5;
+        }
+        check(rt, "frame/source mapping round-trips and matches the pixels for all rotate and flip combinations");
+        const QString s080 = QStringLiteral("rot=3;fliph=1;vig=20;vmid=30;gsz=60;shh=200;sbal=-10");
+        check(Adjust::parse(Adjust::parse(s080).serialize()) == Adjust::parse(s080) && Adjust::parse(s080).rot90 == 3 && Adjust::parse(s080).flipH && Adjust::parse(QStringLiteral("vig=20;grain=10")).vigMid == 50,
+              "0.8 settings round-trip; old strings keep the 0.7 defaults");
+        // Effects defaults reproduce 0.7: compare with the saved 0.7 formula on a gradient.
+        QImage grad(320, 200, QImage::Format_RGB32);
+        for (int y = 0; y < 200; ++y) for (int x = 0; x < 320; ++x) grad.setPixel(x, y, qRgb(x * 255 / 319, y * 255 / 199, (x + y) * 255 / 518));
+        const QImage e1 = applyAdjust(grad, Adjust::parse(QStringLiteral("vig=40;grain=30;ssh=-30;shi=25")));
+        const QImage e2 = applyAdjust(grad, Adjust::parse(QStringLiteral("vig=40;grain=30;ssh=-30;shi=25;vmid=50;vfth=50;gsz=25;grf=50")), 12345);
+        check(e1 == e2, "effects at default midpoint, feather, size and roughness match 0.7 exactly (seed ignored at default grain)");
+        const QImage e3 = applyAdjust(grad, Adjust::parse(QStringLiteral("grain=30;gsz=70;grf=80")), 7);
+        const QImage e4 = applyAdjust(grad, Adjust::parse(QStringLiteral("grain=30;gsz=70;grf=80")), 7);
+        const QImage e5 = applyAdjust(grad, Adjust::parse(QStringLiteral("grain=30;gsz=70;grf=80")), 8);
+        check(e3 == e4 && e3 != e5 && e3 != grad, "grain is stable for the same photo seed and differs between photos");
+        bool grey = true;
+        for (int y = 0; y < e3.height() && grey; y += 3) for (int x = 0; x < e3.width(); x += 3) { const QRgb p = e3.pixel(x, y), o = grad.pixel(x, y); const bool clipped = qRed(p) == 0 || qBlue(p) == 0 || qRed(p) == 255 || qBlue(p) == 255;
+                if (!clipped && std::abs((qRed(p) - qRed(o)) - (qBlue(p) - qBlue(o))) > 1) { grey = false; break; } }
+        check(grey, "grain is luminance-only (colour differences unchanged)");
+        Adjust sw; sw.cropL = 10; sw.cropR = 10;   // 80% x 100% of 600x400 = 480x400
+        swapCropOrientation(sw, QSizeF(600, 400));
+        const QSize so = developedSize(sw, QSize(600, 400));
+        check(so.height() > so.width(), QStringLiteral("swap orientation turns a landscape crop portrait (%1x%2)").arg(so.width()).arg(so.height()));
+
+        // Export presets.
+        QStringList names;
+        for (const ExportProfile &b : builtinProfiles()) names << b.name;
+        check(names.contains("IG feed") && names.contains("IG Stories") && names.contains("X") && names.contains("Web 2500") && names.contains("Full JPEG") && names.contains("TIFF 16-bit"),
+              "export presets: IG feed, IG Stories, X, Web 2500, Full JPEG, TIFF 16-bit");
+        check(exportSize(QSize(6000, 4000), 0, 1080, 1350) == QSize(1080, 1350) && exportSize(QSize(4000, 6000), 2048, 0, 0) == QSize(1365, 2048)
+                  && exportSize(QSize(800, 600), 2048, 0, 0) == QSize(800, 600), "export sizes: exact box, long edge, never upscaled");
+
+        // Metadata: GPS stripped by default, copyright kept.
+        const QString meta = QStringLiteral("~/.cache/kodawari-080/gps/gps_test.jpg");
+        if (QFileInfo::exists(meta)) {
+            Photo mp; mp.path = meta; mp.develop = QStringLiteral("ev=0.1");
+            ExportProfile xp; xp.name = QStringLiteral("meta"); xp.quality = 90;
+            const QString o1 = exportPhoto(mp, xp, tmp.filePath("meta1"));
+            xp.stripGps = false;
+            const QString o2 = exportPhoto(mp, xp, tmp.filePath("meta2"));
+            auto tags = [](const QString &f) { QProcess pr; pr.start("exiftool", {"-s", "-GPSLatitude", "-Copyright", "-Orientation", "-Make", f});
+                if (!pr.waitForStarted(5000) || !pr.waitForFinished(15000)) return QStringLiteral("EXIFTOOL-UNAVAILABLE");
+                return QString::fromUtf8(pr.readAllStandardOutput()); };
+            const QString t1 = tags(o1), t2 = tags(o2);
+            check(!t1.contains("GPSLatitude") && t1.contains("Test Copyright") && t1.contains("samsung") && t2.contains("GPSLatitude"),
+                  "export strips GPS by default and keeps copyright and camera; GPS kept when asked");
+        } else std::printf("note  metadata test photo missing\n");
+
+        // Skin-safe sharpening: skin changes less than the plain sharpen, edges still sharpen.
+        QImage sk(400, 300, QImage::Format_RGB32);
+        for (int y = 0; y < 300; ++y) for (int x = 0; x < 400; ++x) {
+            const int n = int((x * 7919 + y * 104729) % 13) - 6;
+            sk.setPixel(x, y, x < 200 ? qRgb(215 + n, 170 + n, 140 + n) : qRgb(x < 300 ? 40 : 220, x < 300 ? 60 : 220, x < 300 ? 120 : 230));
+        }
+        const QImage plain = sharpenOutput(sk, 60), safe = sharpenOutputMasked(sk, 60, nullptr);
+        auto energy = [](const QImage &im, int x0, int x1) { double e = 0; for (int y = 2; y < im.height() - 2; ++y) for (int x = x0; x < x1; ++x) e += std::abs(qRed(im.pixel(x, y)) - qRed(im.pixel(x - 1, y))); return e; };
+        const double skinPlain = energy(plain, 5, 195) - energy(sk, 5, 195), skinSafe = energy(safe, 5, 195) - energy(sk, 5, 195);
+        const double edgePlain = energy(plain, 290, 310) - energy(sk, 290, 310), edgeSafe = energy(safe, 290, 310) - energy(sk, 290, 310);
+        check(skinSafe < skinPlain * 0.5 && edgeSafe > edgePlain * 0.5,
+              QStringLiteral("skin-safe sharpening: skin detail gain %1 vs %2 plain; edge gain %3 vs %4").arg(skinSafe, 0, 'f', 0).arg(skinPlain, 0, 'f', 0).arg(edgeSafe, 0, 'f', 0).arg(edgePlain, 0, 'f', 0));
     }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");

@@ -264,7 +264,7 @@ quint32 entryLong(const Entry &e, bool le) {
     return e.type == 3 ? r.u16(0) : r.u32(0);
 }
 // Serialises IFD0 (+Exif IFD) into a TIFF block.
-QByteArray writeTiffBlock(bool le, QVector<Entry> ifd0, const QVector<Entry> &exif) {
+QByteArray writeTiffBlock(bool le, QVector<Entry> ifd0, const QVector<Entry> &exif, const QVector<Entry> &gpsIn = {}) {
     auto byTag = [](const Entry &a, const Entry &b) { return a.tag < b.tag; };
     std::sort(ifd0.begin(), ifd0.end(), byTag);
     QVector<Entry> ex = exif;
@@ -275,17 +275,29 @@ QByteArray writeTiffBlock(bool le, QVector<Entry> ifd0, const QVector<Entry> &ex
         if (!has) ifd0 << Entry{0x8769, 4, 1, QByteArray(4, '\0')};
         std::sort(ifd0.begin(), ifd0.end(), byTag);
     }
+    QVector<Entry> gp = gpsIn;
+    std::sort(gp.begin(), gp.end(), byTag);
+    if (!gp.isEmpty()) {
+        bool has = false;
+        for (Entry &e : ifd0) if (e.tag == 0x8825) { has = true; e.type = 4; e.count = 1; e.data = QByteArray(4, '\0'); }
+        if (!has) ifd0 << Entry{0x8825, 4, 1, QByteArray(4, '\0')};
+        std::sort(ifd0.begin(), ifd0.end(), byTag);
+    } else {
+        for (qsizetype i = ifd0.size() - 1; i >= 0; --i) if (ifd0[i].tag == 0x8825) ifd0.removeAt(i);   // never leave a dangling pointer
+    }
     QByteArray out;
     out.append(le ? "II" : "MM", 2); put16(out, 42, le); put32(out, 8, le);
     const quint32 ifd0Off = 8;
     const quint32 exifOff = ifd0Off + 2 + quint32(ifd0.size()) * 12 + 4;
-    quint32 dataOff = exifOff + (ex.isEmpty() ? 0 : 2 + quint32(ex.size()) * 12 + 4);
+    const quint32 gpsOff = exifOff + (ex.isEmpty() ? 0 : 2 + quint32(ex.size()) * 12 + 4);
+    quint32 dataOff = gpsOff + (gp.isEmpty() ? 0 : 2 + quint32(gp.size()) * 12 + 4);
     QByteArray data;
     auto writeIfd = [&](const QVector<Entry> &v, bool isIfd0) {
         put16(out, quint16(v.size()), le);
         for (const Entry &e : v) {
             put16(out, e.tag, le); put16(out, e.type, le); put32(out, e.count, le);
             if (isIfd0 && e.tag == 0x8769) { put32(out, exifOff, le); continue; }
+            if (isIfd0 && e.tag == 0x8825) { put32(out, gpsOff, le); continue; }
             if (e.data.size() <= 4) { QByteArray d = e.data; while (d.size() < 4) d.append('\0'); out.append(d); }
             else { put32(out, dataOff + quint32(data.size()), le); data.append(e.data); if (data.size() & 1) data.append('\0'); }
         }
@@ -293,6 +305,7 @@ QByteArray writeTiffBlock(bool le, QVector<Entry> ifd0, const QVector<Entry> &ex
     };
     writeIfd(ifd0, true);
     if (!ex.isEmpty()) writeIfd(ex, false);
+    if (!gp.isEmpty()) writeIfd(gp, false);
     out.append(data);
     return out;
 }
@@ -328,8 +341,9 @@ QByteArray exportExif(const QString &srcPath, bool stripGps) {
     QVector<Entry> ifd0 = readIfd(r, r.u32(4), &next);
     if (ifd0.isEmpty()) return {};
     QVector<Entry> exif;
-    QVector<Entry> keep;
+    QVector<Entry> keep, gps;
     for (const Entry &e : ifd0) {
+        if (e.tag == 0x8825 && !stripGps) gps = readIfd(r, entryLong(e, le), nullptr);   // keep GPS only when asked
         if (e.tag == 0x8769) { exif = readIfd(r, entryLong(e, le), nullptr); continue; }
         if (e.tag == 0x8825 && stripGps) continue;          // GPS IFD pointer
         if (e.tag == 0x0112) { Entry o = e; o.type = 3; o.count = 1; o.data.clear(); put16(o.data, 1, le); keep << o; continue; }
@@ -341,7 +355,7 @@ QByteArray exportExif(const QString &srcPath, bool stripGps) {
         if (e.tag == 0x927C) continue;                      // maker notes: vendor offsets break when rewritten, and may hold GPS
         exKeep << e;
     }
-    return writeTiffBlock(le, keep, exKeep);
+    return writeTiffBlock(le, keep, exKeep, gps);
 }
 
 bool insertJpegExif(const QString &path, const QByteArray &tiff) {
