@@ -1162,6 +1162,58 @@ int runSelfTest(const QString &samplesDir) {
         check(wasFrame && moved && mg.masks[0].src && worst <= 6 && Adjust::parse(mg.serialize()).masks[0].src && !migrateMasks(mg, QSizeF(flat.size())),
               QStringLiteral("pre-0.6 mask migrates once to original-image coordinates (max change %1 levels)").arg(worst));
     }
+    // 0.8.0: export uses the loupe pipeline (spots and masks in original coordinates before straighten and crop).
+    {
+        auto diffStats = [](const QImage &x0, const QImage &y0, int *over8) {
+            const QImage x = x0.convertToFormat(QImage::Format_RGB32), y = y0.convertToFormat(QImage::Format_RGB32);
+            *over8 = 0;
+            if (x.size() != y.size() || x.isNull()) return -1.0;
+            double sum = 0;
+            for (int j = 0; j < x.height(); ++j)
+                for (int i = 0; i < x.width(); ++i) {
+                    const QRgb p = x.pixel(i, j), q = y.pixel(i, j);
+                    const int d = std::abs(qRed(p) - qRed(q)) + std::abs(qGreen(p) - qGreen(q)) + std::abs(qBlue(p) - qBlue(q));
+                    sum += d;
+                    if (std::max({std::abs(qRed(p) - qRed(q)), std::abs(qGreen(p) - qGreen(q)), std::abs(qBlue(p) - qBlue(q))}) > 8) ++*over8;
+                }
+            return sum / (3.0 * x.width() * x.height());
+        };
+        const QString dev = QStringLiteral("ang=3.5;cl=12;ct=8;cr=10;cb=15;spot=0.4700,0.3300,0.0300,0.5600,0.3300,50,100,0;mask=1,0.4700,0.3000,0.1500,0.1200,60,0,0.8,0,0,0,0,100,0,0,1");
+        // Synthetic frame always available: gradient with a bright disc where the heal lands and a darker block.
+        QImage syn(1200, 800, QImage::Format_RGB32);
+        for (int y = 0; y < 800; ++y) for (int x = 0; x < 1200; ++x) syn.setPixel(x, y, qRgb(40 + x * 150 / 1200, 60 + y * 120 / 800, 90));
+        { QPainter pt(&syn); pt.setBrush(Qt::white); pt.setPen(Qt::NoPen); pt.drawEllipse(QPoint(564, 264), 30, 30); pt.fillRect(640, 200, 80, 120, QColor(200, 40, 40)); }
+        const QString synPath = tmp.filePath("exportorder.jpg");
+        syn.save(synPath, "JPEG", 98);
+        QVector<QPair<QString, QString>> cases{{synPath, QStringLiteral("synthetic")}};
+        const QString photoA = QStringLiteral("~/.cache/kodawari-audit/full/A_orig.jpg");
+        if (QFileInfo::exists(photoA)) cases << qMakePair(photoA, QStringLiteral("audit photo A"));
+        for (const auto &c : cases) {
+            QImageReader rd(c.first); rd.setAutoTransform(true);
+            const QImage src = rd.read();
+            const Adjust a = Adjust::parse(dev);
+            const QImage loupe = applyAdjust(src, a, photoSeed(c.first));
+            Photo ep; ep.path = c.first; ep.develop = dev;
+            ExportProfile prof; prof.name = QStringLiteral("order"); prof.longEdge = 0; prof.quality = 100; prof.sharpen = 0;
+            const QString out = exportPhoto(ep, prof, tmp.filePath("order_" + c.second.right(1)));
+            const QImage ex(out);
+            int over8 = 0, losslessOver = 0;
+            const double mean = diffStats(loupe, ex, &over8);
+            // Pixel-exact check before JPEG encoding: same pipeline, same pixels.
+            ExportProfile full = prof;
+            const double lossless = diffStats(loupe, renderForExport(src, a, full, photoSeed(c.first)), &losslessOver);
+            // The 0.7.0 order, for the record: geometry first, then develop with spots and masks on the cropped frame.
+            QImage old = applyGeometry(src, a);
+            Adjust b = a; b.angle = b.cropL = b.cropT = b.cropR = b.cropB = 0;
+            old = applyAdjust(old, b, photoSeed(c.first));
+            int oldOver8 = 0;
+            const double oldMean = diffStats(loupe, old, &oldOver8);
+            const double frac = double(over8) / double(qMax(1, loupe.width() * loupe.height()));
+            check(lossless == 0.0 && losslessOver == 0 && mean >= 0 && mean < 1.0 && frac < 0.005 && oldOver8 > 20 * qMax(1, over8),
+                  QStringLiteral("export matches the loupe on a cropped, straightened photo with a heal and a mask (%1): render diff %2 levels; JPEG q100 mean %3, %4 px off by >8 (0.7 order: mean %5, %6 px)")
+                      .arg(c.second).arg(lossless, 0, 'f', 3).arg(mean, 0, 'f', 3).arg(over8).arg(oldMean, 0, 'f', 3).arg(oldOver8));
+        }
+    }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;
