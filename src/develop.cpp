@@ -1,4 +1,7 @@
 #include "develop.h"
+#include <QElapsedTimer>
+#include <cstdio>
+#include <cstdlib>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -12,6 +15,8 @@
 #include <array>
 #include <cmath>
 #include <omp.h>
+#include <QMutex>
+#include <QMutexLocker>
 
 namespace {
 struct Field { const char *key; double Adjust::*member; };
@@ -1064,7 +1069,7 @@ QPointF autoSpotSource(const QImage &src, QPointF c, double r) {
 // source grain to the destination ring so healed skin keeps its texture.
 void poissonHeal(QImage &work, const QImage &before, int qx0, int qy0, int qx1, int qy1,
                  int x0, int y0, int x1, int y1, double cx, double cy, double rp, double sx, double sy,
-                 double inner, double op) {
+                 double inner, double op, bool full) {
     const int W = work.width(), H = work.height();
     auto srcPix = [&](int x, int y) {
         const int qx = std::clamp(int(std::lround(x + sx - cx)), qx0, qx1), qy = std::clamp(int(std::lround(y + sy - cy)), qy0, qy1);
@@ -1076,7 +1081,7 @@ void poissonHeal(QImage &work, const QImage &before, int qx0, int qy0, int qx1, 
     auto ch = [](const QRgba64 &p, int c) { return double(c == 0 ? p.red() : c == 1 ? p.green() : p.blue()); };
     // The membrane (result - source) is harmonic, hence smooth: solve it on a coarse grid
     // (spot radius about 16 cells) and upsample. Cost stays small however large the spot.
-    const int st = std::max(1, int(rp / 16));
+    const int st = full ? 1 : std::max(1, int(rp / 16));
     const int gx0 = x0 - st, gy0 = y0 - st;
     const int gw = (x1 - gx0) / st + 3, gh = (y1 - gy0) / st + 3;
     const size_t gn = size_t(gw) * gh;
@@ -1097,7 +1102,8 @@ void poissonHeal(QImage &work, const QImage &before, int qx0, int qy0, int qx1, 
             }
         }
     const double omega = 1.7;
-    for (int it = 0; it < 150; ++it)
+    const int iters = full ? std::clamp(int(rp * rp * 0.6), 300, 4000) : 150;
+    for (int it = 0; it < iters; ++it)
         for (int rb = 0; rb < 2; ++rb)
             for (int j = 1; j < gh - 1; ++j)
                 for (int i = 1 + ((j + rb) & 1); i < gw - 1; i += 2) {
@@ -1156,12 +1162,46 @@ void poissonHeal(QImage &work, const QImage &before, int qx0, int qy0, int qx1, 
 }
 
 
+namespace {
+thread_local bool t_previewHeal = false;
+struct HealCache {
+    qint64 key = 0;
+    QSize size;
+    bool preview = false;
+    QVector<Adjust::Spot> spots;
+    QImage healed;
+};
+QMutex g_healMutex;
+HealCache g_healCache[2];
+bool sameSpot(const Adjust::Spot &a, const Adjust::Spot &b) {
+    return a.x == b.x && a.y == b.y && a.r == b.r && a.sx == b.sx && a.sy == b.sy && a.feather == b.feather
+           && a.opacity == b.opacity && a.clone == b.clone;
+}
+}
+
+void setPreviewHeal(bool on) { t_previewHeal = on; }
+bool previewHeal() { return t_previewHeal; }
+
 void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
     if (spots.isEmpty() || img.isNull()) return;
     const bool deep = img.depth() == 64;
-    QImage work = img.convertToFormat(QImage::Format_RGBX64);
+    const bool preview = t_previewHeal;
+    QImage work;
+    int start = 0;
+    {
+        QMutexLocker lock(&g_healMutex);
+        const HealCache &c = g_healCache[preview ? 1 : 0];
+        if (c.key == img.cacheKey() && c.size == img.size() && c.preview == preview && !c.healed.isNull()
+            && c.spots.size() < spots.size()) {
+            bool prefix = true;
+            for (int i = 0; i < c.spots.size() && prefix; ++i) prefix = sameSpot(c.spots[i], spots[i]);
+            if (prefix) { work = c.healed.copy(); start = c.spots.size(); }
+        }
+    }
+    if (work.isNull()) work = img.convertToFormat(QImage::Format_RGBX64);
     const double W = work.width(), H = work.height(), shortEdge = std::min(W, H);
-    for (const Adjust::Spot &sp : spots) {
+    for (int si = start; si < spots.size(); ++si) {
+        const Adjust::Spot &sp = spots[si];
         const double rp = std::max(1.0, sp.r * shortEdge), cx = sp.x * W, cy = sp.y * H, sx = sp.sx * W, sy = sp.sy * H;
         const double inner = 1 - sp.feather / 100, op = sp.opacity / 100;
         // Heal: shift the source's colour so its surroundings match the destination's (seamless low-frequency match).
@@ -1179,7 +1219,7 @@ void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
         const int qy0 = std::clamp(int(y0 + sy - cy), 0, int(H) - 1), qy1 = std::clamp(int(y1 + sy - cy), 0, int(H) - 1);
         const QImage before = work.copy(qx0, qy0, qx1 - qx0 + 1, qy1 - qy0 + 1);
         if (!sp.clone) {
-            poissonHeal(work, before, qx0, qy0, qx1, qy1, x0, y0, x1, y1, cx, cy, rp, sx, sy, inner, op);
+            poissonHeal(work, before, qx0, qy0, qx1, qy1, x0, y0, x1, y1, cx, cy, rp, sx, sy, inner, op, !preview);
             continue;
         }
         for (int y = y0; y <= y1; ++y) {
@@ -1195,6 +1235,11 @@ void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
                                              to16(row[x].blue() * (1 - a) + v[2] * a), 65535);
             }
         }
+    }
+    {
+        QMutexLocker lock(&g_healMutex);
+        HealCache &c = g_healCache[preview ? 1 : 0];
+        c.key = img.cacheKey(); c.size = img.size(); c.preview = preview; c.spots = spots; c.healed = work;   // shared (copy-on-write); later edits detach
     }
     img = deep ? work : work.convertToFormat(QImage::Format_RGB32);
 }
@@ -1795,24 +1840,24 @@ QVector<Preset> builtinPresets() {
     QVector<Preset> v{
         mk("Bright & airy", "ev=0.5;con=-20;hi=-55;sh=45;warm=4;vib=15;sat=-12;skinlum=10;c0=12;c25=6;c100=-4;shi=10;vig=-15"),
         mk("Warm skin", "warm=22;tint=5;vib=15;skinsat=-8;skinlum=8;sm=20;ssh=20;shi=28;c0=6;vig=10"),
-        mk("Moody low-key", "ev=-0.45;con=35;hi=-40;sh=-25;warm=4;sat=-30;clar=18;c0=10;c25=-6;c100=-8;ssh=-25;shi=10;vig=45;grain=12;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0,0,0,100,0,0,1"),
+        mk("Moody low-key", "ev=-0.45;con=35;hi=-40;sh=-25;warm=4;sat=-30;clar=18;c0=10;c25=-6;c100=-8;ssh=-25;shi=10;vig=45;grain=12;mask=1,0.5,0.5,0.42,0.45,70,1,-0.6,0,0,0,0,100,0,0,1;hh=42,42,0,0,0,0,0,0"),
         mk("Clean beach", "ev=0.25;con=15;hi=-60;sh=25;warm=-4;vib=35;skinsat=-10;tex=12;c25=-3;c75=4"),
         mk("Soft glow", "ev=0.15;con=-28;hi=-30;sh=25;clar=-40;skinlum=8;sm=30;c0=10;shi=15;vig=15"),
         mk("Golden hour", "warm=24;tint=4;vib=22;hi=-30;sh=15;c0=8;skinsat=-5;ssh=20;shi=35;vig=20"),
-        mk("Film matte", "con=-15;sat=-28;warm=4;c0=18;c25=6;c75=-3;c100=-12;ssh=-10;shi=12;grain=30;vig=12"),
-        mk("Pool blue", "warm=-14;vib=40;skinsat=-15;skinlum=6;hi=-35;con=14;ssh=-25;c25=-3;c75=3"),
+        mk("Film matte", "con=-15;sat=-28;warm=4;c0=18;c25=6;c75=-3;c100=-12;ssh=-10;shi=12;grain=30;vig=12;hh=8,8,0,0,0,0,0,0"),
+        mk("Pool blue", "warm=-14;vib=40;skinsat=-15;skinlum=6;hi=-35;con=14;ssh=-25;c25=-3;c75=3;hh=8,8,0,0,0,0,0,0"),
         mk("Classic B&W", "sat=-100;con=35;clar=20;c0=-4;c25=-4;c75=4;grain=15;vig=20"),
         mk("Skin retouch", "sm=60;tex=-15;skinsat=-8;skinlum=6"),
         mk("Sun-kissed swim", "ev=0.3;con=12;hi=-55;sh=30;warm=12;tint=2;vib=25;skinsat=-6;skinlum=8;sm=15;c0=6;shi=25;vig=10"),
         mk("Bright beach high-key", "ev=0.65;con=-12;hi=-75;sh=50;warm=2;vib=28;sat=-6;skinsat=-10;skinlum=10;c0=10;c100=-5"),
         mk("Window-light glow", "ev=0.15;con=-22;hi=-45;sh=25;warm=8;clar=-28;skinlum=8;sm=25;c0=10;shi=15;mask=1,0.5,0.45,0.5,0.55,80,1,-0.5,0,0,0,0,100,0,0,1"),
-        mk("Low-key portrait", "ev=-0.5;con=30;hi=-30;sh=-22;warm=8;sat=-25;skinsat=-4;skinlum=5;sm=20;clar=10;c0=12;c100=-8;ssh=-12;shi=18;vig=35;mask=1,0.5,0.45,0.38,0.42,75,1,-0.9,0,0,0,0,100,0,0,1"),
+        mk("Low-key portrait", "ev=-0.5;con=30;hi=-30;sh=-22;warm=8;sat=-25;skinsat=-4;skinlum=5;sm=20;clar=10;c0=12;c100=-8;ssh=-12;shi=18;vig=35;mask=1,0.5,0.45,0.38,0.42,75,1,-0.9,0,0,0,0,100,0,0,1;hh=30,30,0,0,0,0,0,0"),
         // 0.7: distinct popular looks
-        mk("Golden-hour glow", "ev=0.15;warm=30;tint=6;vib=20;con=-8;hi=-40;sh=20;clar=-15;c0=12;ssh=25;shi=45;vig=25;sm=10"),
+        mk("Golden-hour glow", "ev=0.15;warm=30;tint=6;vib=20;con=-8;hi=-40;sh=20;clar=-15;c0=12;ssh=25;shi=45;vig=25;sm=10;hh=8,8,0,0,0,0,0,0"),
         mk("Clean bright commercial", "ev=0.45;con=18;hi=-50;sh=35;warm=-2;vib=18;sat=4;tex=15;clar=10;c25=-3;c75=5;skinlum=6"),
-        mk("Dark & dramatic", "ev=-0.6;con=45;hi=-50;sh=-35;sat=-35;clar=30;c0=4;c25=-10;c75=4;c100=-6;ssh=-15;vig=60;grain=10"),
-        mk("Soft matte film", "ev=0.1;con=-25;sat=-20;warm=6;c0=24;c25=8;c75=-4;c100=-16;ssh=-15;shi=20;grain=40;vig=15;clar=-10"),
-        mk("Cinematic teal & orange", "con=25;sat=-10;vib=25;warm=4;hi=-25;sh=10;c0=6;c100=-6;ssh=-55;shi=45;vig=30;skinsat=5"),
+        mk("Dark & dramatic", "ev=-0.6;con=45;hi=-50;sh=-35;sat=-35;clar=30;c0=4;c25=-10;c75=4;c100=-6;ssh=-15;vig=60;grain=10;hh=44,44,0,0,0,0,0,0"),
+        mk("Soft matte film", "ev=0.1;con=-25;sat=-20;warm=6;c0=24;c25=8;c75=-4;c100=-16;ssh=-15;shi=20;grain=40;vig=15;clar=-10;hh=10,10,0,0,0,0,0,0"),
+        mk("Cinematic teal & orange", "con=25;sat=-10;vib=25;warm=4;hi=-25;sh=10;c0=6;c100=-6;ssh=-55;shi=45;vig=30;skinsat=5;hh=8,8,0,0,0,0,0,0"),
         mk("High-contrast B&W", "sat=-100;con=60;clar=35;hi=-20;sh=-20;c0=-6;c25=-8;c75=8;c100=4;grain=25;vig=30"),
         // 0.8.1: Russell's looks
         mk("Phoenix Sun", "hi=-60;sh=30;wh=-10;warm=8;hs=0,-5,0,0,0,0,0,0;hl=0,8,0,0,0,0,0,0;dh=5"),

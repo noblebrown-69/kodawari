@@ -117,6 +117,8 @@ void setFaceProvider(FaceFn fn);
 double skinWeight16(double r, double g, double b);
 // Spot heal/clone onto the original image (before straighten and crop).
 void applySpots(QImage &img, const QVector<Adjust::Spot> &spots);
+void setPreviewHeal(bool on);
+bool previewHeal();
 // Picks a heal source: the nearby patch whose surrounding ring best matches the spot's ring.
 QPointF autoSpotSource(const QImage &img, QPointF centre, double r);
 // Maps a 0..1 point of the developed (straightened + cropped) frame to 0..1 of the original image, and back.

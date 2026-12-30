@@ -54,6 +54,7 @@
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QThreadPool>
+#include <QMetaObject>
 #include <QTimer>
 #include <QProgressBar>
 #include <QMouseEvent>
@@ -1581,7 +1582,62 @@ QImage MainWindow::developed(const Photo &p, const QImage &img) const {
     if (m_cropMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.masks.clear(); }   // show the whole frame
     if (m_healMode) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; a.rot90 = 0; a.flipH = a.flipV = false; a.masks.clear(); }   // spots live in original-image coordinates
     else if (!m_cropMode && m_develop->currentMask() >= 0) { a.cropL = a.cropT = a.cropR = a.cropB = 0; a.angle = 0; a.rot90 = 0; a.flipH = a.flipV = false; }   // so do masks (0.6)
+    const bool healSpots = !a.spots.isEmpty();
+    QString healKey;
+    if (healSpots && !m_before) {
+        healKey = QString::number(p.id) + QLatin1Char('|') + QString::number(img.cacheKey()) + QLatin1Char('|') + p.develop
+                  + (m_clipping ? QStringLiteral("|clip") : QString()) + (m_healMode ? QStringLiteral("|heal") : QString())
+                  + (m_cropMode ? QStringLiteral("|crop") : QString()) + QStringLiteral("|m%1").arg(m_develop->currentMask());
+        if (healKey == m_healConvKey && !m_healConv.isNull()) return m_healConv;
+    }
+    setPreviewHeal(true);
     QImage out = applyAdjust(img, a, photoSeed(p.path));
+    setPreviewHeal(false);
+    if (healSpots && healKey != m_healJobKey) {
+        // Progressive heal: the coarse solve is on screen now; the full-resolution solve runs in the
+        // background and replaces it when it is done, unless the photo or the edit changed meanwhile.
+        m_healJobKey = healKey;
+        const QImage srcCopy = img;
+        const Adjust adj = a;
+        const quint32 sd = photoSeed(p.path);
+        const bool clip = m_clipping && !m_cropMode;
+        MainWindow *self = const_cast<MainWindow *>(this);
+        self->m_healSrc = srcCopy; self->m_healAdj = adj; self->m_healSeed = sd; self->m_healClip = clip;
+        if (!self->m_healTimer) {
+            self->m_healTimer = new QTimer(self);
+            self->m_healTimer->setSingleShot(true);
+            QObject::connect(self->m_healTimer, &QTimer::timeout, self, [self] {
+                const QImage srcCopy = self->m_healSrc;
+                const Adjust adj = self->m_healAdj;
+                const quint32 sd = self->m_healSeed;
+                const bool clip = self->m_healClip;
+                const QString healKey = self->m_healJobKey;
+                self->m_healSrc = QImage();
+                previewPool().start([self, srcCopy, adj, sd, clip, healKey] {
+                QImage full = applyAdjust(srcCopy, adj, sd);
+                QMetaObject::invokeMethod(self, [self, full, clip, healKey] {
+                    if (self->m_healJobKey != healKey) return;
+                    QImage shown = full;
+                    if (clip && !shown.isNull()) {
+                        shown = shown.convertToFormat(QImage::Format_RGB32);
+                        for (int y = 0; y < shown.height(); ++y) {
+                            QRgb *row = reinterpret_cast<QRgb *>(shown.scanLine(y));
+                            for (int x = 0; x < shown.width(); ++x) {
+                                const int r = qRed(row[x]), g = qGreen(row[x]), b = qBlue(row[x]);
+                                if (r >= 253 || g >= 253 || b >= 253) row[x] = qRgb(255, 30, 30);
+                                else if (r <= 2 && g <= 2 && b <= 2) row[x] = qRgb(30, 60, 255);
+                            }
+                        }
+                    }
+                    self->m_healConvKey = healKey;
+                    self->m_healConv = shown;
+                    self->refreshViews();
+                }, Qt::QueuedConnection);
+                });
+            });
+        }
+        self->m_healTimer->start(400);   // wait until clicks pause, so the background solve never slows a click
+    }
     if (m_clipping && !m_cropMode && !out.isNull()) {
         // Clipping overlay: red where a channel is blown, blue where shadows are crushed.
         out = out.convertToFormat(QImage::Format_RGB32);

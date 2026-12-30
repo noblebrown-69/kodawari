@@ -196,6 +196,13 @@ private:
     bool m_healMode = false;          // H: spot heal (shows the whole original frame)
     int m_spotSel = -1;
     void setHealMode(bool on);
+    mutable QString m_healJobKey, m_healConvKey;   // progressive heal: background full-resolution solve
+    mutable QImage m_healConv;
+    mutable QTimer *m_healTimer = nullptr;
+    mutable QImage m_healSrc;
+    mutable Adjust m_healAdj;
+    mutable quint32 m_healSeed = 0;
+    mutable bool m_healClip = false;
     bool m_before = false;            // "\" before/after
     bool m_info = true;               // "I" info overlay
     QVector<int> m_surveyRows;        // source rows shown in survey
