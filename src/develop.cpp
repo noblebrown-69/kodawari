@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <omp.h>
 
 namespace {
 struct Field { const char *key; double Adjust::*member; };
@@ -51,6 +52,7 @@ QStringList LocalAdjust::write(bool) const {
     QStringList out;
     for (const LocalField &f : kLocalFields)
         if (std::abs(this->*f.member) > 1e-6) out << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 6);
+    if (std::abs(bodySmooth - 100.0) > 1e-6) out << QStringLiteral("bsm=") + QString::number(bodySmooth, 'g', 6);
     for (const LocalArray &f : kLocalArrays) {
         const double *v = this->*f.member;
         bool any = false;
@@ -64,6 +66,7 @@ QStringList LocalAdjust::write(bool) const {
 }
 
 bool LocalAdjust::read(const QString &key, const QString &value) {
+    if (key == QLatin1String("bsm")) { bodySmooth = std::clamp(value.toDouble(), 0.0, 100.0); return true; }
     for (const LocalField &f : kLocalFields)
         if (key == QLatin1String(f.key)) {
             const double v = value.toDouble();
@@ -523,10 +526,341 @@ void localContrast(QImage &img, double k, int divisor, bool midtones, const floa
 }
 }
 
+
 namespace {
 AiMaskFn g_ai = nullptr;
 inline double smoothStep(double t) { t = std::clamp(t, 0.0, 1.0); return t * t * (3 - 2 * t); }
 }
+
+namespace {
+FaceFn g_faces = nullptr;
+
+// ---- 0.8.2 three-band skin smoothing -------------------------------------
+// Bands are split in CIE L* with edge-aware guided filters, and the radii
+// follow the subject (face width, else person height), not the megapixels.
+//   fine = L - G(rf)      pores, kept at 1.0
+//   mid  = G(rf) - G(rc)  blotches and bumps, reduced by Smoothness
+//   low  = G(rc)          tone
+inline double srgbToLin(double c) { c /= 65535.0; return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); }
+inline double linToSrgb(double v) { v = std::clamp(v, 0.0, 1.0); return 65535.0 * (v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1 / 2.4) - 0.055); }
+inline double labF(double t) { return t > 0.008856 ? std::cbrt(t) : 7.787 * t + 16.0 / 116; }
+inline double labFInv(double f) { return f > 0.206893 ? f * f * f : (f - 16.0 / 116) / 7.787; }
+
+// Separable box mean, radius r, edge-clamped.
+void boxMean(const std::vector<float> &src, std::vector<float> &dst, int w, int h, int r) {
+    std::vector<float> tmp(src.size());
+    const double inv = 1.0; (void)inv;
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const float *s = src.data() + size_t(y) * w;
+        float *t = tmp.data() + size_t(y) * w;
+        double acc = 0;
+        for (int x = -r; x <= r; ++x) acc += s[std::clamp(x, 0, w - 1)];
+        for (int x = 0; x < w; ++x) {
+            t[x] = float(acc / (2 * r + 1));
+            acc += s[std::clamp(x + r + 1, 0, w - 1)] - s[std::clamp(x - r, 0, w - 1)];
+        }
+    }
+    dst.resize(src.size());
+#pragma omp parallel for schedule(static)
+    for (int x = 0; x < w; ++x) {
+        double acc = 0;
+        for (int y = -r; y <= r; ++y) acc += tmp[size_t(std::clamp(y, 0, h - 1)) * w + x];
+        for (int y = 0; y < h; ++y) {
+            dst[size_t(y) * w + x] = float(acc / (2 * r + 1));
+            acc += tmp[size_t(std::clamp(y + r + 1, 0, h - 1)) * w + x] - tmp[size_t(std::clamp(y - r, 0, h - 1)) * w + x];
+        }
+    }
+}
+
+// Self-guided filter on L* (He et al.), eps in L*^2.
+void guided(const std::vector<float> &I, std::vector<float> &q, int w, int h, int r, float eps) {
+    const size_t n = I.size();
+    std::vector<float> II(n), mI, mII;
+    for (size_t i = 0; i < n; ++i) II[i] = I[i] * I[i];
+    boxMean(I, mI, w, h, r);
+    boxMean(II, mII, w, h, r);
+    std::vector<float> a(n), b(n);
+    for (size_t i = 0; i < n; ++i) {
+        const float var = std::max(0.f, mII[i] - mI[i] * mI[i]);
+        a[i] = var / (var + eps);
+        b[i] = mI[i] - a[i] * mI[i];
+    }
+    std::vector<float> ma, mb;
+    boxMean(a, ma, w, h, r);
+    boxMean(b, mb, w, h, r);
+    q.resize(n);
+    for (size_t i = 0; i < n; ++i) q[i] = ma[i] * I[i] + mb[i];
+}
+
+struct Subject { double size; std::vector<FaceInfo> faces; };
+
+Subject findSubject(const QImage &img) {
+    Subject s{0, {}};
+    if (g_faces) s.faces = g_faces(img);
+    for (const FaceInfo &f : s.faces) s.size = std::max(s.size, f.w);
+    if (s.size < 8 && g_ai) {   // no face: person-mask height
+        const int sw = 256, sh = std::max(1, int(std::lround(256.0 * img.height() / std::max(1, img.width()))));
+        std::vector<float> p = g_ai(2, img, sw, sh, .5, .5);
+        if (p.size() == size_t(sw) * sh) {
+            int top = -1, bot = -1;
+            for (int y = 0; y < sh; ++y) {
+                int cnt = 0;
+                for (int x = 0; x < sw; ++x) cnt += p[size_t(y) * sw + x] > 0.5f;
+                if (cnt >= 2) { if (top < 0) top = y; bot = y; }
+            }
+            if (top >= 0 && bot > top) s.size = double(bot - top + 1) / sh * img.height() * 0.13;   // a face is ~13% of a standing person
+        }
+    }
+    if (s.size < 8) s.size = 0.10 * std::min(img.width(), img.height());
+    return s;
+}
+
+// 1 = fully protected. Eyes (with brows above), lips, from YuNet landmarks.
+std::vector<float> featureProtect(const std::vector<FaceInfo> &faces, int w, int h) {
+    std::vector<float> prot(size_t(w) * h, 0.f);
+    auto ellipse = [&](double cx, double cy, double rx, double ry, double ang) {
+        const double ca = std::cos(ang), sa = std::sin(ang), R = std::max(rx, ry) * 1.6 + 2;
+        for (int y = std::max(0, int(cy - R)); y <= std::min(h - 1, int(cy + R)); ++y)
+            for (int x = std::max(0, int(cx - R)); x <= std::min(w - 1, int(cx + R)); ++x) {
+                const double dx = x + .5 - cx, dy = y + .5 - cy;
+                const double u = (dx * ca + dy * sa) / rx, v = (-dx * sa + dy * ca) / ry;
+                const double d = std::hypot(u, v);           // 1 at the ellipse edge
+                const double p = d <= 1.0 ? 1.0 : d >= 1.22 ? 0.0 : 1.0 - smoothStep((d - 1.0) / 0.22);
+                float &o = prot[size_t(y) * w + x];
+                o = float(std::max(double(o), p));
+            }
+    };
+    for (const FaceInfo &f : faces) {
+        const double ex0 = f.k[0], ey0 = f.k[1], ex1 = f.k[2], ey1 = f.k[3];
+        const double eyeDist = std::max(4.0, std::hypot(ex1 - ex0, ey1 - ey0));
+        const double ang = std::atan2(ey1 - ey0, ex1 - ex0);
+        const double ux = std::cos(ang), uy = std::sin(ang);          // along the eye line
+        double nx = -uy, ny = ux;                                      // perpendicular, pointing up (toward brows)
+        if (ny > 0) { nx = -nx; ny = -ny; }
+        for (int e = 0; e < 2; ++e) {
+            const double cx = f.k[2 * e], cy = f.k[2 * e + 1];
+            ellipse(cx, cy, 0.40 * eyeDist, 0.26 * eyeDist, ang);                                   // eye + lashes
+            ellipse(cx + nx * 0.30 * eyeDist, cy + ny * 0.30 * eyeDist, 0.46 * eyeDist, 0.19 * eyeDist, ang);   // brow
+        }
+        const double mx0 = f.k[6], my0 = f.k[7], mx1 = f.k[8], my1 = f.k[9];
+        const double mw = std::max(4.0, std::hypot(mx1 - mx0, my1 - my0));
+        const double mang = std::atan2(my1 - my0, mx1 - mx0);
+        ellipse((mx0 + mx1) / 2, (my0 + my1) / 2, 0.56 * mw, 0.30 * mw, mang);                     // lips
+        (void)ux; (void)uy;
+    }
+    return prot;
+}
+
+double blockingRatio(const std::vector<float> &L, int w, int h) {
+    double b = 0, i = 0; long nb = 0, ni = 0;
+    for (int y = 0; y < h; ++y)
+        for (int x = 1; x < w; ++x) {
+            const double d = std::abs(L[size_t(y) * w + x] - L[size_t(y) * w + x - 1]);
+            if (x % 8 == 0) { b += d; ++nb; } else { i += d; ++ni; }
+        }
+    return (b / std::max(1L, nb)) / std::max(1e-9, i / std::max(1L, ni));
+}
+
+// Gaussian blur, standard deviation s (Young and van Vliet recursive filter, forward + backward).
+void gaussBlur(const std::vector<float> &src, std::vector<float> &dst, int w, int h, double s) {
+    if (s < 0.3) { dst = src; return; }
+    const double q = s < 2.5 ? 3.97156 - 4.14554 * std::sqrt(1 - 0.26891 * s) : 0.98711 * s - 0.96330;
+    const double b0 = 1.57825 + 2.44413 * q + 1.4281 * q * q + 0.422205 * q * q * q;
+    const double b1 = 2.44413 * q + 2.85619 * q * q + 1.26661 * q * q * q;
+    const double b2 = -(1.4281 * q * q + 1.26661 * q * q * q);
+    const double b3 = 0.422205 * q * q * q;
+    const double B = 1 - (b1 + b2 + b3) / b0;
+    std::vector<float> cur = src;
+    std::vector<double> lines(size_t(2 * omp_get_max_threads()) * w);
+    auto pass = [&](std::vector<float> &v, int len, int n, auto idx) {
+        std::vector<double> line(len), tmp(len);
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < len; ++i) line[i] = v[idx(j, i)];
+            // forward, edge-clamped initial conditions
+            double p1 = line[0], p2 = line[0], p3 = line[0];
+            for (int i = 0; i < len; ++i) {
+                const double o = B * line[i] + (b1 * p1 + b2 * p2 + b3 * p3) / b0;
+                tmp[i] = o; p3 = p2; p2 = p1; p1 = o;
+            }
+            p1 = tmp[len - 1]; p2 = p1; p3 = p1;
+            for (int i = len - 1; i >= 0; --i) {
+                const double o = B * tmp[i] + (b1 * p1 + b2 * p2 + b3 * p3) / b0;
+                line[i] = o; p3 = p2; p2 = p1; p1 = o;
+            }
+            for (int i = 0; i < len; ++i) v[idx(j, i)] = float(line[i]);
+        }
+    };
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const size_t tn = size_t(omp_get_thread_num());
+        double *line = lines.data() + tn * w, *tmp = lines.data() + (tn + size_t(omp_get_max_threads())) * w;
+        float *v = cur.data() + size_t(y) * w;
+        for (int i = 0; i < w; ++i) line[i] = v[i];
+        double p1 = line[0], p2 = p1, p3 = p1;
+        for (int i = 0; i < w; ++i) { const double o = B * line[i] + (b1 * p1 + b2 * p2 + b3 * p3) / b0; tmp[i] = o; p3 = p2; p2 = p1; p1 = o; }
+        p1 = tmp[w - 1]; p2 = p1; p3 = p1;
+        for (int i = w - 1; i >= 0; --i) { const double o = B * tmp[i] + (b1 * p1 + b2 * p2 + b3 * p3) / b0; v[i] = float(o); p3 = p2; p2 = p1; p1 = o; }
+    }
+    // vertical pass (rows are independent across... columns are sequential), parallel over columns
+#pragma omp parallel for schedule(static)
+    for (int x = 0; x < w; ++x) {
+        std::vector<double> tmp(h);
+        double p1 = cur[x], p2 = p1, p3 = p1;
+        for (int y = 0; y < h; ++y) {
+            const double o = B * cur[size_t(y) * w + x] + (b1 * p1 + b2 * p2 + b3 * p3) / b0;
+            tmp[y] = o; p3 = p2; p2 = p1; p1 = o;
+        }
+        p1 = tmp[h - 1]; p2 = p1; p3 = p1;
+        for (int y = h - 1; y >= 0; --y) {
+            const double o = B * tmp[y] + (b1 * p1 + b2 * p2 + b3 * p3) / b0;
+            cur[size_t(y) * w + x] = float(o); p3 = p2; p2 = p1; p1 = o;
+        }
+    }
+    dst.swap(cur);
+}
+
+// Face area: ellipse around each detected face, feathered; 1 = face, 0 = body.
+std::vector<float> faceArea(const std::vector<FaceInfo> &faces, int w, int h) {
+    std::vector<float> fa(size_t(w) * h, 0.f);
+    for (const FaceInfo &f : faces) {
+        const double cx = f.x + f.w / 2, cy = f.y + f.h * 0.52;
+        const double rx = f.w * 0.62, ry = f.h * 0.62;
+        for (int y = std::max(0, int(cy - ry * 1.3)); y <= std::min(h - 1, int(cy + ry * 1.3)); ++y)
+            for (int x = std::max(0, int(cx - rx * 1.3)); x <= std::min(w - 1, int(cx + rx * 1.3)); ++x) {
+                const double d = std::hypot((x + .5 - cx) / rx, (y + .5 - cy) / ry);
+                const double p = d <= 1.0 ? 1.0 : d >= 1.25 ? 0.0 : 1.0 - smoothStep((d - 1.0) / 0.25);
+                float &o = fa[size_t(y) * w + x];
+                o = float(std::max(double(o), p));
+            }
+    }
+    return fa;
+}
+
+// smooth / body: 0..1 strengths for face skin and body skin.
+void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool masked) {
+    const int w = img.width(), h = img.height();
+    if (w < 16 || h < 16) return;
+    const size_t n = size_t(w) * h;
+    const Subject subj = findSubject(img);
+    const double S = subj.size;                       // face width in px (subject-size scale)
+    // Heavy settings (above 60) move the fine/mid split down so more of the mid band is evened out.
+    const double heavy = std::clamp((std::max(smooth, body) - 0.6) / 0.4, 0.0, 1.0);
+    // Floor at one pixel: below that the split sits under the pixel grid and pore-scale detail leaks into the mid band.
+    const double sf = std::max(1.0, S * (0.00285 - 0.00045 * heavy));      // fine/mid split: pores and grain stay below
+    const double scF = std::max(sf * 2, S * 0.0228);   // face mid/low split (blotches, blemishes)
+    const double scB = std::max(scF, S * 0.19);        // body mid/low split (dimples, cellulite)
+
+    std::vector<float> Ls(n), sk(n), lin(3 * n);
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const auto *row = reinterpret_cast<const QRgba64 *>(img.constScanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            const double r = srgbToLin(row[x].red()), g = srgbToLin(row[x].green()), b = srgbToLin(row[x].blue());
+            lin[i] = float(r); lin[n + i] = float(g); lin[2 * n + i] = float(b);
+            Ls[i] = float(116 * labF(0.2126 * r + 0.7152 * g + 0.0722 * b) - 16);
+            sk[i] = float(skinWeight(row[x].red(), row[x].green(), row[x].blue()));
+        }
+    }
+    std::vector<float> Gf, GcF, GcB, skc;
+    gaussBlur(Ls, Gf, w, h, sf);
+    std::vector<float> GfB;
+    gaussBlur(Ls, GfB, w, h, sf * 0.80);
+    gaussBlur(Ls, GcF, w, h, scF);
+    const bool doBody = body > 1e-3;
+    if (doBody) gaussBlur(Ls, GcB, w, h, scB); else GcB = GcF;
+    boxMean(sk, skc, w, h, std::max(1, int(scF)));
+    // Edge gate uses a wide blur so blotches are not mistaken for edges.
+    std::vector<float> Ge;
+    gaussBlur(Ls, Ge, w, h, std::max(2.0, scF));
+    const std::vector<float> prot = featureProtect(subj.faces, w, h);
+    const std::vector<float> fa = faceArea(subj.faces, w, h);
+
+    std::vector<float> edge(n, 0.f);
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            const double gx = Ge[size_t(y) * w + std::min(w - 1, x + 2)] - Ge[size_t(y) * w + std::max(0, x - 2)];
+            const double gy = Ge[size_t(std::min(h - 1, y + 2)) * w + x] - Ge[size_t(std::max(0, y - 2)) * w + x];
+            const double g = std::hypot(gx, gy) / 4;
+            edge[i] = float(std::clamp((g - 1.5) / 2.5, 0.0, 1.0));
+        }
+
+    // Default strength 60 removes the mid band fully on skin; lower strengths leave part of it.
+    const double kF = std::clamp(smooth / 0.6, 0.0, 1.0), kB = std::clamp(body / 0.6, 0.0, 1.0);
+    std::vector<float> out(n), wgt(n);
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            const double mw = map ? double(map[i]) : 1.0;
+            double wt = mw * std::clamp(double(skc[i]) * 1.25, 0.0, 1.0) * (1.0 - prot[i]) * (1.0 - edge[i]);
+            if (skc[i] < 0.02f) wt = 0;
+            // Speculars (sweat, oil, water droplets) above ~95% luminance stay as they are.
+            const double lum8 = std::max({lin[i], lin[n + i], lin[2 * n + i]});
+            if (lum8 > 0.80) wt *= std::clamp((0.90 - lum8) / 0.10, 0.0, 1.0);
+            const double f = subj.faces.empty() ? 0.0 : fa[i];
+            const double k = f * kF + (1 - f) * kB;
+            wgt[i] = float(wt * (k > 0 ? 1 : 0));
+            const double fine = (f * (Ls[i] - Gf[i]) + (1 - f) * (Ls[i] - GfB[i]));
+            const double midF = Gf[i] - GcF[i], midB = GfB[i] - GcB[i];
+            const double mid = f * midF * (1 - kF) + (1 - f) * midB * (1 - kB);
+            const double low = f * GcF[i] + (1 - f) * GcB[i];
+            const double target = low + mid + fine;   // fine kept at 1.0, low (tone, contours) kept
+            out[i] = float(Ls[i] + (target - Ls[i]) * wt);
+        }
+
+    // JPEG blocking gate: if smoothing raised the 8x8 boundary ratio, ease small block seams
+    // inside the smoothed area.
+    const double bIn = blockingRatio(Ls, w, h), bOut = blockingRatio(out, w, h);
+    if (bOut > bIn + 0.002) {
+        const std::vector<float> before = out;
+        std::vector<float> fix = out;
+        for (int y = 0; y < h; ++y)
+            for (int x = 8; x < w; x += 8) {
+                const size_t i = size_t(y) * w + x;
+                const double d = out[i] - out[i - 1];
+                if (std::abs(d) > 2.5) continue;
+                const double m = std::min(wgt[i], wgt[i - 1]);
+                fix[i - 1] = float(fix[i - 1] + 0.5 * d * m);
+                fix[i] = float(fix[i] - 0.5 * d * m);
+            }
+        for (int y = 8; y < h; y += 8)
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y) * w + x, j = i - size_t(w);
+                const double d = out[i] - out[j];
+                if (std::abs(d) > 2.5) continue;
+                const double m = std::min(wgt[i], wgt[j]);
+                fix[j] = float(fix[j] + 0.5 * d * m);
+                fix[i] = float(fix[i] - 0.5 * d * m);
+            }
+        // Keep the correction low-frequency only, so pore-scale detail is not touched.
+        std::vector<float> corr(n), corrB;
+        for (size_t i = 0; i < n; ++i) corr[i] = fix[i] - before[i];
+        gaussBlur(corr, corrB, w, h, 2.0);
+        for (size_t i = 0; i < n; ++i) out[i] = before[i] + corrB[i];
+    }
+
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<QRgba64 *>(img.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * w + x;
+            if (std::abs(out[i] - Ls[i]) < 1e-4f) continue;
+            const double Y0 = labFInv((Ls[i] + 16) / 116.0), Y1 = labFInv((out[i] + 16) / 116.0);
+            const double ratio = Y1 / std::max(Y0, 1e-6);
+            row[x] = QRgba64::fromRgba64(to16(linToSrgb(lin[i] * ratio)), to16(linToSrgb(lin[n + i] * ratio)),
+                                         to16(linToSrgb(lin[2 * n + i] * ratio)), 65535);
+        }
+    }
+    (void)masked;
+}
+
+}  // namespace
+void setFaceProvider(FaceFn fn) { g_faces = fn; }
+
 
 void setAiMaskProvider(AiMaskFn fn) { g_ai = fn; }
 
@@ -724,6 +1058,104 @@ QPointF autoSpotSource(const QImage &src, QPointF c, double r) {
     return bestP;
 }
 
+
+// 0.8.2 Poisson heal: solve Laplace(u) = Laplace(source) inside the spot with
+// u = destination on the boundary (Dirichlet), by red-black SOR. Then match the
+// source grain to the destination ring so healed skin keeps its texture.
+void poissonHeal(QImage &work, const QImage &before, int qx0, int qy0, int qx1, int qy1,
+                 int x0, int y0, int x1, int y1, double cx, double cy, double rp, double sx, double sy,
+                 double inner, double op) {
+    const int W = work.width(), H = work.height();
+    auto srcPix = [&](int x, int y) {
+        const int qx = std::clamp(int(std::lround(x + sx - cx)), qx0, qx1), qy = std::clamp(int(std::lround(y + sy - cy)), qy0, qy1);
+        return reinterpret_cast<const QRgba64 *>(before.constScanLine(qy - qy0))[qx - qx0];
+    };
+    auto dstPix = [&](int x, int y) {
+        return reinterpret_cast<const QRgba64 *>(work.constScanLine(std::clamp(y, 0, H - 1)))[std::clamp(x, 0, W - 1)];
+    };
+    auto ch = [](const QRgba64 &p, int c) { return double(c == 0 ? p.red() : c == 1 ? p.green() : p.blue()); };
+    // The membrane (result - source) is harmonic, hence smooth: solve it on a coarse grid
+    // (spot radius about 16 cells) and upsample. Cost stays small however large the spot.
+    const int st = std::max(1, int(rp / 16));
+    const int gx0 = x0 - st, gy0 = y0 - st;
+    const int gw = (x1 - gx0) / st + 3, gh = (y1 - gy0) / st + 3;
+    const size_t gn = size_t(gw) * gh;
+    std::vector<double> m[3];
+    std::vector<unsigned char> inside(gn, 0);
+    for (int c = 0; c < 3; ++c) m[c].assign(gn, 0.0);
+    auto gpos = [&](int i, int g0) { return g0 + i * st; };
+    for (int j = 0; j < gh; ++j)
+        for (int i = 0; i < gw; ++i) {
+            const size_t k = size_t(j) * gw + i;
+            const int x = gpos(i, gx0), y = gpos(j, gy0);
+            const bool in = std::hypot(x + 0.5 - cx, y + 0.5 - cy) < rp && x > 0 && y > 0 && x < W - 1 && y < H - 1
+                            && i > 0 && j > 0 && i < gw - 1 && j < gh - 1;
+            inside[k] = in ? 1 : 0;
+            if (!in) {
+                const QRgba64 d = dstPix(x, y), s = srcPix(x, y);
+                for (int c = 0; c < 3; ++c) m[c][k] = ch(d, c) - ch(s, c);
+            }
+        }
+    const double omega = 1.7;
+    for (int it = 0; it < 150; ++it)
+        for (int rb = 0; rb < 2; ++rb)
+            for (int j = 1; j < gh - 1; ++j)
+                for (int i = 1 + ((j + rb) & 1); i < gw - 1; i += 2) {
+                    const size_t k = size_t(j) * gw + i;
+                    if (!inside[k]) continue;
+                    for (int c = 0; c < 3; ++c) {
+                        const double v = (m[c][k - 1] + m[c][k + 1] + m[c][k - gw] + m[c][k + gw]) * 0.25;
+                        m[c][k] += omega * (v - m[c][k]);
+                    }
+                }
+    auto membrane = [&](int x, int y, int c) {
+        const double fx = std::clamp(double(x - gx0) / st, 0.0, double(gw - 1)), fy = std::clamp(double(y - gy0) / st, 0.0, double(gh - 1));
+        const int i0 = int(fx), j0 = int(fy), i1 = std::min(gw - 1, i0 + 1), j1 = std::min(gh - 1, j0 + 1);
+        const double tx = fx - i0, ty = fy - j0;
+        const double top = m[c][size_t(j0) * gw + i0] * (1 - tx) + m[c][size_t(j0) * gw + i1] * tx;
+        const double bot = m[c][size_t(j1) * gw + i0] * (1 - tx) + m[c][size_t(j1) * gw + i1] * tx;
+        return top * (1 - ty) + bot * ty;
+    };
+    auto fineStd = [&](bool source) {
+        double s1 = 0, s2 = 0; int cnt = 0;
+        auto L = [&](int xx, int yy) {
+            const QRgba64 p = source ? srcPix(xx, yy) : dstPix(xx, yy);
+            return 0.2126 * p.red() + 0.7152 * p.green() + 0.0722 * p.blue();
+        };
+        for (int y = std::max(1, y0 - int(rp)); y <= std::min(H - 2, y1 + int(rp)); ++y)
+            for (int x = std::max(1, x0 - int(rp)); x <= std::min(W - 2, x1 + int(rp)); ++x) {
+                const double dd = std::hypot(x + 0.5 - cx, y + 0.5 - cy) / rp;
+                const bool pick = source ? dd < 0.8 : (dd > 1.1 && dd < 1.6);
+                if (!pick) continue;
+                const double e = L(x, y) - (L(x - 1, y) + L(x + 1, y) + L(x, y - 1) + L(x, y + 1)) * 0.25;
+                s1 += e; s2 += e * e; ++cnt;
+            }
+        if (cnt < 4) return 0.0;
+        return std::sqrt(std::max(0.0, s2 / cnt - (s1 / cnt) * (s1 / cnt)));
+    };
+    const double gs = fineStd(true), gd = fineStd(false);
+    const double grain = gs > 1e-6 ? std::clamp(gd / gs, 0.5, 2.0) : 1.0;
+    for (int y = y0; y <= y1; ++y) {
+        auto *row = reinterpret_cast<QRgba64 *>(work.scanLine(y));
+        for (int x = x0; x <= x1; ++x) {
+            const double dist = std::hypot(x + 0.5 - cx, y + 0.5 - cy) / rp;
+            if (dist >= 1 || x <= 0 || y <= 0 || x >= W - 1 || y >= H - 1) continue;
+            const double a = op * (dist <= inner ? 1 : 1 - smoothStep((dist - inner) / std::max(1e-6, 1 - inner)));
+            const QRgba64 s = srcPix(x, y);
+            const QRgba64 sl = srcPix(x - 1, y), sr = srcPix(x + 1, y), st_ = srcPix(x, y - 1), sb = srcPix(x, y + 1);
+            double v[3];
+            for (int c = 0; c < 3; ++c) {
+                const double nb = (ch(sl, c) + ch(sr, c) + ch(st_, c) + ch(sb, c)) / 4.0;
+                v[c] = ch(s, c) + membrane(x, y, c) + (grain - 1.0) * (ch(s, c) - nb);
+            }
+            const QRgba64 d = row[x];
+            row[x] = QRgba64::fromRgba64(to16(d.red() * (1 - a) + v[0] * a), to16(d.green() * (1 - a) + v[1] * a),
+                                         to16(d.blue() * (1 - a) + v[2] * a), 65535);
+        }
+    }
+}
+
+
 void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
     if (spots.isEmpty() || img.isNull()) return;
     const bool deep = img.depth() == 64;
@@ -746,6 +1178,10 @@ void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
         const int qx0 = std::clamp(int(x0 + sx - cx), 0, int(W) - 1), qx1 = std::clamp(int(x1 + sx - cx), 0, int(W) - 1);
         const int qy0 = std::clamp(int(y0 + sy - cy), 0, int(H) - 1), qy1 = std::clamp(int(y1 + sy - cy), 0, int(H) - 1);
         const QImage before = work.copy(qx0, qy0, qx1 - qx0 + 1, qy1 - qy0 + 1);
+        if (!sp.clone) {
+            poissonHeal(work, before, qx0, qy0, qx1, qy1, x0, y0, x1, y1, cx, cy, rp, sx, sy, inner, op);
+            continue;
+        }
         for (int y = y0; y <= y1; ++y) {
             auto *row = reinterpret_cast<QRgba64 *>(work.scanLine(y));
             for (int x = x0; x <= x1; ++x) {
@@ -1037,7 +1473,7 @@ void applyLocal(QImage &img, const LocalAdjust &a, const float *M, const Adjust 
     const int shortEdge = qMin(width, height);
     if (a.smooth > 1e-6) {   // masks smooth a little more strongly and over a wider blotch scale (as in 0.8.0)
         const double sm = std::clamp(a.smooth, 0.0, 100.0) / 100;
-        skinSmooth(img, M ? sm : sm * 0.85, M, M ? 1.0 / 25 : 1.0 / 90);
+        skinSmooth3(img, sm, std::clamp(a.bodySmooth, 0.0, 100.0) / 100 * sm, M, M != nullptr);
     }
     if (std::abs(a.clarity) > 1e-6) localContrast(img, a.clarity / 100 * 0.8, qMax(2, shortEdge / 16), true, M);
     if (std::abs(a.texture) > 1e-6) localContrast(img, a.texture / 100 * 0.8, qMax(2, shortEdge / 300), false, M);
@@ -1388,8 +1824,8 @@ QVector<Preset> builtinPresets() {
         mk("Low Key", "ev=-0.5;bk=-20;sh=-10;con=15;vig=-25;warm=6"),
         mk("Hotel Night", "warm=12;tint=2;cg=220,22,0,0,0,0,42,20,0,50,0;grain=20"),
         mk("Classic B&W mixer", "bw=1;bwm=10,15,0,0,0,-5,0,0;con=20;grain=25;gsz=25"),
-        mk("Film Portra", "c0=18;warm=10;sat=-8;cg=120,8,0,0,0,0,0,0,0,50,0;grain=20"),
-        mk("Matte Lace", "c0=12;sat=-15;hs=0,15,0,0,0,0,0,0;con=-8"),
+        mk("Film Portra", "c0=18;warm=10;sat=-8;cg=120,8,0,0,0,0,0,0,0,50,0;grain=20;hh=18,18,0,0,0,0,0,0"),
+        mk("Matte Lace", "c0=12;sat=-15;hs=18,18,0,0,0,0,0,0;con=-8;hh=12,12,0,0,0,0,0,0"),
     };
     // Built-in looks that include a mask keep it; the others never touch masks.
     for (Preset &p : v) if (!p.adjust.masks.isEmpty()) p.groups |= SyncMasks;
@@ -1573,13 +2009,18 @@ QImage sharpenOutputMasked(const QImage &src, double amount, const std::vector<f
             const double skinness = t * t * (3 - 2 * t);          // 1 once the pixel is clearly skin
             const double skinEdge = coarseEdge * (1 - skinness);  // contours keep some sharpening, texture none
             const double wgt = edge * (1 - skinness) + skinEdge * skinness;
+            // Flat dark backgrounds: no sharpening, so JPEG 8x8 blocking is not amplified.
+            const double lum = luma16(p) / 65535.0;
+            const double dark = 1 - smoothStep((lum - 0.06) / 0.14);          // 1 below 6% luma, 0 above 20%
+            const double flat = 1 - coarseEdge;
+            const double darkGate = 1 - dark * flat * (1 - skinness);
             double sum[3] = {0, 0, 0};
             for (int j = 0; j < 3; ++j)
                 for (int ii = -1; ii <= 1; ++ii) {
                     const QRgba64 &q = rows[j][std::clamp(x + ii, 0, w - 1)];
                     sum[0] += q.red(); sum[1] += q.green(); sum[2] += q.blue();
                 }
-            const double kk = k * wgt;
+            const double kk = k * wgt * darkGate;
             o[x] = QRgba64::fromRgba64(to16(p.red() + kk * (p.red() - sum[0] / 9)), to16(p.green() + kk * (p.green() - sum[1] / 9)),
                                        to16(p.blue() + kk * (p.blue() - sum[2] / 9)), 65535);
         }

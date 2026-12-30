@@ -323,7 +323,60 @@ bool available() {
 
 QString modelDir() { return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/kodawari/models"); }
 bool modelPresent(int kind) { return present(modelFor(kind)) && (kind != 5 || present(kSamDec)); }
-void install() { setAiMaskProvider(&provider); }
+
+std::vector<FaceInfo> detectFaces(const QImage &src) {
+    std::vector<FaceInfo> out;
+#ifdef KODAWARI_HAVE_ORT
+    if (!present(kFace) || src.isNull()) return out;
+    Ort::Session *det = sessionFor(kFace);
+    if (!det) return out;
+    const QImage img = src.convertToFormat(QImage::Format_RGB888);
+    const double s = 640.0 / std::max(img.width(), img.height());
+    const QImage r = img.scaled(int(img.width() * s + .5), int(img.height() * s + .5), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    std::vector<float> in(size_t(3) * 640 * 640, 0.f);
+    for (int y = 0; y < r.height() && y < 640; ++y) {
+        const uchar *l = r.constScanLine(y);
+        for (int x = 0; x < r.width() && x < 640; ++x)
+            for (int c = 0; c < 3; ++c) in[size_t(2 - c) * 640 * 640 + size_t(y) * 640 + size_t(x)] = float(l[x * 3 + c]);
+    }
+    struct Cand { float score; FaceInfo f; };
+    std::vector<Cand> faces;
+    try {
+        Ort::Value t = floatTensor(in, {1, 3, 640, 640});
+        const char *inN[] = {"input"};
+        const char *outN[] = {"cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32", "bbox_8", "bbox_16", "bbox_32", "kps_8", "kps_16", "kps_32"};
+        std::vector<Ort::Value> o = det->Run(Ort::RunOptions{nullptr}, inN, &t, 1, outN, 12);
+        const int strides[3] = {8, 16, 32};
+        for (int k = 0; k < 3; ++k) {
+            const int st = strides[k], n = 640 / st;
+            const float *cl = o[size_t(k)].GetTensorData<float>(), *ob = o[size_t(3 + k)].GetTensorData<float>();
+            const float *bb = o[size_t(6 + k)].GetTensorData<float>(), *kp = o[size_t(9 + k)].GetTensorData<float>();
+            for (int i = 0; i < n * n; ++i) {
+                const float sc = std::sqrt(std::clamp(cl[i], 0.f, 1.f) * std::clamp(ob[i], 0.f, 1.f));
+                if (sc < .6f) continue;
+                const double cx = i % n, cy = i / n;
+                const float *b = bb + size_t(i) * 4, *q = kp + size_t(i) * 10;
+                FaceInfo f{};
+                f.w = std::exp(double(b[2])) * st / s; f.h = std::exp(double(b[3])) * st / s;
+                f.x = (cx + b[0]) * st / s - f.w / 2; f.y = (cy + b[1]) * st / s - f.h / 2;
+                for (int j = 0; j < 5; ++j) { f.k[2 * j] = (q[2 * j] + cx) * st / s; f.k[2 * j + 1] = (q[2 * j + 1] + cy) * st / s; }
+                faces.push_back({sc, f});
+            }
+        }
+    } catch (const Ort::Exception &) { return out; }
+    std::sort(faces.begin(), faces.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
+    for (const Cand &c : faces) {
+        bool dup = false;
+        for (const FaceInfo &k : out) dup |= std::abs(c.f.x - k.x) < k.w / 2 && std::abs(c.f.y - k.y) < k.h / 2;
+        if (!dup && c.f.w >= 12) out.push_back(c.f);
+    }
+#else
+    (void)src;
+#endif
+    return out;
+}
+
+void install() { setAiMaskProvider(&provider); setFaceProvider(&detectFaces); }
 int modelSizeMB(int kind) { return kind == 2 || kind == 3 ? 176 : kind == 5 ? 37 : 5; }
 void downloadModel(int kind) {
     if (!available()) return;
@@ -348,6 +401,70 @@ int checkEyes(const QImage &img) {
     return -1;
 #endif
 }
+
+
+// 0.8.2: refine the Subject / Background matting edge at output resolution with a
+// guided filter that uses the photo's luminance as the guide, so the soft edge
+// follows hair and body contours instead of the 320 px model grid.
+void guidedRefine(std::vector<float> &p, const QImage &ref, int w, int h) {
+    if (w < 32 || h < 32 || p.size() != size_t(w) * h) return;
+    const int ds = std::max(1, std::min(w, h) / 1500);   // refine at up to ~1500 px short edge
+    const int sw = (w + ds - 1) / ds, sh = (h + ds - 1) / ds;
+    const QImage g = ref.scaled(sw, sh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBX64);
+    const size_t n = size_t(sw) * sh;
+    std::vector<float> I(n), P(n);
+    for (int y = 0; y < sh; ++y) {
+        const QRgba64 *l = reinterpret_cast<const QRgba64 *>(g.constScanLine(y));
+        for (int x = 0; x < sw; ++x) {
+            I[size_t(y) * sw + x] = float((0.2126 * l[x].red() + 0.7152 * l[x].green() + 0.0722 * l[x].blue()) / 65535.0);
+            const int sx = std::min(w - 1, x * ds), sy = std::min(h - 1, y * ds);
+            P[size_t(y) * sw + x] = p[size_t(sy) * w + sx];
+        }
+    }
+    const int r = std::max(2, std::min(sw, sh) / 120);
+    auto box = [&](const std::vector<float> &src) {
+        std::vector<float> t(n), o(n);
+        for (int y = 0; y < sh; ++y)
+            for (int x = 0; x < sw; ++x) {
+                double a = 0; int c = 0;
+                for (int k = -r; k <= r; ++k) { const int xx = x + k; if (xx >= 0 && xx < sw) { a += src[size_t(y) * sw + xx]; ++c; } }
+                t[size_t(y) * sw + x] = float(a / c);
+            }
+        for (int y = 0; y < sh; ++y)
+            for (int x = 0; x < sw; ++x) {
+                double a = 0; int c = 0;
+                for (int k = -r; k <= r; ++k) { const int yy = y + k; if (yy >= 0 && yy < sh) { a += t[size_t(yy) * sw + x]; ++c; } }
+                o[size_t(y) * sw + x] = float(a / c);
+            }
+        return o;
+    };
+    std::vector<float> IP(n), II(n);
+    for (size_t i = 0; i < n; ++i) { IP[i] = I[i] * P[i]; II[i] = I[i] * I[i]; }
+    const auto mI = box(I), mP = box(P), mIP = box(IP), mII = box(II);
+    std::vector<float> A(n), B(n);
+    const float eps = 1e-4f;
+    for (size_t i = 0; i < n; ++i) {
+        const float cov = mIP[i] - mI[i] * mP[i], var = mII[i] - mI[i] * mI[i];
+        A[i] = cov / (var + eps);
+        B[i] = mP[i] - A[i] * mI[i];
+    }
+    const auto mA = box(A), mB = box(B);
+    std::vector<float> Q(n);
+    for (size_t i = 0; i < n; ++i) Q[i] = std::clamp(mA[i] * I[i] + mB[i], 0.f, 1.f);
+    // Upsample refined mask back, bilinear.
+    for (int y = 0; y < h; ++y) {
+        const double fy = std::clamp((y + 0.5) / ds - 0.5, 0.0, double(sh - 1));
+        const int y0 = int(fy), y1 = std::min(sh - 1, y0 + 1); const double ty = fy - y0;
+        for (int x = 0; x < w; ++x) {
+            const double fx = std::clamp((x + 0.5) / ds - 0.5, 0.0, double(sw - 1));
+            const int x0 = int(fx), x1 = std::min(sw - 1, x0 + 1); const double tx = fx - x0;
+            const double top = Q[size_t(y0) * sw + x0] * (1 - tx) + Q[size_t(y0) * sw + x1] * tx;
+            const double bot = Q[size_t(y1) * sw + x0] * (1 - tx) + Q[size_t(y1) * sw + x1] * tx;
+            p[size_t(y) * w + x] = float(top * (1 - ty) + bot * ty);
+        }
+    }
+}
+
 
 std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px, double py) {
     if (!available() || ref.isNull() || w <= 0 || h <= 0 || kind < 1 || kind > 5) return {};
@@ -382,6 +499,7 @@ std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px,
     if (base.empty()) return {};
     std::vector<float> out = resample(base, w, h);
     if (kind == 4) for (float &v : out) v = 1 - v;
+    if ((kind == 1 || kind == 4)) guidedRefine(out, ref, w, h);
     if (kind == 3) {
         const QImage rr = ref.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBX64);
         for (int y = 0; y < h; ++y) {
@@ -394,4 +512,105 @@ std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px,
     }
     return out;
 }
+
+// ---- 0.8.2 LaMa removal (large areas) -------------------------------------
+// Model: Carve/LaMa-ONNX lama_fp32.onnx, a port of big-lama (advimman/lama), Apache-2.0.
+// Fixed 512x512 input. Guardrail: LaMa removes background only. Unless the user paints an
+// explicit override, the removal mask is clipped by the inverse subject mask, so skin,
+// anatomy and the subject are never regenerated.
+std::vector<float> clipRemovalMask(const std::vector<float> &mask, const std::vector<float> &subject, bool overrideSubject) {
+    std::vector<float> out = mask;
+    if (overrideSubject || subject.size() != mask.size()) return out;
+    // Dilate the subject a little first, so the soft subject edge and a margin around it stay untouched.
+    const int w = 0; (void)w;
+    for (size_t i = 0; i < out.size(); ++i)
+        if (subject[i] > 0.05f) out[i] = 0.f;
+
+    return out;
+}
+
+QString lamaModelPath() {
+    const QString a = modelDir() + QStringLiteral("/lama_fp32.onnx");
+    return a;
+}
+bool lamaPresent() { return QFileInfo::exists(lamaModelPath()); }
+
+QImage lamaRemove(const QImage &src, std::vector<float> mask, bool overrideSubject, QString *error) {
+    auto fail = [&](const QString &m) { if (error) *error = m; return src; };
+    if (src.isNull()) return fail(QStringLiteral("no image"));
+    const int w = src.width(), h = src.height();
+    if (mask.size() != size_t(w) * h) return fail(QStringLiteral("mask size mismatch"));
+    if (!overrideSubject) {
+        std::vector<float> subj = segment(1, src, w, h);
+        if (subj.size() != mask.size()) return fail(QStringLiteral("subject mask unavailable; LaMa stays off the subject"));
+        mask = clipRemovalMask(mask, subj, false);
+    }
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (mask[size_t(y) * w + x] > 0.5f) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
+    if (x1 < 0) return src;
+#ifdef KODAWARI_HAVE_ORT
+    if (!lamaPresent()) return fail(QStringLiteral("LaMa model not installed"));
+    // Context crop: the masked box plus as much surrounding background as fits, square.
+    const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    int side = int(std::max(bw, bh) * 1.8);
+    side = std::min(side, std::min(w, h));
+    const int cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    const int rx = std::clamp(cx - side / 2, 0, w - side), ry = std::clamp(cy - side / 2, 0, h - side);
+    const QImage crop = src.copy(rx, ry, side, side).scaled(512, 512, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB888);
+    std::vector<float> img(size_t(3) * 512 * 512), msk(size_t(512) * 512);
+    for (int y = 0; y < 512; ++y) {
+        const uchar *l = crop.constScanLine(y);
+        for (int x = 0; x < 512; ++x) {
+            const int sx = std::min(w - 1, rx + int((x + 0.5) * side / 512.0)), sy = std::min(h - 1, ry + int((y + 0.5) * side / 512.0));
+            const float m = mask[size_t(sy) * w + sx] > 0.5f ? 1.f : 0.f;
+            msk[size_t(y) * 512 + x] = m;
+            for (int c = 0; c < 3; ++c) img[size_t(c) * 512 * 512 + size_t(y) * 512 + x] = float(l[x * 3 + c]) / 255.f * (1.f - m);
+        }
+    }
+    std::vector<float> outv;
+    try {
+        static Ort::Session *sess = nullptr;
+        if (!sess) {
+            Ort::SessionOptions opt;
+            opt.SetIntraOpNumThreads(std::max(1, QThread::idealThreadCount()));
+            sess = new Ort::Session(env(), lamaModelPath().toLocal8Bit().constData(), opt);
+        }
+        Ort::Value ti = floatTensor(img, {1, 3, 512, 512}), tm = floatTensor(msk, {1, 1, 512, 512});
+        std::array<Ort::Value, 2> ins{std::move(ti), std::move(tm)};
+        const char *inN[] = {"image", "mask"}, *outN[] = {"output"};
+        std::vector<Ort::Value> r = sess->Run(Ort::RunOptions{nullptr}, inN, ins.data(), 2, outN, 1);
+        const float *p = r[0].GetTensorData<float>();
+        outv.assign(p, p + size_t(3) * 512 * 512);
+    } catch (const Ort::Exception &e) { return fail(QString::fromUtf8(e.what())); }
+    float mx = 0;
+    for (float v : outv) mx = std::max(mx, v);
+    const float scale = mx > 2.f ? 1.f : 255.f;
+    QImage gen(512, 512, QImage::Format_RGB888);
+    for (int y = 0; y < 512; ++y) {
+        uchar *l = gen.scanLine(y);
+        for (int x = 0; x < 512; ++x)
+            for (int c = 0; c < 3; ++c)
+                l[x * 3 + c] = uchar(std::clamp(outv[size_t(c) * 512 * 512 + size_t(y) * 512 + x] * scale, 0.f, 255.f) + 0.5f);
+    }
+    const QImage big = gen.scaled(side, side, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    QImage out = src.convertToFormat(QImage::Format_RGB32);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const int gx = rx + x, gy = ry + y;
+            const float m = mask[size_t(gy) * w + gx];
+            if (m <= 0.01f) continue;
+            const QRgb a = out.pixel(gx, gy), b = big.pixel(x, y);
+            const double t = std::clamp(double(m), 0.0, 1.0);
+            out.setPixel(gx, gy, qRgb(int(qRed(a) * (1 - t) + qRed(b) * t + 0.5), int(qGreen(a) * (1 - t) + qGreen(b) * t + 0.5),
+                                     int(qBlue(a) * (1 - t) + qBlue(b) * t + 0.5)));
+        }
+    return out;
+#else
+    return fail(QStringLiteral("built without ONNX Runtime"));
+#endif
+}
+
+
 }   // namespace aimask

@@ -6,6 +6,7 @@
 #include <QString>
 #include <functional>
 #include <vector>
+#include "develop.h"
 
 namespace aimask {
 bool available();                       // built with ONNX Runtime
@@ -28,4 +29,11 @@ std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px 
 // 0 no face large enough to judge, 1 eyes open, 2 blink (some face has both eyes closed).
 int checkEyes(const QImage &img);
 bool eyeModelsPresent();
+// Faces with landmarks (YuNet), empty when the model is missing. Pixel coords in img.
+std::vector<FaceInfo> detectFaces(const QImage &img);
+// 0.8.2 LaMa removal for large background areas (Carve/LaMa-ONNX, Apache-2.0).
+// Guardrail: unless overrideSubject, the mask is clipped by the inverse subject mask.
+std::vector<float> clipRemovalMask(const std::vector<float> &mask, const std::vector<float> &subject, bool overrideSubject);
+bool lamaPresent();
+QImage lamaRemove(const QImage &src, std::vector<float> mask, bool overrideSubject, QString *error = nullptr);
 }
