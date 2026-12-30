@@ -7,6 +7,32 @@ darktable read.
 
 ![grid](docs/screenshots/grid.png)
 
+## 0.8: quick wins for retouching
+- **Export matches the loupe.** Spots and masks are applied in the order the loupe uses, so a heal or
+  mask on a cropped, straightened photo lands in the same place in the export. The self-test renders
+  photo A both ways: the difference is 0.000 levels (0.7 put 217,844 pixels off by more than 8).
+- **Crop tools.** Rotate 90° left or right, flip horizontal or vertical, aspect ratios 2:3, 9:16 and
+  custom (w:h), **X** swaps portrait and landscape while cropping, **O** cycles the overlay (thirds,
+  golden ratio, diagonals, grid), straighten in 0.01° steps, and a live output-size readout that warns
+  when the short side is under 1080 px.
+- **Effects panel.** Vignette amount, midpoint, roundness, feather and highlight priority; grain amount,
+  size and roughness (luminance only); split toning with shadow and highlight hue and a balance slider.
+  Photos edited in 0.7 look the same.
+- **Histogram and clipping.** A live RGB histogram with clipped-pixel percentages; **J** paints clipped
+  highlights red and clipped shadows blue.
+- **Batch editing.** Copy and paste settings with a checkbox picker (Ctrl+Shift+C / Ctrl+Shift+V),
+  **Sync** across the selected photos (Ctrl+Shift+S), an **Auto Sync** toggle that carries each edit to
+  the other selected photos, and **Previous** (Ctrl+Alt+V). Crop, spots and masks are unchecked by
+  default, so each photo keeps its own. All of it is undoable in one step. The **Batch** toolbar menu
+  lists these.
+- **Export presets.** IG feed 1080×1350 (q90, sRGB), IG Stories 1080×1920, X (2048 px long edge),
+  Web 2500, full-size JPEG and 16-bit TIFF. GPS is removed by default and copyright is kept; screen
+  output sharpening skips skin, so smoothed skin stays smooth. Batch export shows a progress bar.
+- **Develop sidebar.** The section menu above the sliders jumps straight to Effects, Crop or any other
+  section; the controls also scroll. Export file names use a template, by default {name}_{profile};
+  {preset} is the same as {profile}. TIFF exports keep the artist and copyright too.
+- Design and retoucher notes: docs/DESIGN-v0.8.md and docs/RETOUCH-SPEC-v0.8.md.
+
 ## 0.7: easier to use
 - **Rate by clicking.** Every grid thumbnail and the single-photo bar show 5 stars: click one to rate,
   click the same star again to clear (keys 1–5 and 0 still work; a first-run tip says so).

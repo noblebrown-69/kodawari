@@ -41,6 +41,7 @@ QString exportBaseName(const QString &tmpl, const Photo &p, const ExportProfile 
     s.replace(QLatin1String("{date}"), date);
     s.replace(QLatin1String("{seq}"), QStringLiteral("%1").arg(seq, 4, 10, QChar('0')));
     s.replace(QLatin1String("{profile}"), profile.name.toLower());
+    s.replace(QLatin1String("{preset}"), profile.name.toLower());
     s.replace(QLatin1String("{rating}"), QString::number(p.rating));
     for (QChar &c : s)
         if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c.unicode() < 32) c = '_';
@@ -114,7 +115,38 @@ bool writeTiff16(const QString &path, const QImage &src, const QByteArray &icc, 
     auto u32 = [&hdr](quint32 v) { for (int i = 0; i < 4; ++i) hdr.append(char((v >> (8 * i)) & 0xff)); };
     const QByteArray software("Kodawari " KODAWARI_VERSION);
     struct Tag { quint16 id, type; quint32 count, value; };
-    const quint32 nTags = 15 + (icc.isEmpty() ? 0 : 1);
+    struct Credit { quint16 id; QByteArray text; quint32 value = 0; };
+    QVector<Credit> credits;
+    // Only artist (315) and copyright (33432) are copied; GPS and all other pointers are left out.
+    if (exifTiff.size() >= 8 && (exifTiff.startsWith("II") || exifTiff.startsWith("MM"))) {
+        const bool le = exifTiff[0] == 'I';
+        auto get = [&](qint64 o, int n) -> quint32 {
+            if (o < 0 || o + n > exifTiff.size()) return 0;
+            quint32 v = 0;
+            for (int i = 0; i < n; ++i) v |= quint32(uchar(exifTiff[o + (le ? i : n - 1 - i)])) << (8 * i);
+            return v;
+        };
+        const qint64 ifd = get(4, 4);
+        const int n = int(get(ifd, 2));
+        for (int i = 0; i < n; ++i) {
+            const qint64 e = ifd + 2 + qint64(i) * 12;
+            if (e + 12 > exifTiff.size()) break;
+            const quint32 id = get(e, 2), count = get(e + 4, 4);
+            if ((id != 315 && id != 33432) || get(e + 2, 2) != 2 || count == 0 || count > 65536) continue;
+            const qint64 off = count <= 4 ? e + 8 : qint64(get(e + 8, 4));
+            if (off + count > exifTiff.size()) continue;
+            QByteArray text = exifTiff.mid(off, count);
+            const qsizetype nul = text.indexOf('\0');
+            if (nul >= 0) text.truncate(nul);
+            if (text.isEmpty()) continue;
+            text.append('\0');
+            bool seen = false;
+            for (const Credit &c : credits) seen |= c.id == id;
+            if (!seen) credits.push_back({quint16(id), text});
+        }
+        std::sort(credits.begin(), credits.end(), [](const Credit &x, const Credit &y) { return x.id < y.id; });
+    }
+    const quint32 nTags = 15 + (icc.isEmpty() ? 0 : 1) + quint32(credits.size());
     // Layout: header (8), IFD, then out-of-line values, then the pixels.
     quint32 at = 8 + 2 + nTags * 12 + 4;
     const quint32 bpsOff = at; at += 6;
@@ -123,12 +155,22 @@ bool writeTiff16(const QString &path, const QImage &src, const QByteArray &icc, 
     const quint32 swLen = quint32(software.size() + 1);
     const quint32 swOff = at; at += swLen + (swLen & 1);
     const quint32 iccOff = at; at += quint32(icc.size()) + quint32(icc.size() & 1);
+    for (Credit &c : credits) {
+        if (c.text.size() <= 4) {
+            for (int i = 0; i < c.text.size(); ++i) c.value |= quint32(uchar(c.text[i])) << (8 * i);
+        } else {
+            c.value = at;
+            at += quint32(c.text.size()) + quint32(c.text.size() & 1);
+        }
+    }
     const quint32 dataOff = at;
     QVector<Tag> tags = {
         {256, 4, 1, w}, {257, 4, 1, h}, {258, 3, 3, bpsOff}, {259, 3, 1, 1}, {262, 3, 1, 2},
         {273, 4, 1, dataOff}, {274, 3, 1, 1}, {277, 3, 1, 3}, {278, 4, 1, h}, {279, 4, 1, quint32(pixelBytes)},
         {282, 5, 1, xresOff}, {283, 5, 1, yresOff}, {284, 3, 1, 1}, {296, 3, 1, 2}, {305, 2, swLen, swOff}};
+    for (const Credit &c : credits) tags.push_back({c.id, 2, quint32(c.text.size()), c.value});
     if (!icc.isEmpty()) tags.push_back({34675, 7, quint32(icc.size()), iccOff});
+    std::sort(tags.begin(), tags.end(), [](const Tag &x, const Tag &y) { return x.id < y.id; });
     hdr.append("II", 2); u16(42); u32(8);
     u16(nTags);
     for (const Tag &t : tags) {
@@ -140,6 +182,7 @@ bool writeTiff16(const QString &path, const QImage &src, const QByteArray &icc, 
     u32(300); u32(1); u32(300); u32(1);
     hdr.append(software); hdr.append('\0'); if (swLen & 1) hdr.append('\0');
     hdr.append(icc); if (icc.size() & 1) hdr.append('\0');
+    for (const Credit &c : credits) if (c.text.size() > 4) { hdr.append(c.text); if (c.text.size() & 1) hdr.append('\0'); }
     if (quint32(hdr.size()) != dataOff) return false;
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly) || f.write(hdr) != hdr.size()) return false;
@@ -221,7 +264,7 @@ QString exportPhoto(const Photo &p, const ExportProfile &profile, const QString 
     QString out = base + ext;
     for (int n = 2; QFileInfo::exists(out); ++n) out = base + '-' + QString::number(n) + ext;
     if (tiff) {
-        if (!writeTiff16(out, img, img.colorSpace().iccProfile())) return fail(QStringLiteral("cannot write TIFF"));
+        if (!writeTiff16(out, img, img.colorSpace().iccProfile(), exportExif(p.path, profile.stripGps))) return fail(QStringLiteral("cannot write TIFF"));
     } else {
         if (!img.save(out, "JPEG", profile.quality)) return fail(QStringLiteral("cannot write JPEG"));
         insertJpegExif(out, exportExif(p.path, profile.stripGps));

@@ -277,20 +277,7 @@ QImage applyOrientation(QImage img, const Adjust &a) {
 // Maps 0..1 original coordinates to 0..1 oriented coordinates, and back.
 QPointF orientPoint(const Adjust &a, QPointF p, bool inverse) {
     const int rot = ((a.rot90 % 4) + 4) % 4;
-    auto fwd = [&](QPointF q) {
-        if (a.flipH) q.setX(1 - q.x());
-        if (a.flipV) q.setY(1 - q.y());
-        for (int i = 0; i < rot; ++i) q = QPointF(1 - q.y(), q.x());
-        return q;
-    };
-    auto back = [&](QPointF q) {
-        for (int i = 0; i < rot; ++i) q = QPointF(q.y(), 1 - q.x());
-        if (a.flipV) q.setY(1 - q.y());
-        if (a.flipH) q.setX(1 - q.x());
-        return q;
-    };
-    // NB: orientation order is rotate first? Keep consistent with applyOrientation: rotate, then mirror.
-    (void)fwd; (void)back;
+    // Same order as applyOrientation: rotate, then mirror.
     auto f2 = [&](QPointF q) {
         for (int i = 0; i < rot; ++i) q = QPointF(1 - q.y(), q.x());
         if (a.flipH) q.setX(1 - q.x());

@@ -1187,7 +1187,7 @@ int runSelfTest(const QString &samplesDir) {
         const QString synPath = tmp.filePath("exportorder.jpg");
         syn.save(synPath, "JPEG", 98);
         QVector<QPair<QString, QString>> cases{{synPath, QStringLiteral("synthetic")}};
-        const QString photoA = QStringLiteral("~/.cache/kodawari-audit/full/A_orig.jpg");
+        const QString photoA = QDir::homePath() + QStringLiteral("/.cache/kodawari-audit/full/A_orig.jpg");
         if (QFileInfo::exists(photoA)) cases << qMakePair(photoA, QStringLiteral("audit photo A"));
         for (const auto &c : cases) {
             QImageReader rd(c.first); rd.setAutoTransform(true);
@@ -1285,7 +1285,7 @@ int runSelfTest(const QString &samplesDir) {
                   && exportSize(QSize(800, 600), 2048, 0, 0) == QSize(800, 600), "export sizes: exact box, long edge, never upscaled");
 
         // Metadata: GPS stripped by default, copyright kept.
-        const QString meta = QStringLiteral("~/.cache/kodawari-080/gps/gps_test.jpg");
+        const QString meta = QDir::homePath() + QStringLiteral("/.cache/kodawari-080/gps/gps_test.jpg");
         if (QFileInfo::exists(meta)) {
             Photo mp; mp.path = meta; mp.develop = QStringLiteral("ev=0.1");
             ExportProfile xp; xp.name = QStringLiteral("meta"); xp.quality = 90;
@@ -1298,6 +1298,23 @@ int runSelfTest(const QString &samplesDir) {
             const QString t1 = tags(o1), t2 = tags(o2);
             check(!t1.contains("GPSLatitude") && t1.contains("Test Copyright") && t1.contains("samsung") && t2.contains("GPSLatitude"),
                   "export strips GPS by default and keeps copyright and camera; GPS kept when asked");
+            const QString art = tmp.filePath("artist.jpg");
+            QFile::copy(meta, art);
+            QProcess ex;
+            ex.start("exiftool", {"-q", "-overwrite_original", "-Artist=Test Artist", "-Copyright=TC", art});
+            ex.waitForFinished(15000);
+            ExportProfile tp = xp;
+            tp.name = QStringLiteral("tiff"); tp.format = QStringLiteral("tiff16"); tp.stripGps = true;
+            tp.nameTemplate = QStringLiteral("{name}_{preset}");
+            const QString tif1 = exportPhoto(mp, tp, tmp.filePath("metaTiff1"));
+            Photo ap = mp; ap.path = art;
+            const QString tif2 = exportPhoto(ap, tp, tmp.filePath("metaTiff2"));
+            auto cred = [](const QString &f) { QProcess pr; pr.start("exiftool", {"-s", "-GPS:all", "-Copyright", "-Artist", "-BitsPerSample", f});
+                pr.waitForFinished(15000); return QString::fromUtf8(pr.readAllStandardOutput()); };
+            const QString c1 = cred(tif1), c2 = cred(tif2);
+            check(tif1.endsWith("gps_test_tiff.tif") && c1.contains("Test Copyright") && c2.contains("Test Artist") && c2.contains("TC")
+                      && !c1.contains("GPS") && !c2.contains("GPS") && c1.contains("16 16 16") && c2.contains("16 16 16") && QFileInfo(tif1).size() > 1000 && QFileInfo(tif2).size() > 1000,
+                  "TIFF export keeps copyright and artist, strips GPS, and uses the filename template");
         } else std::printf("note  metadata test photo missing\n");
 
         // Skin-safe sharpening: skin changes less than the plain sharpen, edges still sharpen.

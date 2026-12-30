@@ -339,6 +339,7 @@ QWidget *MainWindow::buildLoupe() {
                 if ((ch > cw) != portrait) swapCropOrientation(a, frame);
             }
         }, true);
+        m_loupe->setAspect(ratio);
         updateCropReadout();
     });
     connect(m_develop, &DevelopPanel::autoWhiteBalanceRequested, this, [this] { autoAdjust(true); });
@@ -1452,7 +1453,8 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
             return false;
         }
         if (qobject_cast<QComboBox *>(focus)) return false;
-        if (k->modifiers() & (Qt::AltModifier | Qt::MetaModifier)) return false;
+        if (k->modifiers() & Qt::MetaModifier) return false;
+        if ((k->modifiers() & Qt::AltModifier) && !(k->key() == Qt::Key_V && (k->modifiers() & Qt::ControlModifier))) return false;   // Ctrl+Alt+V = Previous
         return handleKey(k->key(), k->modifiers());
     }
     return QMainWindow::eventFilter(obj, ev);
@@ -1538,6 +1540,7 @@ void MainWindow::editDevelop(const std::function<void(Adjust &)> &fn, bool newUn
     const QString s = a.serialize();
     edit([s](Photo &p) { p.develop = s; }, false, newUndoStep);
     m_develop->setAdjust(a);
+    if (m_cropMode) m_loupe->setCropRect(QRectF(QPointF(a.cropL / 100, a.cropT / 100), QPointF(1 - a.cropR / 100, 1 - a.cropB / 100)));
 }
 
 QImage MainWindow::currentBase() const {
@@ -1742,7 +1745,7 @@ void MainWindow::cropAction(int action) {
         const QSizeF frame = fs.isEmpty() ? QSizeF(m_loupe->imageSize()) : QSizeF(developedSize(g, fs));
         editDevelop([frame](Adjust &x) { swapCropOrientation(x, frame); }, true);
         const double asp = m_loupe->tool() == ImageView::Tool::Crop ? m_develop->aspect() : 0;
-        if (asp > 0) m_loupe->setAspect(asp > 1 ? 1 / asp : asp);   // keep the drag constraint in the new orientation
+        if (asp > 0) m_loupe->setAspect(asp);   // dragCrop keeps the current crop's portrait or landscape orientation
     } else {
         editDevelop([action](Adjust &a) {
             if (action == 0) a.rot90 = (a.rot90 + 3) % 4;
@@ -1751,6 +1754,8 @@ void MainWindow::cropAction(int action) {
             else if (action == 3) a.flipV = !a.flipV;
         }, true);
     }
+    const Adjust now = Adjust::parse(m_model->photo(sourceRow(currentProxyRow())).develop);
+    if (m_cropMode) m_loupe->setCropRect(QRectF(QPointF(now.cropL / 100, now.cropT / 100), QPointF(1 - now.cropR / 100, 1 - now.cropB / 100)));
     updateCropReadout();
 }
 
@@ -2321,6 +2326,13 @@ bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
         return true;
     }
     if (verb == "presetshot") { browsePresets(arg.section(',', 0, 0).toInt(), arg.section(',', 1)); return true; }
+    if (verb == "section") {   // section:<text>  jump the develop sidebar to a section
+        auto *c = m_develop->findChild<QComboBox *>(QStringLiteral("developSections"));
+        if (!c) return false;
+        for (int i = 0; i < c->count(); ++i)
+            if (c->itemText(i).contains(arg, Qt::CaseInsensitive)) { c->setCurrentIndex(i); Q_EMIT c->activated(i); return true; }
+        return false;
+    }
     if (verb == "mask") { m_develop->selectMask(arg.toInt()); return true; }
     if (verb == "drag") {   // drag:x0,y0,x1,y1,steps  real mouse events on the loupe (0..1 of the widget)
         const QStringList f = arg.split(',');

@@ -8,7 +8,7 @@ struct ExportProfile {
     int longEdge = 0;       // 0 = full size
     int quality = 90;
     QString watermark;      // empty = none
-    QString nameTemplate = QStringLiteral("{name}_{profile}");   // {name} {date} {seq} {profile} {rating}
+    QString nameTemplate = QStringLiteral("{name}_{profile}");   // {name} {date} {seq} {profile} (or {preset}) {rating}
     int sharpen = 0;        // output sharpening 0..100
     QString format = QStringLiteral("jpeg");      // "jpeg" or "tiff16"
     QString colour = QStringLiteral("srgb");      // "srgb" or "adobergb" (ICC embedded)
@@ -33,6 +33,7 @@ QString exportPhoto(const Photo &p, const ExportProfile &profile, const QString 
 // Draws a PNG watermark (keeps its alpha) at a 3x3 grid position.
 void drawImageWatermark(QImage &img, const QImage &mark, int pos, int sizePct, int opacityPct);
 // Baseline uncompressed 16-bit RGB TIFF with an embedded ICC profile (no Qt plugin needed).
+// From exifTiff only Artist and Copyright are written.
 bool writeTiff16(const QString &path, const QImage &img, const QByteArray &icc, const QByteArray &exifTiff = {});
 // The source photo's EXIF as a TIFF block, with the orientation reset (pixels are already upright) and,
 // when stripGps, without the GPS block and XMP GPS tags. Empty when the source has none.

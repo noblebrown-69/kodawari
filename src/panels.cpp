@@ -4,6 +4,7 @@
 #include <QProgressBar>
 #include <QFrame>
 #include <QScrollArea>
+#include <QScrollBar>
 #include "photomodel.h"
 #include "theme.h"
 #include <QCheckBox>
@@ -322,7 +323,7 @@ QString plainTip(const QString &label) {
 }
 
 DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
-    setFixedWidth(290);
+    setFixedWidth(370);
     setFocusPolicy(Qt::NoFocus);
     auto *v = new QVBoxLayout(this);
     v->setContentsMargins(12, 10, 12, 10);
@@ -380,14 +381,23 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     connect(m_cropBtn, &QPushButton::toggled, this, &DevelopPanel::cropToolToggled);
     connect(m_aspectBox, &QComboBox::currentIndexChanged, this, [this] { Q_EMIT aspectChanged(aspect()); });
     {
-        auto *cr = new QHBoxLayout;
+        auto *cr = new QGridLayout;
+        cr->setSpacing(4);
         auto mk2 = [](const QString &t, const QString &tip) { auto *b = new QPushButton(t); b->setFocusPolicy(Qt::NoFocus); b->setToolTip(tip); return b; };
-        QPushButton *rl = mk2(QStringLiteral("⟲ Left"), QStringLiteral("Rotate 90° counter-clockwise")),
-                    *rr = mk2(QStringLiteral("⟳ Right"), QStringLiteral("Rotate 90° clockwise")),
+        QPushButton *rl = mk2(QStringLiteral("Rotate left"), QStringLiteral("Rotate 90° counter-clockwise")),
+                    *rr = mk2(QStringLiteral("Rotate right"), QStringLiteral("Rotate 90° clockwise")),
                     *fh = mk2(QStringLiteral("Flip H"), QStringLiteral("Mirror left to right")),
                     *fv = mk2(QStringLiteral("Flip V"), QStringLiteral("Mirror top to bottom")),
-                    *sw = mk2(QStringLiteral("Swap  X"), QStringLiteral("Swap portrait and landscape (X while cropping)"));
-        for (QPushButton *b : {rl, rr, fh, fv, sw}) cr->addWidget(b);
+                    *sw = mk2(QStringLiteral("Swap X"), QStringLiteral("Swap portrait and landscape (X while cropping)"));
+        {
+            int k = 0;
+            for (QPushButton *b : {rl, rr, sw, fh, fv}) {
+                b->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+                cr->addWidget(b, k / 3, k % 3);
+                ++k;
+            }
+            for (int c = 0; c < 3; ++c) cr->setColumnStretch(c, 1);
+        }
         v->addLayout(cr);
         connect(rl, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(0); });
         connect(rr, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(1); });
@@ -395,6 +405,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         connect(fv, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(3); });
         connect(sw, &QPushButton::clicked, this, [this] { Q_EMIT cropAction(4); });
         m_cropInfo = new QLabel(QStringLiteral("Output: —"));
+        m_cropInfo->setWordWrap(true);
         m_cropInfo->setToolTip(QStringLiteral("Size of the exported photo in pixels after crop, straighten and rotate"));
         v->addWidget(m_cropInfo);
     }
@@ -406,6 +417,14 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setFocusPolicy(Qt::NoFocus);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setObjectName(QStringLiteral("developScroll"));
+    auto *sections = new QComboBox;
+    sections->setObjectName(QStringLiteral("developSections"));
+    sections->setFocusPolicy(Qt::NoFocus);
+    sections->addItem(QStringLiteral("Go to section… (scroll for more)"));
+    sections->setToolTip(QStringLiteral("Jump to a section of the develop controls, such as Effects or Crop. You can also scroll the controls."));
+    v->addWidget(sections);
     auto *inner = new QWidget;
     auto *grid = new QGridLayout(inner);
     grid->setContentsMargins(0, 0, 8, 0);
@@ -465,6 +484,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         if (d.section) {
             auto *sec = new QLabel(QString::fromUtf8(d.section));
             sec->setStyleSheet(QStringLiteral("color:#8a8cff; font-size:8pt; letter-spacing:1px; margin-top:6px;"));
+            sec->setProperty("developSection", true);
             grid->addWidget(sec, r++, 0, 1, 2);
         }
         auto *name = new QLabel(QString::fromUtf8(d.label));
@@ -646,9 +666,33 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     grid->addLayout(srow, r++, 0, 1, 2);
     connect(delSpot, &QPushButton::clicked, this, &DevelopPanel::deleteSpotRequested);
     connect(clrSpots, &QPushButton::clicked, this, &DevelopPanel::clearSpotsRequested);
+    // Keep the controls inside the sidebar, so the numeric values beside the sliders stay visible.
+    for (QLabel *l : inner->findChildren<QLabel *>())
+        if (l->text().startsWith(QStringLiteral("PERSON (")) || l->text().startsWith(QStringLiteral("LOCAL ("))) l->setWordWrap(true);
+    for (QPushButton *b : inner->findChildren<QPushButton *>()) {
+        b->setMinimumWidth(std::min(b->minimumSizeHint().width(), 64));
+        QSizePolicy sp = b->sizePolicy(); sp.setHorizontalPolicy(QSizePolicy::Preferred);
+        b->setSizePolicy(sp);
+    }
+    grid->setColumnStretch(0, 1);
+    grid->setColumnStretch(1, 0);
     refreshMasks();
     scroll->setWidget(inner);
     v->addWidget(scroll, 1);
+    for (int i = 0; i < grid->count(); ++i) {
+        auto *sec = qobject_cast<QLabel *>(grid->itemAt(i)->widget());
+        if (sec && sec->property("developSection").toBool()) {
+            sec->setObjectName(QStringLiteral("developSection%1").arg(sections->count()));
+            sections->addItem(sec->text(), sec->objectName());
+        }
+    }
+    connect(sections, &QComboBox::activated, this, [scroll, inner, sections](int i) {
+        if (i == 0) { scroll->verticalScrollBar()->setValue(0); return; }
+        if (QWidget *w = inner->findChild<QWidget *>(sections->itemData(i).toString())) {
+            inner->layout()->activate();
+            scroll->verticalScrollBar()->setValue(w->mapTo(inner, QPoint(0, 0)).y());
+        }
+    });
 
     auto *buttons = new QGridLayout;
     auto button = [this](const QString &t) { auto *b = new QPushButton(t); b->setFocusPolicy(Qt::NoFocus); return b; };
