@@ -1591,11 +1591,42 @@ void MainWindow::prefetchAround(int row) {
 
 void MainWindow::refreshViews() {
     const int row = currentProxyRow();
-    updateHistogram();
     updateCropReadout();
     if (m_view == Loupe) showIn(m_loupe, row);
+    if (m_develop) {
+        double shift = 0;
+        if (m_view == Loupe && currentProxyRow() >= 0) {
+            const Photo &p = m_model->photo(sourceRow(currentProxyRow()));
+            const QImage base = currentBase();
+            if (!base.isNull() && !p.develop.isEmpty()) {
+                const QString key = QString::number(base.cacheKey()) + ':' + p.develop;
+                static QString lastKey;
+                static double lastShift = 0;
+                if (key != lastKey) {
+                    QImage small = base.scaled(200, 200, Qt::KeepAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB32);
+                    Adjust a = Adjust::parse(p.develop);
+                    // Compare colour only, on the same pixels; skip expensive spatial operations.
+                    a.spots.clear();
+                    a.angle = a.cropL = a.cropT = a.cropR = a.cropB = 0;
+                    a.rot90 = 0; a.flipH = a.flipV = false;
+                    a.local.smooth = 0; a.local.clarity = 0; a.local.texture = 0;
+                    a.grain = 0;
+                    for (int i = int(a.masks.size()) - 1; i >= 0; --i) {
+                        if (a.masks[i].type == 4) a.masks.removeAt(i);
+                        else { a.masks[i].local.smooth = 0; a.masks[i].local.clarity = 0; a.masks[i].local.texture = 0; }
+                    }
+                    const QImage after = applyAdjust(small, a);
+                    lastShift = skinHueShiftDeg(small, after);
+                    lastKey = key;
+                }
+                shift = lastShift;
+            }
+        }
+        m_develop->setSkinHueShift(shift);
+    }
     if (m_view == Compare) { showIn(m_compareA, row); showIn(m_compareB, row + 1); }
     if (m_view == Survey) refreshSurvey();
+    updateHistogram();
 }
 
 QImage MainWindow::developed(const Photo &p, const QImage &img) const {
@@ -1920,9 +1951,6 @@ void MainWindow::updateHistogram() {
     if (!m_develop || !m_develop->histogram()) return;
     if (m_view != Loupe || currentProxyRow() < 0) { m_develop->histogram()->setImage({}); return; }
     m_develop->histogram()->setImage(m_loupe->imageSize().isEmpty() ? QImage() : m_loupe->shownImage());
-    const QImage shown = m_loupe->imageSize().isEmpty() ? QImage() : m_loupe->shownImage();
-    const QImage base = currentBase();
-    m_develop->setSkinHueShift((!shown.isNull() && !base.isNull()) ? skinHueShiftDeg(base, shown) : 0.0);
 }
 
 void MainWindow::syncSettings(int groups) {

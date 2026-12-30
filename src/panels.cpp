@@ -1074,7 +1074,7 @@ void DevelopPanel::refreshColour() {
                 m_lutInfo->setStyleSheet(QStringLiteral("color:#ffb020; font-size:8pt;"));
             } else {
                 const QString fp = (cl.sha256.isEmpty() ? m_extra.lutHash : cl.sha256).left(12);
-                m_lutInfo->setText(QStringLiteral("LUT %1 · sha256 %2").arg(cl.size3d >= 2 ? QStringLiteral("%1³").arg(cl.size3d) : QStringLiteral("%1 1D").arg(cl.size1d), fp));
+                m_lutInfo->setText(QStringLiteral("LUT %1 · sha256 %2").arg(cl.size3d >= 2 ? QString::number(cl.size3d) + QStringLiteral("³") : QStringLiteral("%1 1D").arg(cl.size1d), fp));
                 m_lutInfo->setStyleSheet(QStringLiteral("color:#8b8fa8; font-size:8pt;"));
             }
             m_lutInfo->setVisible(true);
