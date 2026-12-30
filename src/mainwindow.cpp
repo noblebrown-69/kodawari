@@ -1,3 +1,7 @@
+#include <QAbstractButton>
+#include <QComboBox>
+#include <QLabel>
+#include <QSlider>
 #include "mainwindow.h"
 #include "aimask.h"
 #include <QGuiApplication>
@@ -1426,6 +1430,11 @@ QString MainWindow::timingReport() const {
 }
 
 bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
+    if (m_pickSwallowRelease && obj == m_loupe && ev->type() == QEvent::MouseButtonRelease) {
+        m_pickSwallowRelease = false;   // WB picking ends on press; its release must not zoom the photo
+        m_pickBand = -1;
+        return true;
+    }
     if (m_pickMode && obj == m_loupe && m_view == Loupe) {
         if (ev->type() == QEvent::MouseButtonPress || ev->type() == QEvent::MouseMove || ev->type() == QEvent::MouseButtonRelease) {
             auto *me = static_cast<QMouseEvent *>(ev);
@@ -1446,6 +1455,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev) {
                         editDevelop([&](Adjust &a) { whiteBalanceFromPixel(a, sr, sg, sb); }, true);
                         statusBar()->showMessage(QStringLiteral("White balance set from the picked spot"), 2500);
                         setPickMode(0);
+                        m_pickSwallowRelease = true;
                     } else {
                         const double mx = std::max({sr, sg, sb}), mn = std::min({sr, sg, sb}), d = mx - mn;
                         double hue = 0;
@@ -2416,6 +2426,39 @@ bool MainWindow::scriptCommand(const QString &verb, const QString &arg) {
         return false;
     }
     if (verb == "mask") { m_develop->selectMask(arg.toInt()); return true; }
+    if (verb == "button") {   // button:<object name>  click a control in the develop panel
+        for (QAbstractButton *b : m_develop->findChildren<QAbstractButton *>())
+            if (b->objectName() == arg) { b->click(); return true; }
+        return false;
+    }
+    if (verb == "idrag") {   // idrag:x0,y0,x1,y1,steps  mouse drag in image coordinates; steps 0 = click
+        const QStringList f = arg.split(',');
+        if (f.size() < 5) return false;
+        auto at = [this](double u, double v) {
+            const QPointF q = m_loupe->mapFromImage(QPointF(u, v));
+            return QPointF(q.x() / m_loupe->width(), q.y() / m_loupe->height());
+        };
+        const QPointF p0 = at(f[0].toDouble(), f[1].toDouble()), p1 = at(f[2].toDouble(), f[3].toDouble());
+        return scriptCommand(QStringLiteral("drag"), QStringLiteral("%1,%2,%3,%4,%5")
+            .arg(p0.x(), 0, 'f', 6).arg(p0.y(), 0, 'f', 6).arg(p1.x(), 0, 'f', 6).arg(p1.y(), 0, 'f', 6).arg(f[4]));
+    }
+    if (verb == "layoutcheck") {   // report controls in the develop panel that overlap the WB picker
+        QWidget *wb = m_develop->findChild<QWidget *>(QStringLiteral("wbPicker"));
+        if (!wb) return false;
+        const QRect wr(wb->mapTo(m_develop, QPoint(0, 0)), wb->size());
+        int overlaps = 0;
+        for (QWidget *w : m_develop->findChildren<QWidget *>()) {
+            if (w == wb || !w->isVisible()) continue;
+            if (!qobject_cast<QAbstractButton *>(w) && !qobject_cast<QComboBox *>(w) && !qobject_cast<QLabel *>(w) && !qobject_cast<QSlider *>(w)) continue;
+            QRect rr(w->mapTo(m_develop, QPoint(0, 0)), w->size());
+            const QRect vis = w->visibleRegion().boundingRect();
+            rr = QRect(w->mapTo(m_develop, vis.topLeft()), vis.size());
+            if (!vis.isEmpty() && wr.intersects(rr)) { ++overlaps; std::printf("WB picker overlaps %s\n", w->metaObject()->className()); }
+        }
+        std::printf("WB picker geometry %d,%d %dx%d visible=%d overlaps=%d\n", wr.x(), wr.y(), wr.width(), wr.height(), int(wb->isVisible()), overlaps);
+        std::fflush(stdout);
+        return overlaps == 0;
+    }
     if (verb == "drag") {   // drag:x0,y0,x1,y1,steps  real mouse events on the loupe (0..1 of the widget)
         const QStringList f = arg.split(',');
         if (f.size() < 5) return false;

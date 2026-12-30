@@ -93,7 +93,17 @@ Review: render sheets never leave Aegis. Russell reviews from written measuremen
 | MobileSAM + SAM decoder | click select | Apache-2.0 | Apache-2.0 (SA-1B terms: check) | in 0.7 |
 | BiSeNet face parsing | face protection | MIT | CelebAMask-HQ: non-commercial | allowed for now |
 | MODNet | matting | Apache-2.0 | check weights | 0.8.4 |
-| Depth Anything V2 Small | depth | Apache-2.0 | Apache-2.0 (Small only) | 0.8.4 |
+| Depth Anything V2 Small | depth | Apache-2.0 | Apache-2.0 (Small only) | 0.8.4; only permitted size, Base and Large are NC |
 
 ## Revision 3
 - Colour grading inside masks is deferred to 0.8.3; 0.8.1 provides colour grading globally only.
+
+The following items are outside review input approved by Noble (2026-12-30). They do not change the scope of 0.8.1.
+- (a) 0.8.2: Subject and Background mask types built from the matting mask, usable by every local adjustment. LaMa as a second removal tool for large areas (hair strands, strap marks, background distractions), next to the Poisson skin heal, which stays the default for skin.
+- (b) 0.8.3: .cube 3D LUT import as presets (trilinear interpolation). The sidecar/develop record keeps a source fingerprint (size plus a fast hash) and warns when the original changed.
+- (c) 0.8.4: Lens blur with a per-pixel radius from depth (CoC = k·|depth − subject median depth|, clamped), a disk gather kernel with mild specular boost, feathered at the soft subject edge, on top of the existing fill-before-blur and focus-at-subject plan. If depth is added, use Depth Anything V2 Small only (Apache-2.0; Base and Large are NC); see the license table in Revision 2.
+- (d) Rejected:
+  - Separate GPU preview and CPU export paths: separate paths caused the export-order bug. Keep one pipeline; if a GPU path ever comes, require a pixel-equality self-test against the CPU.
+  - Rewriting on SDL+ImGui: rejected; keep the existing C++/Qt application.
+  - A Windows build: rejected; the target remains Linux first (and sometimes Android).
+  - Dropping RAW support or the catalog: rejected; both are core to the photographer's workflow.

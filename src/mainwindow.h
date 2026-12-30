@@ -51,6 +51,7 @@ protected:
     int m_pickMode = 0, m_pickBand = -1;
     double m_pickY = 0;
     bool m_pickStarted = false;
+    bool m_pickSwallowRelease = false;
 
 private:
     QWidget *buildLoupe();

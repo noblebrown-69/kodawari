@@ -7,6 +7,23 @@ darktable read.
 
 ![grid](docs/screenshots/grid.png)
 
+## 0.8.1: masks and colour
+- **Shared local adjustments.** The global edit and every mask use the same set of adjustment sliders:
+  exposure, contrast, highlights, shadows, whites, blacks, white balance, vibrance, saturation, skin colour,
+  texture, clarity, dehaze, skin smoothing and the colour mixer. Develop settings saved by 0.8.0 still open.
+- **Gradients.** **M** adds a linear gradient and **Shift+M** a radial gradient, next to brush and AI masks.
+- **Colour mixer and B&W.** Eight hue bands with hue, saturation and luminance and a smooth cosine falloff.
+  **Targeted** lets you drag up or down on the photo to change the luminance of the colour under the pointer.
+  **Black & white** converts the photo and uses the same bands as a B&W mixer.
+- **White-balance picker.** Click a neutral spot on the photo to set warmth and tint.
+- **Colour grading and dehaze.** Grade shadows, midtones and highlights (hue, saturation, luminance), with
+  blending and balance. Dehaze removes haze (+) or adds it (−). Colour grading inside masks is planned for 0.8.3.
+- **Presets.** When saving a preset, checkboxes choose which settings it stores. Applying a preset leaves
+  crop, spots and masks alone unless they were saved in it. Eleven new looks: Phoenix Sun, Pool Blue,
+  Golden Hour, SI Clean, Desert Matte, Window Soft, Low Key, Hotel Night, Classic B&W mixer, Film Portra
+  and Matte Lace.
+- **Skin-safe sharpening.** Output sharpening leaves skin texture closer to untouched while still sharpening edges.
+
 ## 0.8: quick wins for retouching
 - **Export matches the loupe.** Spots and masks are applied in the order the loupe uses, so a heal or
   mask on a cropped, straightened photo lands in the same place in the export. The self-test renders

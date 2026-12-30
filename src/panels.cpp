@@ -570,7 +570,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         m_bw->setFocusPolicy(Qt::NoFocus);
         m_bw->setToolTip(QStringLiteral("Convert to black and white; the mixer then sets how bright each colour becomes"));
         m_tat = new QPushButton(QStringLiteral("Targeted"));
-        m_tat->setCheckable(true);
+        m_tat->setCheckable(true); m_tat->setObjectName(QStringLiteral("targetedAdjust"));
         m_tat->setFocusPolicy(Qt::NoFocus);
         m_tat->setToolTip(QStringLiteral("Targeted adjustment: drag up or down on the photo to change the colour under the pointer"));
         top->addWidget(m_hslBand, 1); top->addWidget(m_bw); top->addWidget(m_tat);
@@ -694,7 +694,8 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
         {"Mask contrast", &LocalAdjust::contrast, 1, -100, 100}, {"Mask highlights", &LocalAdjust::highlights, 1, -100, 100},
         {"Mask whites", &LocalAdjust::whites, 1, -100, 100}, {"Mask blacks", &LocalAdjust::blacks, 1, -100, 100},
         {"Mask tint", &LocalAdjust::tint, 1, -100, 100}, {"Mask vibrance", &LocalAdjust::vibrance, 1, -100, 100},
-        {"Mask texture", &LocalAdjust::texture, 1, -100, 100}, {"Mask dehaze", &LocalAdjust::dehaze, 1, -100, 100}};
+        {"Mask texture", &LocalAdjust::texture, 1, -100, 100}, {"Mask dehaze", &LocalAdjust::dehaze, 1, -100, 100},
+        {"Mask skin saturation", &LocalAdjust::skinSat, 1, -100, 100}, {"Mask skin brightness", &LocalAdjust::skinLum, 1, -100, 100}};
     for (const MaskDef &d : kMaskDefs) {
         auto *name = new QLabel(QString::fromUtf8(d.label));
         auto *val = new QLabel(QStringLiteral("0"));
@@ -998,7 +999,7 @@ void DevelopPanel::refreshMasks() {
     const bool on = m_maskIndex >= 0;
     const Adjust::Mask m = on ? m_extra.masks[m_maskIndex] : Adjust::Mask{};
     const double vals[] = {m.local.exposure, m.local.shadows, m.local.clarity, m.local.warmth, m.local.saturation, m.density, m.feather,
-                           m.local.contrast, m.local.highlights, m.local.whites, m.local.blacks, m.local.tint, m.local.vibrance, m.local.texture, m.local.dehaze};
+                           m.local.contrast, m.local.highlights, m.local.whites, m.local.blacks, m.local.tint, m.local.vibrance, m.local.texture, m.local.dehaze, m.local.skinSat, m.local.skinLum};
     for (int k = 0; k < m_maskRows.size(); ++k) {
         m_maskRows[k].slider->setEnabled(on);
         m_maskRows[k].slider->setValue(int(std::lround(vals[k] * m_maskRows[k].scale)));

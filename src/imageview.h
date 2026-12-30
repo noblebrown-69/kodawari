@@ -29,6 +29,7 @@ public:
     QPointF centre() const { return m_center; }
     // Widget <-> 0..1 image coordinates at the current zoom (self-tested for drift).
     QPointF mapToImage(QPointF widgetPt) const { return toNorm(widgetPt); }
+    QPointF mapFromImage(QPointF norm) const { return toWidget(norm); }
     QPointF mapToView(QPointF norm) const { return toWidget(norm); }
     bool needsFull() const { return m_full.isValid() && m_img.width() < m_full.width(); }
     QSize imageSize() const { return m_img.size(); }
