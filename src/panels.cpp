@@ -382,7 +382,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     tools->addWidget(m_aspectBox, 0, 1);
     m_wbPick = mkBtn(QStringLiteral("WB picker"), QStringLiteral("White-balance eyedropper: click a neutral spot (grey card or white) on the photo"));
     m_wbPick->setCheckable(true);
-    tools->addWidget(m_wbPick, 1, 1);
+    tools->addWidget(m_wbPick, 2, 0, 1, 2);
     connect(m_wbPick, &QPushButton::toggled, this, [this](bool on) { Q_EMIT pickToolRequested(on ? 1 : 0); });
     tools->addWidget(awb, 1, 0);
     tools->addWidget(atone, 1, 1);
@@ -528,6 +528,7 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     auto section = [&](const char *t) {
         auto *sec = new QLabel(QString::fromUtf8(t));
         sec->setStyleSheet(QStringLiteral("color:#8a8cff; font-size:8pt; letter-spacing:1px; margin-top:6px;"));
+        sec->setProperty("developSection", true);
         grid->addWidget(sec, r++, 0, 1, 2);
     };
     section("POINT CURVE");
