@@ -48,6 +48,19 @@ struct Adjust {
     // r: fraction of the short edge. Source (sx,sy) is stored, so results are repeatable.
     struct Spot { double x, y, r, sx, sy, feather = 50, opacity = 100; bool clone = false; };
     QVector<Spot> spots;
+    // 0.8: orientation before straighten. Quarter turns clockwise (0..3), then mirror left-right / top-bottom.
+    int rot90 = 0;
+    bool flipH = false, flipV = false;
+    // 0.8 effects. Defaults reproduce 0.7 exactly, so old develop strings and presets look the same.
+    double vigMid = 50;        // vignette midpoint 0..100 (where the darkening starts)
+    double vigRound = 0;       // vignette roundness -100..100 (+ round, - follows the frame toward a rectangle)
+    double vigFeather = 50;    // vignette feather 0..100
+    double vigHilite = 0;      // highlight priority 0..100 (keeps bright edges from going grey)
+    double grainSize = 25;     // grain size 0..100 (25 = 0.7 size)
+    double grainRough = 50;    // grain roughness 0..100 (mix of fine and coarse grain)
+    double splitShHue = -1, splitHiHue = -1;   // split tone hues 0..360; -1 = 0.7 warm/cool by the sign of splitSh/splitHi
+    double splitBal = 0;       // split tone balance -100..100 (+ favours the highlight tone)
+    quint32 seed = 0;          // grain seed, set per photo by the renderer (not stored)
 
     bool isIdentity() const;
     QString serialize() const;              // "ev=0.5;con=10" (only non-zero values)
@@ -58,6 +71,10 @@ struct Adjust {
 // Works at 16 bits per channel internally. A 64-bit input (16-bit RAW decode)
 // stays 64-bit (Format_RGBX64); 8-bit input comes back as Format_RGB32.
 QImage applyAdjust(const QImage &src, const Adjust &a);
+// Same, with a per-photo grain seed (same photo, same grain every time; different photos differ).
+QImage applyAdjust(const QImage &src, const Adjust &a, quint32 seed);
+// Stable seed for a photo file (file name, size and date).
+quint32 photoSeed(const QString &path);
 // Straighten + crop only.
 QImage applyGeometry(const QImage &src, const Adjust &a);
 // 0..1 weight of a radial/linear mask at normalised point (u,v).
@@ -91,6 +108,18 @@ void autoWhiteBalance(Adjust &a, const QImage &img);
 void autoTone(Adjust &a, const QImage &img);
 // Output sharpening (unsharp mask, radius ~1 px), amount 0..100.
 QImage sharpenOutput(const QImage &src, double amount);
+// Skin-safe output sharpening for screen: sharpens edges only (like Lightroom's Masking) and not skin.
+// `skin` is a w*h 0..1 skin weight map of `src` (same size), or null to use the skin-hue weight.
+QImage sharpenOutputMasked(const QImage &src, double amount, const std::vector<float> *skin);
+// Size of the developed (oriented, straightened, cropped) frame for a source of `srcSize`.
+QSize developedSize(const Adjust &a, QSize srcSize);
+// Turns the crop to the other orientation (portrait <-> landscape), keeping its centre and area.
+void swapCropOrientation(Adjust &a, QSizeF frame);
+// Output size of an export: `full` is the developed size. Exact box (boxW x boxH, cover-cropped) or long edge.
+QSize exportSize(QSize full, int longEdge, int boxW, int boxH);
+// Local-contrast radii follow the frame size, so a downscaled export develops at its output size.
+// Renders at the output size when that is smaller (spots and masks in original coordinates), else full size.
+QImage renderDeveloped(const QImage &src, const Adjust &a, QSize outSize, quint32 seed);
 
 struct Preset {
     QString name;
@@ -105,7 +134,9 @@ QString presetDir();
 QVector<Preset> builtinPresets();
 Adjust scaleAdjust(const Adjust &look, double amount);   // preset strength: 0 = nothing, 1 = as designed, 1.5 = stronger
 // Sync: copies the chosen groups of `src` onto `dst`; other settings stay.
-enum SyncGroup { SyncLight = 1, SyncCurve = 2, SyncColour = 4, SyncPresence = 8, SyncCrop = 16, SyncMasks = 32, SyncAll = 63 };
+enum SyncGroup { SyncLight = 1, SyncCurve = 2, SyncColour = 4, SyncPresence = 8, SyncCrop = 16, SyncMasks = 32, SyncSpots = 64, SyncAll = 127 };
+// Groups copied by Copy/Paste, Sync and Auto Sync unless the user picks others: everything but crop, masks and spots.
+constexpr int SyncDefault = SyncLight | SyncCurve | SyncColour | SyncPresence;
 Adjust syncAdjust(Adjust dst, const Adjust &src, int groups);
 QVector<Preset> loadPresets();
 bool savePreset(const Preset &p);

@@ -21,6 +21,12 @@ const std::array<Field, 22> kFields{{
     {"skinlum", &Adjust::skinLum}, {"clar", &Adjust::clarity}, {"tex", &Adjust::texture},
     {"ang", &Adjust::angle}, {"cl", &Adjust::cropL}, {"ct", &Adjust::cropT}, {"cr", &Adjust::cropR}, {"cb", &Adjust::cropB}, {"sm", &Adjust::smooth},
     {"grain", &Adjust::grain}, {"vig", &Adjust::vignette}, {"ssh", &Adjust::splitSh}, {"shi", &Adjust::splitHi}}};
+// 0.8 fields: written only when away from their default (which reproduces 0.7).
+struct FieldD { const char *key; double Adjust::*member; double def; };
+const std::array<FieldD, 9> kFieldsD{{
+    {"vmid", &Adjust::vigMid, 50}, {"vrnd", &Adjust::vigRound, 0}, {"vfth", &Adjust::vigFeather, 50}, {"vhp", &Adjust::vigHilite, 0},
+    {"gsz", &Adjust::grainSize, 25}, {"grf", &Adjust::grainRough, 50}, {"shh", &Adjust::splitShHue, -1}, {"hih", &Adjust::splitHiHue, -1},
+    {"sbal", &Adjust::splitBal, 0}}};
 const char *const kCurveKeys[5] = {"c0", "c25", "c50", "c75", "c100"};
 
 double toLinear(double x) { return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4); }
@@ -35,7 +41,12 @@ bool Adjust::isIdentity() const { return serialize().isEmpty(); }
 QString Adjust::serialize() const {
     QStringList parts;
     for (const Field &f : kFields)
-        if (std::abs(this->*f.member) > 1e-6) parts << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 4);
+        if (std::abs(this->*f.member) > 1e-6) parts << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 6);
+    for (const FieldD &f : kFieldsD)
+        if (f.member && std::abs(this->*f.member - f.def) > 1e-6) parts << QString::fromLatin1(f.key) + '=' + QString::number(this->*f.member, 'g', 6);
+    if (rot90 % 4) parts << QStringLiteral("rot=%1").arg(((rot90 % 4) + 4) % 4);
+    if (flipH) parts << QStringLiteral("fliph=1");
+    if (flipV) parts << QStringLiteral("flipv=1");
     for (int i = 0; i < 5; ++i)
         if (std::abs(curve[i]) > 1e-6) parts << QString::fromLatin1(kCurveKeys[i]) + '=' + QString::number(curve[i], 'g', 4);
     if (points.size() >= 2) {
@@ -79,6 +90,11 @@ Adjust Adjust::parse(const QString &s) {
         const double v = kv.section('=', 1).toDouble();
         for (const Field &f : kFields)
             if (k == QLatin1String(f.key)) a.*f.member = v;
+        for (const FieldD &f : kFieldsD)
+            if (f.member && k == QLatin1String(f.key)) a.*f.member = v;
+        if (k == QLatin1String("rot")) a.rot90 = ((int(v) % 4) + 4) % 4;
+        if (k == QLatin1String("fliph")) a.flipH = v != 0;
+        if (k == QLatin1String("flipv")) a.flipV = v != 0;
         for (int i = 0; i < 5; ++i)
             if (k == QLatin1String(kCurveKeys[i])) a.curve[i] = v;
         if (k == QLatin1String("pts")) {
@@ -250,8 +266,50 @@ void autoTone(Adjust &a, const QImage &img) {
     a.contrast = pct(0.95) - pct(0.05) < 0.45 ? 15 : 0;
 }
 
+namespace {
+// Orientation (0.8): quarter turns clockwise, then mirrors, before straighten.
+QImage applyOrientation(QImage img, const Adjust &a) {
+    const int rot = ((a.rot90 % 4) + 4) % 4;
+    if (rot) img = img.transformed(QTransform().rotate(90.0 * rot), Qt::FastTransformation);
+    if (a.flipH || a.flipV) img = img.mirrored(a.flipH, a.flipV);
+    return img;
+}
+// Maps 0..1 original coordinates to 0..1 oriented coordinates, and back.
+QPointF orientPoint(const Adjust &a, QPointF p, bool inverse) {
+    const int rot = ((a.rot90 % 4) + 4) % 4;
+    auto fwd = [&](QPointF q) {
+        if (a.flipH) q.setX(1 - q.x());
+        if (a.flipV) q.setY(1 - q.y());
+        for (int i = 0; i < rot; ++i) q = QPointF(1 - q.y(), q.x());
+        return q;
+    };
+    auto back = [&](QPointF q) {
+        for (int i = 0; i < rot; ++i) q = QPointF(q.y(), 1 - q.x());
+        if (a.flipV) q.setY(1 - q.y());
+        if (a.flipH) q.setX(1 - q.x());
+        return q;
+    };
+    // NB: orientation order is rotate first? Keep consistent with applyOrientation: rotate, then mirror.
+    (void)fwd; (void)back;
+    auto f2 = [&](QPointF q) {
+        for (int i = 0; i < rot; ++i) q = QPointF(1 - q.y(), q.x());
+        if (a.flipH) q.setX(1 - q.x());
+        if (a.flipV) q.setY(1 - q.y());
+        return q;
+    };
+    auto b2 = [&](QPointF q) {
+        if (a.flipH) q.setX(1 - q.x());
+        if (a.flipV) q.setY(1 - q.y());
+        for (int i = 0; i < rot; ++i) q = QPointF(q.y(), 1 - q.x());
+        return q;
+    };
+    return inverse ? b2(p) : f2(p);
+}
+bool oriented(const Adjust &a) { return a.rot90 % 4 || a.flipH || a.flipV; }
+}
+
 QImage applyGeometry(const QImage &src, const Adjust &a) {
-    QImage img = src;
+    QImage img = applyOrientation(src, a);
     if (std::abs(a.angle) > 1e-3) {
         const double th = std::abs(a.angle) * M_PI / 180;
         const double w = img.width(), h = img.height();
@@ -269,6 +327,28 @@ QImage applyGeometry(const QImage &src, const Adjust &a) {
         img = img.copy(rc);
     }
     return img;
+}
+
+QSize developedSize(const Adjust &a, QSize srcSize) {
+    if (srcSize.isEmpty()) return srcSize;
+    return applyGeometry(QImage(srcSize, QImage::Format_Mono), a).size();
+}
+
+void swapCropOrientation(Adjust &a, QSizeF frame) {
+    if (frame.isEmpty()) return;
+    const double W = frame.width(), H = frame.height();
+    const double l = W * a.cropL / 100, t = H * a.cropT / 100, r = W * (1 - a.cropR / 100), b = H * (1 - a.cropB / 100);
+    const double cw = std::max(1.0, r - l), ch = std::max(1.0, b - t), cx = (l + r) / 2, cy = (t + b) / 2;
+    // Same area, inverted aspect, fitted inside the frame.
+    const double area = cw * ch, ratio = ch / cw;   // new width / new height = old height / old width
+    double nw = std::sqrt(area * ratio), nh = std::sqrt(area / ratio);
+    const double k = std::min({1.0, W / nw, H / nh});
+    nw *= k; nh *= k;
+    const double nl = std::clamp(cx - nw / 2, 0.0, W - nw), nt = std::clamp(cy - nh / 2, 0.0, H - nh);
+    a.cropL = std::clamp(nl / W * 100, 0.0, 45.0);
+    a.cropR = std::clamp((W - nl - nw) / W * 100, 0.0, 45.0);
+    a.cropT = std::clamp(nt / H * 100, 0.0, 45.0);
+    a.cropB = std::clamp((H - nt - nh) / H * 100, 0.0, 45.0);
 }
 
 namespace {
@@ -418,7 +498,7 @@ std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &re
     return map;
 }
 
-QPointF frameToSource(const Adjust &a, QSizeF src, QPointF p) {
+static QPointF frameToOriented(const Adjust &a, QSizeF src, QPointF p) {
     const double W = src.width(), H = src.height();
     if (W <= 0 || H <= 0) return p;
     double rw = W, rh = H;   // straightened (auto-cropped) frame size
@@ -434,7 +514,20 @@ QPointF frameToSource(const Adjust &a, QSizeF src, QPointF p) {
     return {(sx + W / 2) / W, (sy + H / 2) / H};
 }
 
-bool migrateMasks(Adjust &a, QSizeF src) {
+static QPointF orientedToFrame(const Adjust &a, QSizeF src, QPointF p);
+static QSizeF orientedSizeF(const Adjust &a, QSizeF s) { return (a.rot90 % 2) ? QSizeF(s.height(), s.width()) : s; }
+
+QPointF frameToSource(const Adjust &a, QSizeF src, QPointF p) {
+    const QPointF o = frameToOriented(a, orientedSizeF(a, src), p);
+    return oriented(a) ? orientPoint(a, o, true) : o;
+}
+
+QPointF sourceToFrame(const Adjust &a, QSizeF src, QPointF p) {
+    return orientedToFrame(a, orientedSizeF(a, src), oriented(a) ? orientPoint(a, p, false) : p);
+}
+
+bool migrateMasks(Adjust &a, QSizeF src0) {
+    const QSizeF src = orientedSizeF(a, src0);
     const double W = src.width(), H = src.height();
     if (W <= 0 || H <= 0) return false;
     double rw = W, rh = H;
@@ -448,19 +541,19 @@ bool migrateMasks(Adjust &a, QSizeF src) {
         changed = true;
         m.src = true;
         if (m.type == 1 || m.type == 2) {
-            const QPointF p = frameToSource(a, src, {m.a, m.b});
-            if (m.type == 2) { const QPointF q = frameToSource(a, src, {m.c, m.d}); m.c = q.x(); m.d = q.y(); }
+            const QPointF p = frameToSource(a, src0, {m.a, m.b});
+            if (m.type == 2) { const QPointF q = frameToSource(a, src0, {m.c, m.d}); m.c = q.x(); m.d = q.y(); }
             else { m.c *= fw / W; m.d *= fh / H; }
             m.a = p.x(); m.b = p.y();
         } else if (m.type == 3) {
             const double k = std::min(fw, fh) / std::min(W, H);
-            for (Adjust::Dab &d : m.dabs) { const QPointF p = frameToSource(a, src, {d.x, d.y}); d.x = p.x(); d.y = p.y(); d.r *= k; }
+            for (Adjust::Dab &d : m.dabs) { const QPointF p = frameToSource(a, src0, {d.x, d.y}); d.x = p.x(); d.y = p.y(); d.r *= k; }
         }
     }
     return changed;
 }
 
-QPointF sourceToFrame(const Adjust &a, QSizeF src, QPointF p) {
+static QPointF orientedToFrame(const Adjust &a, QSizeF src, QPointF p) {
     const double W = src.width(), H = src.height();
     if (W <= 0 || H <= 0) return p;
     double rw = W, rh = H;
@@ -565,7 +658,19 @@ void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
     img = deep ? work : work.convertToFormat(QImage::Format_RGB32);
 }
 
-QImage applyAdjust(const QImage &src, const Adjust &a) {
+QImage applyAdjust(const QImage &src, const Adjust &a) { return applyAdjust(src, a, 0); }
+
+quint32 photoSeed(const QString &path) {
+    const QFileInfo fi(path);
+    const QByteArray key = fi.fileName().toUtf8() + '|' + QByteArray::number(fi.size());
+    quint32 hsh = 2166136261u;
+    for (char c : key) { hsh ^= quint8(c); hsh *= 16777619u; }
+    return hsh ? hsh : 1u;
+}
+
+QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
+    Adjust a = in;
+    a.seed = seed;
     if (a.isIdentity() || src.isNull()) return src;
     const bool deep = src.depth() == 64;
     QImage img;
@@ -715,10 +820,59 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
     if (a.splitSh != 0 || a.splitHi != 0 || a.vignette != 0 || a.grain > 0) {
         const int W = img.width(), H = img.height();
         const double gs = a.grain / 100.0 * 0.07 * 65535.0, vg = a.vignette / 100.0 * 0.75;
-        const double ss = a.splitSh / 100.0 * 0.12, sh = a.splitHi / 100.0 * 0.12;
-        const int cell = std::max(1, std::min(W, H) / 1200);   // grain size grows a little with resolution
+        const double ss = std::abs(a.splitSh) / 100.0 * 0.12, sh = std::abs(a.splitHi) / 100.0 * 0.12;
+        // Split tone colours: 0.7 used warm orange (+) or cool teal (-) by sign; 0.8 can pick any hue.
+        auto toneColour = [](double hue, double signedAmount, double rgb[3]) {
+            if (hue < 0) {
+                const double sgn = signedAmount < 0 ? -1 : 1;
+                rgb[0] = sgn; rgb[1] = 0.25 * sgn; rgb[2] = -sgn;
+                return;
+            }
+            const double hr = hue * M_PI / 180;
+            // Unit hue direction around grey, scaled like the 0.7 orange vector (length ~1.44).
+            double cr = std::cos(hr), cg = std::cos(hr - 2 * M_PI / 3), cb = std::cos(hr + 2 * M_PI / 3);
+            const double m = (cr + cg + cb) / 3;
+            cr -= m; cg -= m; cb -= m;
+            const double len = std::max(1e-6, std::sqrt(cr * cr + cg * cg + cb * cb));
+            const double k = 1.4361 / len;
+            rgb[0] = cr * k; rgb[1] = cg * k; rgb[2] = cb * k;
+        };
+        double cs[3], chh[3];
+        toneColour(a.splitShHue, a.splitSh, cs);
+        toneColour(a.splitHiHue, a.splitHi, chh);
+        const double bal = std::clamp(a.splitBal, -100.0, 100.0) / 100.0;   // + favours highlights
+        const double gexp = 1.0 + bal;                                     // shadow weight exponent
+        const double hexp = 1.0 - bal;
+        const bool legacySplit = a.splitShHue < 0 && a.splitHiHue < 0 && std::abs(bal) < 1e-9;
+        // Grain: size relative to the 0.7 cell (short edge / 1200), roughness mixes fine and coarse octaves.
+        const double cell0 = std::max(1.0, std::min(W, H) / 1200.0);
+        const double cellF = std::max(0.5, cell0 * std::clamp(a.grainSize, 0.0, 100.0) / 25.0);
+        const int cell = std::max(1, int(cellF));
+        const bool legacyGrain = std::abs(a.grainSize - 25) < 1e-9 && std::abs(a.grainRough - 50) < 1e-9 && a.seed == 0;
+        const double rough = std::clamp(a.grainRough, 0.0, 100.0) / 100.0;
+        const quint32 gseed = a.seed;
+        // Vignette shape.
+        const bool legacyVig = std::abs(a.vigMid - 50) < 1e-9 && std::abs(a.vigRound) < 1e-9 && std::abs(a.vigFeather - 50) < 1e-9 && std::abs(a.vigHilite) < 1e-9;
+        const double mid = std::clamp(a.vigMid, 0.0, 100.0) / 100.0, feather = std::clamp(a.vigFeather, 0.0, 100.0) / 100.0;
+        const double roundness = std::clamp(a.vigRound, -100.0, 100.0) / 100.0, hp = std::clamp(a.vigHilite, 0.0, 100.0) / 100.0;
+        const double aspect = double(W) / double(H);
         uchar *fbase = img.bits();
         const qsizetype fstride = img.bytesPerLine();
+        auto hash = [](uint32_t x, uint32_t y, uint32_t sd) {
+            uint32_t hsh = x * 73856093u ^ y * 19349663u ^ sd * 83492791u;
+            hsh ^= hsh >> 13; hsh *= 0x5bd1e995u; hsh ^= hsh >> 15;
+            return (double(hsh & 0xffff) / 65535.0 - 0.5) * 2;
+        };
+        // Value noise at a given cell size, bilinear between cell centres.
+        auto vnoise = [&](double vx, double vy, double c, uint32_t sd) {
+            const double gx = vx / c - 0.5, gy = vy / c - 0.5;
+            const double fx = std::floor(gx), fy = std::floor(gy);
+            const double tx = gx - fx, ty = gy - fy;
+            const int ix = int(fx), iy = int(fy);
+            const double n00 = hash(uint32_t(ix), uint32_t(iy), sd), n10 = hash(uint32_t(ix + 1), uint32_t(iy), sd);
+            const double n01 = hash(uint32_t(ix), uint32_t(iy + 1), sd), n11 = hash(uint32_t(ix + 1), uint32_t(iy + 1), sd);
+            return (n00 * (1 - tx) + n10 * tx) * (1 - ty) + (n01 * (1 - tx) + n11 * tx) * ty;
+        };
 #pragma omp parallel for schedule(static)
         for (int y = 0; y < H; ++y) {
             auto *row = reinterpret_cast<QRgba64 *>(fbase + y * fstride);
@@ -726,20 +880,58 @@ QImage applyAdjust(const QImage &src, const Adjust &a) {
             for (int x = 0; x < W; ++x) {
                 double r = row[x].red(), g = row[x].green(), b = row[x].blue();
                 const double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 65535.0;
-                const double ws = ss * (1 - lum) * (1 - lum), wh = sh * lum * lum;   // + = orange (R up, B down), - = teal
-                const double t = (ws + wh) * 65535.0;
-                r += t; g += 0.25 * t; b -= t;
+                if (legacySplit) {
+                    const double ws = a.splitSh / 100.0 * 0.12 * (1 - lum) * (1 - lum), wh = a.splitHi / 100.0 * 0.12 * lum * lum;
+                    const double t = (ws + wh) * 65535.0;
+                    r += t; g += 0.25 * t; b -= t;
+                } else {
+                    const double ws = ss * std::pow(1 - lum, 2 * gexp), wh = sh * std::pow(lum, 2 * hexp);
+                    r += (ws * cs[0] + wh * chh[0]) * 65535.0;
+                    g += (ws * cs[1] + wh * chh[1]) * 65535.0;
+                    b += (ws * cs[2] + wh * chh[2]) * 65535.0;
+                }
                 if (vg != 0) {
                     const double dx = (x + 0.5) / W - 0.5;
-                    const double d2 = std::min(1.0, (dx * dx + dy * dy) * 2.0);
-                    const double f = vg > 0 ? 1 - vg * d2 * d2 : 1 - vg * d2 * d2 * 0.6;
+                    double d2;
+                    if (legacyVig) d2 = std::min(1.0, (dx * dx + dy * dy) * 2.0);
+                    else {
+                        // Frame-shaped distance (0 centre, 1 corner) blended toward a circle by roundness > 0,
+                        // or toward a rectangle by roundness < 0.
+                        const double ex = dx * 2, ey = dy * 2;   // -1..1
+                        const double ell = std::sqrt((ex * ex + ey * ey) / 2);
+                        double shape = ell;
+                        if (roundness > 0) {
+                            const double px = dx * W, py = dy * H, half = 0.5 * std::hypot(double(W), double(H));
+                            shape = ell + (std::hypot(px, py) / half - ell) * roundness;
+                        } else if (roundness < 0) {
+                            const double rect = std::max(std::abs(ex), std::abs(ey));
+                            shape = ell + (rect - ell) * (-roundness);
+                        }
+                        (void)aspect;
+                        shape = std::min(1.0, shape);
+                        // Midpoint moves where the falloff starts; feather sets its width.
+                        const double start = mid * 0.9;
+                        const double fw = 0.15 + feather * 1.2;
+                        const double t = std::clamp((shape - start) / fw, 0.0, 1.0);
+                        d2 = t * t * (3 - 2 * t);
+                        d2 = std::sqrt(d2);   // so d2*d2 below equals the smooth step
+                    }
+                    double f = vg > 0 ? 1 - vg * d2 * d2 : 1 - vg * d2 * d2 * 0.6;
+                    if (!legacyVig && vg > 0 && hp > 0) f = 1 - (1 - f) * (1 - hp * lum * lum * lum);
                     r *= f; g *= f; b *= f;
                 }
                 if (gs > 0) {
-                    uint32_t hsh = uint32_t(x / cell) * 73856093u ^ uint32_t(y / cell) * 19349663u;
-                    hsh ^= hsh >> 13; hsh *= 0x5bd1e995u; hsh ^= hsh >> 15;
-                    const double n = (double(hsh & 0xffff) / 65535.0 - 0.5) * 2 * gs * (1 - 0.6 * std::abs(lum - 0.5) * 2);
-                    r += n; g += n; b += n;
+                    double n;
+                    if (legacyGrain) {
+                        n = hash(uint32_t(x / cell), uint32_t(y / cell), 0);
+                    } else {
+                        const double fine = vnoise(x + 0.5, y + 0.5, std::max(0.7, cellF * 0.6), gseed ^ 0x9e3779b9u);
+                        const double coarse = vnoise(x + 0.5, y + 0.5, cellF * 2.2, gseed ^ 0x85ebca6bu);
+                        n = fine * (1 - rough) + coarse * rough;
+                        n *= 1.6;   // interpolated noise has lower variance; bring it back toward 0.7 strength
+                    }
+                    n *= gs * (1 - 0.6 * std::abs(lum - 0.5) * 2);
+                    r += n; g += n; b += n;   // luminance only
                 }
                 row[x] = QRgba64::fromRgba64(quint16(std::clamp(r, 0.0, 65535.0)), quint16(std::clamp(g, 0.0, 65535.0)),
                                              quint16(std::clamp(b, 0.0, 65535.0)), 65535);
@@ -918,3 +1110,92 @@ Adjust syncAdjust(Adjust dst, const Adjust &src, int g) {
 }
 
 double skinWeight16(double r, double g, double b) { return skinWeight(r, g, b); }
+
+QImage sharpenOutputMasked(const QImage &src, double amount, const std::vector<float> *skin) {
+    if (amount <= 0 || src.isNull() || src.width() < 3 || src.height() < 3) return src;
+    const bool deep = src.depth() == 64;
+    const QImage in = src.convertToFormat(QImage::Format_RGBX64);
+    QImage out(in.size(), QImage::Format_RGBX64);
+    const double k = amount / 100 * 1.2;
+    const int w = in.width(), h = in.height();
+    const bool haveSkin = skin && skin->size() == size_t(w) * size_t(h);
+    // Edge mask from the local gradient of luminance (3x3 Sobel), normalised to the frame's own strong edges.
+    std::vector<float> lum(size_t(w) * size_t(h));
+    for (int y = 0; y < h; ++y) {
+        const auto *row = reinterpret_cast<const QRgba64 *>(in.constScanLine(y));
+        for (int x = 0; x < w; ++x) lum[size_t(y) * size_t(w) + size_t(x)] = float(luma16(row[x]));
+    }
+    std::vector<float> grad(lum.size());
+    std::vector<float> sample;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            auto L = [&](int xx, int yy) { return lum[size_t(std::clamp(yy, 0, h - 1)) * size_t(w) + size_t(std::clamp(xx, 0, w - 1))]; };
+            const float gx = (L(x + 1, y - 1) + 2 * L(x + 1, y) + L(x + 1, y + 1)) - (L(x - 1, y - 1) + 2 * L(x - 1, y) + L(x - 1, y + 1));
+            const float gy = (L(x - 1, y + 1) + 2 * L(x, y + 1) + L(x + 1, y + 1)) - (L(x - 1, y - 1) + 2 * L(x, y - 1) + L(x + 1, y - 1));
+            grad[size_t(y) * size_t(w) + size_t(x)] = std::hypot(gx, gy);
+        }
+    for (size_t i = 0; i < grad.size(); i += std::max<size_t>(1, grad.size() / 20000)) sample.push_back(grad[i]);
+    std::nth_element(sample.begin(), sample.begin() + sample.size() * 9 / 10, sample.end());
+    const float strong = std::max(1.f, sample[sample.size() * 9 / 10]);
+    uchar *const base = out.bits();
+    const qsizetype stride = out.bytesPerLine();
+#pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        const QRgba64 *rows[3];
+        for (int j = 0; j < 3; ++j) rows[j] = reinterpret_cast<const QRgba64 *>(in.constScanLine(std::clamp(y + j - 1, 0, h - 1)));
+        auto *o = reinterpret_cast<QRgba64 *>(base + y * stride);
+        for (int x = 0; x < w; ++x) {
+            const size_t i = size_t(y) * size_t(w) + size_t(x);
+            const double e = std::clamp(double(grad[i]) / (0.35 * strong), 0.0, 1.0);
+            double edge = e * e * (3 - 2 * e);   // 0 on flat skin, 1 on edges
+            edge = 0.15 + 0.85 * edge;           // a whisper of sharpening stays on flat areas that are not skin
+            const QRgba64 &p = rows[1][x];
+            const double sw = haveSkin ? (*skin)[i] : skinWeight(p.red(), p.green(), p.blue());
+            const double wgt = edge * (1 - 0.9 * std::clamp(sw, 0.0, 1.0));
+            double sum[3] = {0, 0, 0};
+            for (int j = 0; j < 3; ++j)
+                for (int ii = -1; ii <= 1; ++ii) {
+                    const QRgba64 &q = rows[j][std::clamp(x + ii, 0, w - 1)];
+                    sum[0] += q.red(); sum[1] += q.green(); sum[2] += q.blue();
+                }
+            const double kk = k * wgt;
+            o[x] = QRgba64::fromRgba64(to16(p.red() + kk * (p.red() - sum[0] / 9)), to16(p.green() + kk * (p.green() - sum[1] / 9)),
+                                       to16(p.blue() + kk * (p.blue() - sum[2] / 9)), 65535);
+        }
+    }
+    return deep ? out : out.convertToFormat(QImage::Format_RGB32);
+}
+
+QSize exportSize(QSize full, int longEdge, int boxW, int boxH) {
+    if (full.isEmpty()) return full;
+    if (boxW > 0 && boxH > 0) return QSize(boxW, boxH);
+    if (longEdge > 0 && qMax(full.width(), full.height()) > longEdge) {
+        QSize s = full.scaled(longEdge, longEdge, Qt::KeepAspectRatio);
+        return QSize(qMax(1, s.width()), qMax(1, s.height()));
+    }
+    return full;
+}
+
+QImage renderDeveloped(const QImage &src, const Adjust &a, QSize outSize, quint32 seed) {
+    if (src.isNull()) return src;
+    const QSize full = developedSize(a, src.size());
+    QImage in = src;
+    if (!outSize.isEmpty() && qMax(outSize.width(), outSize.height()) < qMax(full.width(), full.height())) {
+        // Scale the original so the developed frame lands on the output size: spots and masks are
+        // normalised to the original, so they follow, and local contrast is computed at the output size.
+        const double k = double(qMax(outSize.width(), outSize.height())) / double(qMax(full.width(), full.height()));
+        in = src.scaled(qMax(1, int(std::lround(src.width() * k))), qMax(1, int(std::lround(src.height() * k))), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+    QImage out = applyAdjust(in, a, seed);
+    if (!outSize.isEmpty() && out.size() != outSize) {
+        if (outSize.width() <= out.width() && outSize.height() <= out.height() &&
+            std::abs(double(out.width()) / out.height() - double(outSize.width()) / outSize.height()) > 0.005) {
+            // Exact box with another aspect: cover and centre-crop.
+            QImage c = out.scaled(outSize, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+            out = c.copy((c.width() - outSize.width()) / 2, (c.height() - outSize.height()) / 2, outSize.width(), outSize.height());
+        } else {
+            out = out.scaled(outSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+    }
+    return out;
+}
