@@ -376,7 +376,7 @@ std::vector<FaceInfo> detectFaces(const QImage &src) {
     return out;
 }
 
-void install() { setAiMaskProvider(&provider); setFaceProvider(&detectFaces); }
+void install() { setAiMaskProvider(&provider); setFaceProvider(&detectFaces); setRemoveProvider(&lamaRemove); }
 int modelSizeMB(int kind) { return kind == 2 || kind == 3 ? 176 : kind == 5 ? 37 : 5; }
 void downloadModel(int kind) {
     if (!available()) return;

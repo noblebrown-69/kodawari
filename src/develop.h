@@ -18,7 +18,7 @@ struct LocalAdjust {
     double skinSat = 0, skinLum = 0;
     double clarity = 0, texture = 0;                       // -100..100 local contrast
     double smooth = 0;                                     // face skin smoothing 0..100 (mid-frequency, skin hues only)
-    double bodySmooth = 100;                               // body skin smoothing, % of the face amount (cellulite scale)
+    double bodySmooth = 50;                               // body skin smoothing, % of the face amount; default 50 meets the gate-region fine floors
     double sharpen = 0, blur = 0;                          // 0..100: sharpening, blur
     double whites = 0, blacks = 0;                         // -100..100, the ends of the tone range
     double dehaze = 0;                                     // -100..100 (dark-channel-lite)
@@ -108,6 +108,8 @@ std::vector<float> maskMap(const Adjust::Mask &m, int w, int h, const QImage &re
 // (px, py) is the 0..1 click point for kind 5 (click to select).
 using AiMaskFn = std::vector<float> (*)(int kind, const QImage &ref, int w, int h, double px, double py);
 void setAiMaskProvider(AiMaskFn fn);
+using RemoveFn = QImage (*)(const QImage &src, std::vector<float> mask, bool overrideSubject, QString *error);
+void setRemoveProvider(RemoveFn fn);
 // Faces for skin protection and subject-size scaling (0.8.2): pixel coords in ref.
 // k[0..9] = YuNet landmarks x0,y0..x4,y4 (eyes, nose, mouth corners).
 struct FaceInfo { double x, y, w, h; double k[10]; };

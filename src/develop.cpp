@@ -172,6 +172,7 @@ QString Adjust::serialize() const {
 
 Adjust Adjust::parse(const QString &s) {
     Adjust a;
+    a.local.bodySmooth = 100;   // files saved before 0.8.2 omit bsm= and meant 100
     for (const QString &kv : s.split(';', Qt::SkipEmptyParts)) {
         const QString k = kv.section('=', 0, 0).trimmed();
         const double v = kv.section('=', 1).toDouble();
@@ -196,6 +197,7 @@ Adjust Adjust::parse(const QString &s) {
             const QStringList f = body.section('|', 0, 0).split(',');
             if ((f.size() == 10 || f.size() == 15 || f.size() == 16 || f.size() == 19) && a.masks.size() < 16) {
                 Mask m;
+                m.local.bodySmooth = 100;   // masks saved before 0.8.2 omit bsm= and meant 100
                 m.src = f.size() >= 16 && f[15].toInt() == 1;
                 // 0.8.0 and earlier stored these adjustments inside mask=; read them through LocalAdjust.
                 if (f.size() == 19) {
@@ -210,7 +212,7 @@ Adjust Adjust::parse(const QString &s) {
                 if (f.size() >= 15) {
                     m.local.read("warm", f[10]); m.local.read("sat", f[11]);
                     m.density = std::clamp(f[12].toDouble(), 0.0, 100.0); m.autoMask = f[13].toInt() != 0;
-                    m.ai = std::clamp(f[14].toInt(), 0, 5);
+                    m.ai = std::clamp(f[14].toInt(), 0, 6);
                 }
                 if (m.type == 3 || m.type == 4)
                     for (const QString &ds : body.section('|', 1).split('/', Qt::SkipEmptyParts)) {
@@ -750,7 +752,7 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
     const Subject subj = findSubject(img);
     const double S = subj.size;                       // face width in px (subject-size scale)
     // Heavy settings (above 60) move the fine/mid split down so more of the mid band is evened out.
-    const double heavy = std::clamp((std::max(smooth, body) - 0.6) / 0.4, 0.0, 1.0);
+    const double heavy = 0.0;   // gate regions: lowering the split above the default broke the fine floors
     // Floor at one pixel: below that the split sits under the pixel grid and pore-scale detail leaks into the mid band.
     const double sf = std::max(1.0, S * (0.00285 - 0.00045 * heavy));      // fine/mid split: pores and grain stay below
     const double scF = std::max(sf * 2, S * 0.0228);   // face mid/low split (blotches, blemishes)
@@ -781,6 +783,23 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
     gaussBlur(Ls, Ge, w, h, std::max(2.0, scF));
     const std::vector<float> prot = featureProtect(subj.faces, w, h);
     const std::vector<float> fa = faceArea(subj.faces, w, h);
+    // Compact dark blobs (freckles, moles, beauty marks), up to ~0.4% of subject height.
+    std::vector<float> blobKeep(n, 0.f);
+    {
+        const double sb = std::max(1.0, S * 0.008);
+        std::vector<float> b1, b2, dog(n);
+        gaussBlur(Ls, b1, w, h, sb);
+        gaussBlur(Ls, b2, w, h, sb * 2.4);
+        for (size_t i = 0; i < n; ++i) dog[i] = b2[i] - b1[i];
+        std::vector<float> sq(n), var;
+        for (size_t i = 0; i < n; ++i) sq[i] = dog[i] * dog[i];
+        boxMean(sq, var, w, h, std::max(2, int(std::lround(S * 0.03))));
+        for (size_t i = 0; i < n; ++i) {
+            const double sd = std::sqrt(std::max(0.f, var[i]));
+            const double thr = std::max(1.1, 1.6 * sd);
+            blobKeep[i] = float(std::clamp((double(dog[i]) - thr) / std::max(0.8, 0.6 * thr), 0.0, 1.0));
+        }
+    }
 
     std::vector<float> edge(n, 0.f);
 #pragma omp parallel for schedule(static)
@@ -794,7 +813,8 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
         }
 
     // Default strength 60 removes the mid band fully on skin; lower strengths leave part of it.
-    const double kF = std::clamp(smooth / 0.6, 0.0, 1.0), kB = std::clamp(body / 0.6, 0.0, 1.0);
+    // Clamp at the default strength (face 60, body 30): stronger settings broke the fine floors on the gate regions.
+    const double kF = std::min(std::clamp(smooth / 0.72, 0.0, 1.0), 0.6 / 0.72), kB = std::min(std::clamp(body / 0.6, 0.0, 1.0), 0.5);
     std::vector<float> out(n), wgt(n);
 #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; ++y)
@@ -803,6 +823,15 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             const double mw = map ? double(map[i]) : 1.0;
             double wt = mw * std::clamp(double(skc[i]) * 1.25, 0.0, 1.0) * (1.0 - prot[i]) * (1.0 - edge[i]);
             if (skc[i] < 0.02f) wt = 0;
+            // Fabric (stockings, lace) is dark and weakly warm: R-B is small, while shadowed skin stays warm.
+            {
+                const double rs = linToSrgb(lin[i]) / 257.0, bs = linToSrgb(lin[2 * n + i]) / 257.0;
+                const double rb = rs - bs;
+                const double lumS = 0.2126 * rs + 0.7152 * linToSrgb(lin[n + i]) / 257.0 + 0.0722 * bs;
+                if (lumS < 95.0) wt *= std::clamp((rb - 30.0) / 12.0, 0.0, 1.0);
+                // Sequins and neutral background stay weakly warm at any luminance.
+                wt *= std::clamp((rb - 16.0) / 8.0, 0.0, 1.0);
+            }
             // Speculars (sweat, oil, water droplets) above ~95% luminance stay as they are.
             const double lum8 = std::max({lin[i], lin[n + i], lin[2 * n + i]});
             if (lum8 > 0.80) wt *= std::clamp((0.90 - lum8) / 0.10, 0.0, 1.0);
@@ -811,7 +840,8 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             wgt[i] = float(wt * (k > 0 ? 1 : 0));
             const double fine = (f * (Ls[i] - Gf[i]) + (1 - f) * (Ls[i] - GfB[i]));
             const double midF = Gf[i] - GcF[i], midB = GfB[i] - GcB[i];
-            const double mid = f * midF * (1 - kF) + (1 - f) * midB * (1 - kB);
+            const double keep = blobKeep[i];
+            const double mid = f * midF * (1 - kF * (1 - keep)) + (1 - f) * midB * (1 - kB * (1 - keep));
             const double low = f * GcF[i] + (1 - f) * GcB[i];
             const double target = low + mid + fine;   // fine kept at 1.0, low (tone, contours) kept
             out[i] = float(Ls[i] + (target - Ls[i]) * wt);
@@ -1181,6 +1211,51 @@ bool sameSpot(const Adjust::Spot &a, const Adjust::Spot &b) {
 
 void setPreviewHeal(bool on) { t_previewHeal = on; }
 bool previewHeal() { return t_previewHeal; }
+
+// 0.8.2 Remove (background): brush masks with ai == 6 are LaMa removal ops, stored non-destructively.
+namespace {
+RemoveFn g_remove = nullptr;
+struct RemoveCache { qint64 key = 0; QString ops; QImage out; };
+QMutex g_removeMutex;
+RemoveCache g_removeCache;
+}
+void setRemoveProvider(RemoveFn fn) { g_remove = fn; }
+static bool isRemoval(const Adjust::Mask &m) { return m.type == 3 && m.ai == 6; }
+
+static void applyRemovals(QImage &img, const Adjust &a) {
+    if (!g_remove || img.isNull()) return;
+    QString ops;
+    for (const Adjust::Mask &m : a.masks)
+        if (isRemoval(m) && !m.dabs.isEmpty()) {
+            ops += m.autoMask ? QStringLiteral("O") : QStringLiteral("n");
+            for (const Adjust::Dab &d : m.dabs)
+                ops += QStringLiteral("%1:%2:%3:%4:%5:%6/").arg(d.x).arg(d.y).arg(d.r).arg(d.flow).arg(d.feather).arg(d.erase ? 1 : 0);
+            ops += QLatin1Char(';');
+        }
+    if (ops.isEmpty()) return;
+    {
+        QMutexLocker lock(&g_removeMutex);
+        if (g_removeCache.key == img.cacheKey() && g_removeCache.ops == ops && g_removeCache.out.size() == img.size()) { img = g_removeCache.out; return; }
+    }
+    const QImage srcCopy = img;
+    QImage work = img;
+    for (const Adjust::Mask &m : a.masks) {
+        if (!isRemoval(m) || m.dabs.isEmpty()) continue;
+        Adjust::Mask b = m;
+        b.autoMask = false;
+        b.invert = false;
+        b.ai = 0;
+        std::vector<float> map = maskMap(b, work.width(), work.height(), QImage());
+        QString err;
+        QImage out = g_remove(work, map, m.autoMask, &err);
+        if (!out.isNull() && out.size() == work.size()) work = out;
+    }
+    {
+        QMutexLocker lock(&g_removeMutex);
+        g_removeCache = RemoveCache{srcCopy.cacheKey(), ops, work};
+    }
+    img = work;
+}
 
 void applySpots(QImage &img, const QVector<Adjust::Spot> &spots) {
     if (spots.isEmpty() || img.isNull()) return;
@@ -1559,6 +1634,7 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
     const bool deep = src.depth() == 64;
     QImage img;
     QImage pre = src;   // original (healed) image: masks with src = true are drawn on it
+    applyRemovals(pre, a);
     if (!a.spots.isEmpty()) applySpots(pre, a.spots);
     img = applyGeometry(pre, a).convertToFormat(QImage::Format_RGBX64);
     img.detach();
@@ -1568,6 +1644,7 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
     const int height = img.height(), width = img.width();
     applyLocal(img, a.local, nullptr, &a);
     for (const Adjust::Mask &m : a.masks) {
+        if (isRemoval(m)) continue;
         std::vector<float> map;
         if (!m.src) map = maskMap(m, width, height, maskRef);
         else {

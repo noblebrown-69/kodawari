@@ -783,6 +783,44 @@ DevelopPanel::DevelopPanel(QWidget *parent) : QWidget(parent) {
     grid->addLayout(srow, r++, 0, 1, 2);
     connect(delSpot, &QPushButton::clicked, this, &DevelopPanel::deleteSpotRequested);
     connect(clrSpots, &QPushButton::clicked, this, &DevelopPanel::clearSpotsRequested);
+    {
+    auto *rrow = new QHBoxLayout;
+    QPushButton *rmBtn = mkBtn(QStringLiteral("Remove (background)"), QStringLiteral("Paint over a background object to remove it with LaMa. Skin and the subject stay protected."));
+    QCheckBox *rmOver = new QCheckBox(QStringLiteral("Override: allow subject"));
+    rmOver->setToolTip(QStringLiteral("Explicit override: lets this removal stroke change skin or the subject. Off by default."));
+    rrow->addWidget(rmBtn); rrow->addWidget(rmOver);
+    grid->addLayout(rrow, r++, 0, 1, 2);
+    QLabel *rmNote = new QLabel;
+    rmNote->setWordWrap(true);
+    grid->addWidget(rmNote, r++, 0, 1, 2);
+    connect(rmBtn, &QPushButton::clicked, this, [this] {
+        if (m_extra.masks.size() >= 16) return;
+        Q_EMIT editStarted();
+        Adjust::Mask m; m.type = 3; m.ai = 6; m.src = true;
+        m_extra.masks << m;
+        refreshMasks();
+        selectMask(int(m_extra.masks.size()) - 1);
+        emitChange();
+    });
+    connect(rmOver, &QCheckBox::toggled, this, [this](bool on) {
+        const int i = m_maskIndex;
+        if (m_quiet || i < 0 || i >= m_extra.masks.size() || !(m_extra.masks[i].type == 3 && m_extra.masks[i].ai == 6)) return;
+        Q_EMIT editStarted();
+        m_extra.masks[i].autoMask = on;
+        emitChange();
+    });
+    connect(this, &DevelopPanel::maskSelected, this, [this, rmOver, rmNote](int) {
+        const int i = m_maskIndex;
+        const bool sel = i >= 0 && i < m_extra.masks.size() && m_extra.masks[i].type == 3 && m_extra.masks[i].ai == 6;
+        const bool was = m_quiet; m_quiet = true;
+        rmOver->setEnabled(sel);
+        rmOver->setChecked(sel && m_extra.masks[i].autoMask);
+        m_quiet = was;
+        bool any = false;
+        for (const Adjust::Mask &m : m_extra.masks) any |= m.type == 3 && m.ai == 6 && m.autoMask;
+        rmNote->setText(any ? QStringLiteral("Override ON: a removal stroke may change the subject.") : QString());
+    });
+    }
     // Keep the controls inside the sidebar, so the numeric values beside the sliders stay visible.
     for (QLabel *l : inner->findChildren<QLabel *>())
         if (l->text().startsWith(QStringLiteral("PERSON (")) || l->text().startsWith(QStringLiteral("LOCAL ("))) l->setWordWrap(true);
@@ -991,7 +1029,7 @@ void DevelopPanel::refreshMasks() {
     {
         static const char *const kAi[] = {"AI", "Subject", "Person", "Skin", "Background", "Click select"};
         const Adjust::Mask &mi = m_extra.masks[i];
-        const QString kind = mi.type == 2 ? QStringLiteral("Linear") : mi.type == 3 ? QStringLiteral("Brush")
+        const QString kind = mi.type == 2 ? QStringLiteral("Linear") : (mi.type == 3 && mi.ai == 6) ? QStringLiteral("Remove (background)") : mi.type == 3 ? QStringLiteral("Brush")
                            : mi.type == 4 ? QString::fromLatin1(kAi[std::clamp(mi.ai, 0, 5)]) : QStringLiteral("Radial");
         m_maskBox->addItem(QStringLiteral("%1 %2").arg(kind).arg(i + 1));
     }

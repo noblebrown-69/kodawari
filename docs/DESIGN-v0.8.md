@@ -107,3 +107,18 @@ The following items are outside review input approved by Noble (2026-12-30). The
   - Rewriting on SDL+ImGui: rejected; keep the existing C++/Qt application.
   - A Windows build: rejected; the target remains Linux first (and sometimes Android).
   - Dropping RAW support or the catalog: rejected; both are core to the photographer's workflow.
+
+## Revision 4 (0.8.2 notes for 0.8.3)
+Skin smoothing in 0.8.2 is safe but mild. At the defaults, Dec 24 body regions retain mid-band texture of 0.74–0.92 and cellulite-band texture of 0.70–0.91, against targets of about 0.55 and 0.50. Fine detail stays within its floors (body at least 0.85, face at least 0.92). Heavy is currently clamped and produces the same result as the default. Freckle survival on the décolletage frame is about 73%. The skin mask is nearly empty on Oct 24 photos in hard sun.
+
+First items for 0.8.3:
+1. (a) Cellulite and mid strength that reaches the targets with per-pixel fine-floor protection, not a global clamp, so Heavy is actually stronger.
+2. (b) A hard-sun skin detector fix for Oct 24.
+3. (c) Freckle survival of at least 90% via blob protection that doesn't undo mid reduction.
+4. (d) The LUT Amount slider plus a skin-hue warning.
+5. (e) .cube import and the source fingerprint.
+
+The LUT Amount slider blends an imported .cube look back toward the ungraded photo. The skin-hue warning appears in the develop panel when the current edit moves cheek skin hue by more than 3 degrees from the original.
+
+- 0.8.2 preset fix: every built-in look keeps photo A cheek skin hue within 3 degrees (self-test). Eight looks got a red/orange HSL hue offset to compensate the shift from lifted blacks and toning.
+- 0.8.2 LaMa: Carve/LaMa-ONNX lama_fp32.onnx (big-lama port), Apache-2.0. Used only by the Remove (background) brush; the subject is protected unless the explicit Override: allow subject box is checked.

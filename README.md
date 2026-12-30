@@ -7,6 +7,23 @@ darktable read.
 
 ![grid](docs/screenshots/grid.png)
 
+## 0.8.2: heal, removal and masks
+- **Skin smoothing.** Separate Face and Body smoothing amounts. Eyes, lips, brows and bright speculars are protected.
+- **Poisson heal.** Spot heal blends the source with a Poisson solve and matches grain. The preview shows a fast coarse solve, then the full-resolution solve finishes in the background; export always uses the full solve.
+- **Remove (background).** A brush that removes painted background objects with LaMa, stored as a non-destructive op and re-rendered on export. Skin and the subject are protected unless **Override: allow subject** is checked.
+- **Subject and Background masks.** Built from the matting mask, with edge refinement, and usable by every local adjustment.
+- **Looks.** Every built-in look keeps skin hue within 3 degrees on the cheek. Output sharpening stays off flat dark backgrounds.
+
+### Known skin limitations and next steps
+Skin smoothing in 0.8.2 is safe but mild. At the defaults, Dec 24 body regions retain mid-band texture of 0.74–0.92 and cellulite-band texture of 0.70–0.91, against targets of about 0.55 and 0.50. Fine detail stays within its floors (body at least 0.85, face at least 0.92). Heavy is currently clamped and produces the same result as the default. Freckle survival on the décolletage frame is about 73%. The skin mask is nearly empty on Oct 24 photos in hard sun.
+
+First items for 0.8.3:
+1. (a) Cellulite and mid strength that reaches the targets with per-pixel fine-floor protection, not a global clamp, so Heavy is actually stronger.
+2. (b) A hard-sun skin detector fix for Oct 24.
+3. (c) Freckle survival of at least 90% via blob protection that doesn't undo mid reduction.
+4. (d) The LUT Amount slider plus a skin-hue warning.
+5. (e) .cube import and the source fingerprint.
+
 ## 0.8.1: masks and colour
 - **Shared local adjustments.** The global edit and every mask use the same set of adjustment sliders:
   exposure, contrast, highlights, shadows, whites, blacks, white balance, vibrance, saturation, skin colour,
