@@ -7,6 +7,9 @@ darktable read.
 
 ![grid](docs/screenshots/grid.png)
 
+## 0.8.7: weak step-edge protection at heavy
+- **Soft edge shoulders protected:** at heavy, body-skin step edges with L* gradient between 1.2 and 3.4 (collarbone, sternum, belly folds, strap shoulders) get a narrow 3 px / 1.2 px-feather protection, so décolletage and belly freckles stay >= 90% and edge contrast >= 85%. Face and default output are unchanged.
+
 ## 0.8.6: heavy body skin smoothing
 - **Interior-skin heavy body pass:** above the default body strength (`bsm > 50` at `sm=60`), `skinSmooth3` targets the 1–4 px mid band and CIE a*/b* redness blotches on interior body skin while leaving the default strength bit-identical to 0.8.5.
 - **Feathered exclusion masks:** hair strands, freckles and moles (>= 90% survival), silhouette edges, anatomical creases (>= 0.85 contrast), nipples/areolae/navel/tattoos, and bikini/tan/strap contrast edges are protected with a ~2.2 px feathered mask (and a 6.0 px wide feather for the 16–32 px cellulite band) so mask boundaries stay ring-free.

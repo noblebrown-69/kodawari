@@ -98,6 +98,13 @@ Every preset leaves crop, spot heals and masks alone, and every one works with t
   - Bikini, tan, and strap lines: protect the narrow contrast edge itself, not the redness next to it.
 - **Boundary ring rule:** every exclusion mask is feathered by ~2–3 px (2.2 px Gaussian for mid-band and CIE a*/b* chroma; 6.0 px wide feather for 16–32 px cellulite) so there is no visible ring of texture at the mask boundary (boundary mid ratio stays monotonic between smoothed interior and excluded feature, overshoot < 1.0).
 - **Coverage rule:** report interior-skin coverage (% of region skin counted as interior) alongside every ratio. Flag any region under **50%** as `insufficient coverage`, not a pass.
+
+### Weak step-edge protection (0.8.7)
+- **Problem fixed:** at heavy, the décolletage and belly lost freckle contrast (0.881, floor 0.90) and edge/crease contrast (0.799 and 0.791, floor 0.85). The loss sat on soft shoulders of collarbone, sternum and belly-fold edges whose L* gradient (sigma 2) is between about 1.2 and 3.4, below the 0.8.6 step-edge threshold of 3.4.
+- **Fix, by protecting more:** heavy body skin adds a narrow protection for weak step edges. Gradients from 1.2 up to 3.4 get a 3 px max-dilation and a 1.2 px feather, merged into the exclusion with `max`, so protection stays on the edge instead of spreading the 2.2 px halo into interior skin. It is applied on body skin only (weighted by `1 - face`), so the face is unchanged.
+- **Unchanged:** the 0.8.6 thresholds (hair 4.8, step edge 3.4) stay, so the 8x8 synthetic blotch test keeps its meaning; the synthetic blotch gradient stays below 1.2. Default strength (`body <= 0.30`) is bit-identical to 0.8.6 and 0.8.5.
+- **Accepted as is (Russell, 2026-12-31):** outdoor back interior mid 0.60-0.63; near-camera hand uses click-to-focus; slight softening of small wet glints at heavy.
+- **Result at heavy:** décolletage freckles 0.984, edge 0.951; belly freckles 0.924, edge 0.852. Interior mid rises to 0.576 (décolletage) and 0.561 (belly), the cost of the extra protection.
 - **Floors that still hold at heavy:** fine face **>= 0.85**, fine body **>= 0.85** (default >= 0.80), cellulite **>= 0.25** (~0.30 at heavy), low band **>= 0.95**, fabric **0.98–1.03**, and speculars / water droplets preserved.
 
 ## (4) Things that would block switching

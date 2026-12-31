@@ -1955,6 +1955,34 @@ int runSelfTest(const QString &samplesDir) {
               QStringLiteral("0.8.6 heavy body keeps fine texture >=85%% (%1/%2 = %3)")
                   .arg(fHvy, 0, 'f', 2).arg(fOrig, 0, 'f', 2).arg(fHvy / std::max(fOrig, 1e-6), 0, 'f', 3));
     }
+    {   // 0.8.7: heavy body keeps a soft (weak-gradient) shading edge, e.g. collarbone / belly fold,
+        QImage softImg(160, 160, QImage::Format_RGB32);
+        for (int y = 0; y < 160; ++y) {
+            for (int x = 0; x < 160; ++x) {
+                const double blotch = 8.0 * std::sin(x * 0.45) * std::cos(y * 0.45);
+                const double pore = ((x ^ y) & 1) ? 3.0 : -3.0;
+                const double t = std::clamp((y - 112) / 10.0 + 0.5, 0.0, 1.0);
+                const double shade = 22.0 * t * t * (3.0 - 2.0 * t);   // soft step, ~10 px wide
+                const int r = std::clamp(int(std::lround(196 + blotch + pore - shade)), 0, 255);
+                const int g = std::clamp(int(std::lround(146 + blotch + pore - shade)), 0, 255);
+                const int b = std::clamp(int(std::lround(118 + blotch + pore - shade)), 0, 255);
+                softImg.setPixelColor(x, y, QColor(r, g, b));
+            }
+        }
+        const QImage softHvy = applyAdjust(softImg, Adjust::parse(QStringLiteral("sm=60;bsm=100")), 1);
+        auto step = [](const QImage &im) {
+            double top = 0, bot = 0;
+            for (int y = 96; y < 102; ++y)
+                for (int x = 30; x < 130; ++x) top += qGray(im.pixel(x, y));
+            for (int y = 123; y < 129; ++y)
+                for (int x = 30; x < 130; ++x) bot += qGray(im.pixel(x, y));
+            return (top - bot) / 600.0;
+        };
+        const double sOrig = step(softImg), sHvy = step(softHvy);
+        check(sHvy >= sOrig * 0.85,
+              QStringLiteral("0.8.7 heavy body keeps soft shading edge >=85%% (%1/%2 = %3)")
+                  .arg(sHvy, 0, 'f', 2).arg(sOrig, 0, 'f', 2).arg(sHvy / std::max(sOrig, 1e-6), 0, 'f', 3));
+    }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;

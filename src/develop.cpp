@@ -877,6 +877,7 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
 
     // ---- 0.8.6 feathered ~2.2px exclusion mask: hair / freckles / step edges / creases /
     // nipples-areolae-tattoos, with NO hard zero step (avoids the mask-boundary texture ring). ----
+    std::vector<float> eW(n, 0.f);
     std::vector<float> excl(n, 0.f), exclWide(n, 0.f);
     if (heavy) {
         std::vector<float> G35, G2, G8, G15, GA8, fB1, fB2, fDog(n), fdogSq(n), fvar;
@@ -902,6 +903,7 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
                 const double gx = G2[size_t(y) * w + std::min(w - 1, x + 2)] - G2[size_t(y) * w + std::max(0, x - 2)];
                 const double gy = G2[size_t(std::min(h - 1, y + 2)) * w + x] - G2[size_t(std::max(0, y - 2)) * w + x];
                 e = std::max(e, (std::hypot(gx, gy) / 4.0 - 3.4) / 1.5);
+                eW[i] = float(std::clamp((std::hypot(gx, gy) / 4.0 - 1.2) / 1.0, 0.0, 1.0));
                 // anatomical creases / navel: dark valley  G(Ls,8.0) - G(Ls,1.5) > 4.2
                 e = std::max(e, (double(G8[i]) - G15[i] - 4.2) / 1.2);
                 // freckles / moles above contrast threshold (survival >= 0.90)
@@ -946,6 +948,32 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
         }
         gaussBlur(eDil, excl, w, h, 2.2);              // feather ~2.2px, no hard-zero ring
         gaussBlur(eDil, exclWide, w, h, 6.0);          // wide feather for 16-32px cel: preserves creases with zero 2px ring
+        // 0.8.7: narrow weak-step-edge protection. Gradients between 1.2 and 3.4 (soft shoulders
+        // of collarbone, sternum, belly-fold and strap edges) are protected with only a 3 px
+        // dilation and a 1.2 px feather, so protection stays on the edge and does not spread a
+        // wide halo into interior skin. The 0.8.6 exclusion itself is unchanged.
+        {
+            const int rr = 3;
+            std::vector<float> wT(n, 0.f), wD(n, 0.f), wB;
+#pragma omp parallel for schedule(static)
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    float m = 0.f;
+                    for (int xx = std::max(0, x - rr); xx <= std::min(w - 1, x + rr); ++xx) m = std::max(m, eW[size_t(y) * w + xx]);
+                    wT[size_t(y) * w + x] = m;
+                }
+#pragma omp parallel for schedule(static)
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    float m = 0.f;
+                    for (int yy = std::max(0, y - rr); yy <= std::min(h - 1, y + rr); ++yy) m = std::max(m, wT[size_t(yy) * w + x]);
+                    wD[size_t(y) * w + x] = m;
+                }
+            gaussBlur(wD, wB, w, h, 1.2);
+#pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < n; ++i) { const double ff = subj.faces.empty() ? 0.0 : fa[i]; excl[i] = std::max(excl[i], float(wB[i] * (1.0 - ff))); }
+        }
+
     }
 
     std::vector<float> wgtRaw(n, 0.f), wgt(n, 0.f), out(n), noMid(n);
