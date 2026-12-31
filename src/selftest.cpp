@@ -32,7 +32,9 @@
 #include <QDirIterator>
 #include <QPainter>
 #include <QThread>
-#include <sys/resource.h>
+#ifdef __unix__
+#include <sys/resource.h>   // getrusage is POSIX-specific (Linux and Android); other ports skip the RSS check
+#endif
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -46,6 +48,45 @@
 #include <QSet>
 #include <algorithm>
 #include <cstdio>
+
+namespace {
+// Deterministic lens-blur providers for the 0.8.5 ordering and cache tests; no model download needed.
+struct LensTestState {
+    QImage alphaRef, depthRef, expected;
+    std::vector<float> alpha, depth;
+    int alphaRuns = 0, depthRuns = 0;
+};
+LensTestState g_lensTest;
+bool lensTestSubject(int x, int y, int w, int h) {
+    return x >= w * 3 / 10 && x < w * 7 / 10 && y >= h / 5 && y < h * 4 / 5;
+}
+std::vector<float> lensTestAlpha(const QImage &ref, int w, int h) {
+    auto &t = g_lensTest;
+    const QImage in = ref.convertToFormat(QImage::Format_RGBX64);
+    if (t.alphaRuns == 0 || t.alphaRef != in) {
+        ++t.alphaRuns;
+        t.alphaRef = in.copy();
+        t.alpha.resize(size_t(w) * size_t(h));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                t.alpha[size_t(y) * size_t(w) + size_t(x)] = lensTestSubject(x, y, w, h) ? 1.f : 0.f;
+    }
+    return t.alpha;
+}
+std::vector<float> lensTestDepth(const QImage &ref, int w, int h) {
+    auto &t = g_lensTest;
+    const QImage in = ref.convertToFormat(QImage::Format_RGBX64);
+    if (t.depthRuns == 0 || t.depthRef != in) {
+        ++t.depthRuns;
+        t.depthRef = in.copy();
+        t.depth.resize(size_t(w) * size_t(h));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                t.depth[size_t(y) * size_t(w) + size_t(x)] = lensTestSubject(x, y, w, h) ? 0.9f : 0.1f;
+    }
+    return t.depth;
+}
+}
 
 static int g_fail = 0;
 static void check(bool ok, const QString &what) {
@@ -809,14 +850,21 @@ int runSelfTest(const QString &samplesDir) {
         // does not fail the run; the worst click is still reported.
         const qint64 medianMs = clickMs[clickMs.size() / 2], p90Ms = clickMs[clickMs.size() * 9 / 10];
         for (int i = 0; i < 50; ++i) { QCoreApplication::processEvents(QEventLoop::AllEvents, 20); QThread::msleep(10); }
-        rusage ru{};
-        getrusage(RUSAGE_SELF, &ru);
-        const double peakGB = double(ru.ru_maxrss) / (1024.0 * 1024.0);
+        double peakGB = -1.0;   // unavailable on non-Unix platforms
+#ifdef __unix__
+        {   // Linux reports ru_maxrss in KiB.
+            rusage ru{};
+            getrusage(RUSAGE_SELF, &ru);
+            peakGB = double(ru.ru_maxrss) / (1024.0 * 1024.0);
+        }
+#endif
         std::printf("  memory: 447+1 photos made in %lld ms, open + thumbnails %lld ms (longest stall %lld ms); "
                     "50 heal clicks at 1:1 on 24 MP: worst %lld ms, mean %lld ms, median %lld ms, p90 %lld ms; peak RSS %.2f GB; decode budget peak %d of %d MB\n",
                     (long long)mkMs, (long long)openMs, (long long)openStall, (long long)worst, (long long)(total / 50), (long long)medianMs, (long long)p90Ms, peakGB,
                     imageio::decodeBudgetPeakMB(), imageio::decodeBudgetMB());
+#ifdef __unix__
         check(peakGB < 2.5, "peak RSS under 2.5 GB (447-photo open + 50-click heal on 24 MP)");
+#endif
         // Load calibration: a fixed single-thread micro-benchmark run here scales the latency budget,
         // so background load (games, other jobs) does not fail a click that is fast on an idle machine.
         double benchMs = 0;
@@ -1702,6 +1750,124 @@ int runSelfTest(const QString &samplesDir) {
                 check(dm.size() == size_t(cSmall.width()) * cSmall.height() && (cSum / cN) > (bgSum / bgN) + 0.1,
                       QStringLiteral("0.8.4 Depth Anything V2 Small sign convention: near subject (%1) > far sky (%2)").arg(cSum / cN, 0, 'f', 2).arg(bgSum / bgN, 0, 'f', 2));
             }
+        }
+    }
+    {   // 0.8.5: lens blur uses healed pre-tone input; grain is the final pixel operation.
+        const AlphaFn oldAlpha = alphaProvider();
+        const DepthFn oldDepth = depthProvider();
+        g_lensTest = LensTestState();
+        setAlphaProvider(&lensTestAlpha);
+        setDepthProvider(&lensTestDepth);
+        const int w = 320, h = 240;
+        QImage src(w, h, QImage::Format_RGBX64);
+        for (int y = 0; y < h; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(src.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                const int v = 32000 + ((x / 3 + y / 3) % 2 ? 2500 : -2500);
+                row[x] = QRgba64::fromRgba64(quint16(v), quint16(v), quint16(v), 65535);
+            }
+        }
+        Adjust base;
+        base.lensBlur = 65;
+        base.lensBokeh = 0;
+        base.cropL = 5; base.cropR = 5;
+        Adjust::Spot spot;
+        spot.x = .08; spot.y = .1; spot.sx = .15; spot.sy = .12; spot.r = .025; spot.clone = true;
+        base.spots << spot;
+        QImage healed = src;
+        applySpots(healed, base.spots);
+        const QImage expected = applyGeometry(healed, base).convertToFormat(QImage::Format_RGBX64);
+
+        const QImage blurred = applyAdjust(src, base, 7).convertToFormat(QImage::Format_RGBX64);
+        check(g_lensTest.alphaRef == expected && g_lensTest.depthRef == expected &&
+              g_lensTest.alphaRuns == 1 && g_lensTest.depthRuns == 1,
+              "0.8.5 lens blur models receive the healed, geometry-applied pre-tone image");
+
+        Adjust changed = base;
+        changed.local.exposure = .7;
+        applyAdjust(src, changed, 7);
+        changed.local.warmth = 30;
+        changed.bw = true;
+        changed.vignette = 25;
+        applyAdjust(src, changed, 7);
+        check(g_lensTest.alphaRuns == 1 && g_lensTest.depthRuns == 1,
+              QStringLiteral("0.8.5 exposure and look changes reuse lens models (alpha %1, depth %2 runs)")
+                  .arg(g_lensTest.alphaRuns).arg(g_lensTest.depthRuns));
+
+        Adjust grained = base;
+        grained.grain = 50;
+        grained.vignette = 10;
+        const QImage plain = blurred;
+        Adjust vignetteOnly = base; vignetteOnly.vignette = 10;
+        const QImage noGrain = applyAdjust(src, vignetteOnly, 7).convertToFormat(QImage::Format_RGBX64);
+        const QImage withGrain = applyAdjust(src, grained, 7).convertToFormat(QImage::Format_RGBX64);
+        auto noise = [](const QImage &a, const QImage &b, bool subject) {
+            double sum = 0, sum2 = 0; int n = 0;
+            const int x0 = subject ? a.width() * 35 / 100 : a.width() * 3 / 100;
+            const int x1 = subject ? a.width() * 65 / 100 : a.width() * 20 / 100;
+            for (int y = a.height() * 3 / 10; y < a.height() * 7 / 10; ++y)
+                for (int x = x0; x < x1; ++x) {
+                    const auto *p0 = reinterpret_cast<const QRgba64 *>(a.constScanLine(y));
+                    const auto *p1 = reinterpret_cast<const QRgba64 *>(b.constScanLine(y));
+                    const double d = (double(p0[x].green()) - double(p1[x].green())) / 257.0;
+                    sum += d; sum2 += d * d; ++n;
+                }
+            const double mean = sum / std::max(1, n);
+            return std::sqrt(std::max(0.0, sum2 / std::max(1, n) - mean * mean));
+        };
+        const double bgNoise = noise(withGrain, noGrain, false), fgNoise = noise(withGrain, noGrain, true);
+        check(fgNoise > 1.0 && std::abs(bgNoise / fgNoise - 1.0) <= .15,
+              QStringLiteral("0.8.5 grain is uniform across lens blur (background %1, subject %2)")
+                  .arg(bgNoise, 0, 'f', 2).arg(fgNoise, 0, 'f', 2));
+        check(plain != expected && noGrain != plain, "0.8.5 lens blur and vignette both change the image");
+
+        QTemporaryDir lensTmp;
+        const QString lutPath = lensTmp.filePath("lens-085.cube");
+        {
+            QFile f(lutPath);
+            if (f.open(QIODevice::WriteOnly)) {
+                f.write("LUT_1D_SIZE 2\n0 0 0\n0.8 0.8 0.8\n");
+            }
+        }
+        Adjust lut = grained; lut.lut = lutPath;
+        Adjust lutNoGrain = lut; lutNoGrain.grain = 0;
+        const QImage lutA = applyAdjust(src, lut, 7).convertToFormat(QImage::Format_RGBX64);
+        const QImage lutB = applyAdjust(src, lutNoGrain, 7).convertToFormat(QImage::Format_RGBX64);
+        const double lutBg = noise(lutA, lutB, false), lutFg = noise(lutA, lutB, true);
+        check(loadCubeLut(lutPath).valid() && lutFg > 1 && std::abs(lutBg / lutFg - 1) <= .15,
+              "0.8.5 grain remains uniform after a LUT");
+
+        changed = lut;
+        changed.local.exposure = .35;
+        const QImage preview = applyAdjust(src, changed, 7);
+        ExportProfile profile;
+        const QImage exported = renderForExport(src, changed, profile, 7);
+        check(!preview.isNull() && preview == exported, "0.8.5 lens blur with vignette, LUT and grain: export equals preview");
+
+        changed = base;
+        changed.spots[0].sx = .7; changed.spots[0].sy = .6;
+        applyAdjust(src, changed, 7);
+        check(g_lensTest.alphaRuns == 2 && g_lensTest.depthRuns == 2, "0.8.5 changing a heal recomputes lens models");
+
+        setAlphaProvider(oldAlpha);
+        setDepthProvider(oldDepth);
+        g_lensTest = LensTestState();
+
+        if (aimask::available() && aimask::mattingPresent() && aimask::depthPresent()) {
+            // Installed providers: count real inference, including the default alpha fallback.
+            check(depthProvider() != nullptr, "0.8.5 depth provider is installed for lens blur");
+            QImage real = src.copy();
+            real.setPixelColor(0, 0, QColor(90, 100, 110));
+            Adjust ra; ra.lensBlur = 40; ra.angle = 0.7;
+            const auto before = aimask::lensInferenceCounts();
+            applyAdjust(real, ra, 3);
+            const auto first = aimask::lensInferenceCounts();
+            ra.local.exposure = 1.0;
+            applyAdjust(real, ra, 3);
+            const auto second = aimask::lensInferenceCounts();
+            check(first.depth == before.depth + 1 && second.depth == first.depth && second.matting == first.matting,
+                  QStringLiteral("0.8.5 real MODNet/depth inference is reused after exposure change (depth %1 -> %2)")
+                      .arg(first.depth - before.depth).arg(second.depth - before.depth));
         }
     }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");

@@ -229,7 +229,7 @@ Adjust Adjust::parse(const QString &s) {
                 if (f.size() >= 15) {
                     m.local.read("warm", f[10]); m.local.read("sat", f[11]);
                     m.density = std::clamp(f[12].toDouble(), 0.0, 100.0); m.autoMask = f[13].toInt() != 0;
-                    m.ai = std::clamp(f[14].toInt(), 0, 6);
+                    m.ai = std::clamp(f[14].toInt(), aiCode(AiMaskKind::None), aiCode(AiMaskKind::Remove));
                 }
                 if (m.type == 3 || m.type == 4)
                     for (const QString &ds : body.section('|', 1).split('/', Qt::SkipEmptyParts)) {
@@ -238,7 +238,7 @@ Adjust Adjust::parse(const QString &s) {
                             m.dabs.push_back({d[0].toDouble(), d[1].toDouble(), std::clamp(d[2].toDouble(), 0.0005, 1.0),
                                               std::clamp(d[3].toDouble(), 0.0, 100.0), std::clamp(d[4].toDouble(), 0.0, 100.0), d[5] == QLatin1String("1")});
                     }
-                if (m.type == 4 && m.ai == 0) m.ai = 1;
+                if (m.type == 4 && isAi(m.ai, AiMaskKind::None)) m.ai = aiCode(AiMaskKind::Subject);
                 a.masks.push_back(m);
             }
         }
@@ -656,7 +656,7 @@ Subject findSubject(const QImage &img) {
     for (const FaceInfo &f : s.faces) s.size = std::max(s.size, f.w);
     if (s.size < 8 && g_ai) {   // no face: person-mask height
         const int sw = 256, sh = std::max(1, int(std::lround(256.0 * img.height() / std::max(1, img.width()))));
-        std::vector<float> p = g_ai(2, img, sw, sh, .5, .5);
+        std::vector<float> p = g_ai(aiCode(AiMaskKind::Person), img, sw, sh, .5, .5);
         if (p.size() == size_t(sw) * sh) {
             int top = -1, bot = -1;
             for (int y = 0; y < sh; ++y) {
@@ -1137,19 +1137,19 @@ void pushPullFill(std::vector<float> &rgb, const std::vector<float> &valid, int 
 // 0.8.4: Depth-aware lens blur with push-pull background fill, Vogel-disk gather in linear RGB,
 // specular bokeh boost, and edge-decontaminated soft-alpha compositing.
 // Preview and export call this exact same function.
-void applyLensBlur(QImage &img, const Adjust &a) {
+void applyLensBlur(QImage &img, const QImage &ref, const Adjust &a) {
     if (a.lensBlur <= 1e-3 || img.isNull() || img.width() < 16 || img.height() < 16) return;
     const int w = img.width(), h = img.height();
     const size_t N = size_t(w) * h;
 
     // 1. Soft portrait alpha & depth map (normalized 0..1, 1 = near, 0 = far).
     std::vector<float> alpha;
-    if (g_alpha) alpha = g_alpha(img, w, h);
-    if (alpha.size() != N && g_ai) alpha = g_ai(1, img, w, h, 0.5, 0.5);
+    if (g_alpha) alpha = g_alpha(ref, w, h);
+    if (alpha.size() != N && g_ai) alpha = g_ai(aiCode(AiMaskKind::Subject), ref, w, h, 0.5, 0.5);
     if (alpha.size() != N) return;   // no subject segmentation available
 
     std::vector<float> depth;
-    if (g_depth) depth = g_depth(img, w, h);
+    if (g_depth) depth = g_depth(ref, w, h);
     if (depth.size() != N) {
         depth.resize(N);
         for (size_t i = 0; i < N; ++i) depth[i] = alpha[i] > 0.5f ? 0.8f : 0.2f;
@@ -1339,6 +1339,8 @@ void applyLensBlur(QImage &img, const Adjust &a) {
 }
 void setAlphaProvider(AlphaFn fn) { g_alpha = fn; }
 void setDepthProvider(DepthFn fn) { g_depth = fn; }
+AlphaFn alphaProvider() { return g_alpha; }
+DepthFn depthProvider() { return g_depth; }
 
 
 void setAiMaskProvider(AiMaskFn fn) { g_ai = fn; }
@@ -1664,7 +1666,7 @@ QMutex g_removeMutex;
 RemoveCache g_removeCache;
 }
 void setRemoveProvider(RemoveFn fn) { g_remove = fn; }
-static bool isRemoval(const Adjust::Mask &m) { return m.type == 3 && m.ai == 6; }
+static bool isRemoval(const Adjust::Mask &m) { return m.type == 3 && isAi(m.ai, AiMaskKind::Remove); }
 
 static void applyRemovals(QImage &img, const Adjust &a) {
     if (!g_remove || img.isNull()) return;
@@ -1688,7 +1690,7 @@ static void applyRemovals(QImage &img, const Adjust &a) {
         Adjust::Mask b = m;
         b.autoMask = false;
         b.invert = false;
-        b.ai = 0;
+        b.ai = aiCode(AiMaskKind::None);
         std::vector<float> map = maskMap(b, work.width(), work.height(), QImage());
         QString err;
         QImage out = g_remove(work, map, m.autoMask, &err);
@@ -2086,6 +2088,9 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
     const QImage maskRef = legacy ? img.copy() : QImage();   // what pre-0.6 masks were drawn on
 
     const int height = img.height(), width = img.width();
+    // Implicit copy; tone/colour detach img, leaving this healed, geometry-applied reference
+    // (and therefore the model cache key) independent of tone, look, vignette and grain.
+    const QImage lensRef = a.lensBlur > 1e-3 ? img : QImage();
     applyLocal(img, a.local, nullptr, &a);
     for (const Adjust::Mask &m : a.masks) {
         if (isRemoval(m)) continue;
@@ -2111,132 +2116,148 @@ QImage applyAdjust(const QImage &src, const Adjust &in, quint32 seed) {
         }
         applyLocal(img, m.local, map.data(), nullptr);
     }
-    // Finishing: split toning, vignette, grain (after masks, like a print).
-    if (a.splitSh != 0 || a.splitHi != 0 || a.vignette != 0 || a.grain > 0) {
-        const int W = img.width(), H = img.height();
-        const double gs = a.grain / 100.0 * 0.07 * 65535.0, vg = a.vignette / 100.0 * 0.75;
-        const double ss = std::abs(a.splitSh) / 100.0 * 0.12, sh = std::abs(a.splitHi) / 100.0 * 0.12;
-        // Split tone colours: 0.7 used warm orange (+) or cool teal (-) by sign; 0.8 can pick any hue.
-        auto toneColour = [](double hue, double signedAmount, double rgb[3]) {
-            if (hue < 0) {
-                const double sgn = signedAmount < 0 ? -1 : 1;
-                rgb[0] = sgn; rgb[1] = 0.25 * sgn; rgb[2] = -sgn;
-                return;
-            }
-            const double hr = hue * M_PI / 180;
-            // Unit hue direction around grey, scaled like the 0.7 orange vector (length ~1.44).
-            double cr = std::cos(hr), cg = std::cos(hr - 2 * M_PI / 3), cb = std::cos(hr + 2 * M_PI / 3);
-            const double m = (cr + cg + cb) / 3;
-            cr -= m; cg -= m; cb -= m;
-            const double len = std::max(1e-6, std::sqrt(cr * cr + cg * cg + cb * cb));
-            const double k = 1.4361 / len;
-            rgb[0] = cr * k; rgb[1] = cg * k; rgb[2] = cb * k;
-        };
-        double cs[3], chh[3];
-        toneColour(a.splitShHue, a.splitSh, cs);
-        toneColour(a.splitHiHue, a.splitHi, chh);
-        const double bal = std::clamp(a.splitBal, -100.0, 100.0) / 100.0;   // + favours highlights
-        const double gexp = 1.0 + bal;                                     // shadow weight exponent
-        const double hexp = 1.0 - bal;
-        const bool legacySplit = a.splitShHue < 0 && a.splitHiHue < 0 && std::abs(bal) < 1e-9;
-        // Grain: size relative to the 0.7 cell (short edge / 1200), roughness mixes fine and coarse octaves.
-        const double cell0 = std::max(1.0, std::min(W, H) / 1200.0);
-        const double cellF = std::max(0.5, cell0 * std::clamp(a.grainSize, 0.0, 100.0) / 25.0);
-        const int cell = std::max(1, int(cellF));
-        const bool legacyGrain = std::abs(a.grainSize - 25) < 1e-9 && std::abs(a.grainRough - 50) < 1e-9;   // default grain keeps the 0.7 pattern
-        const double rough = std::clamp(a.grainRough, 0.0, 100.0) / 100.0;
-        const quint32 gseed = a.seed;
-        // Vignette shape.
-        const bool legacyVig = std::abs(a.vigMid - 50) < 1e-9 && std::abs(a.vigRound) < 1e-9 && std::abs(a.vigFeather - 50) < 1e-9 && std::abs(a.vigHilite) < 1e-9;
-        const double mid = std::clamp(a.vigMid, 0.0, 100.0) / 100.0, feather = std::clamp(a.vigFeather, 0.0, 100.0) / 100.0;
-        const double roundness = std::clamp(a.vigRound, -100.0, 100.0) / 100.0, hp = std::clamp(a.vigHilite, 0.0, 100.0) / 100.0;
-        const double aspect = double(W) / double(H);
-        uchar *fbase = img.bits();
-        const qsizetype fstride = img.bytesPerLine();
-        auto hash = [](uint32_t x, uint32_t y, uint32_t sd) {
-            uint32_t hsh = x * 73856093u ^ y * 19349663u ^ sd * 83492791u;
-            hsh ^= hsh >> 13; hsh *= 0x5bd1e995u; hsh ^= hsh >> 15;
-            return (double(hsh & 0xffff) / 65535.0 - 0.5) * 2;
-        };
-        // Value noise at a given cell size, bilinear between cell centres.
-        auto vnoise = [&](double vx, double vy, double c, uint32_t sd) {
-            const double gx = vx / c - 0.5, gy = vy / c - 0.5;
-            const double fx = std::floor(gx), fy = std::floor(gy);
-            const double tx = gx - fx, ty = gy - fy;
-            const int ix = int(fx), iy = int(fy);
-            const double n00 = hash(uint32_t(ix), uint32_t(iy), sd), n10 = hash(uint32_t(ix + 1), uint32_t(iy), sd);
-            const double n01 = hash(uint32_t(ix), uint32_t(iy + 1), sd), n11 = hash(uint32_t(ix + 1), uint32_t(iy + 1), sd);
-            return (n00 * (1 - tx) + n10 * tx) * (1 - ty) + (n01 * (1 - tx) + n11 * tx) * ty;
-        };
-#pragma omp parallel for schedule(static)
-        for (int y = 0; y < H; ++y) {
-            auto *row = reinterpret_cast<QRgba64 *>(fbase + y * fstride);
-            const double dy = (y + 0.5) / H - 0.5;
-            for (int x = 0; x < W; ++x) {
-                double r = row[x].red(), g = row[x].green(), b = row[x].blue();
-                const double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 65535.0;
-                if (legacySplit) {
-                    const double ws = a.splitSh / 100.0 * 0.12 * (1 - lum) * (1 - lum), wh = a.splitHi / 100.0 * 0.12 * lum * lum;
-                    const double t = (ws + wh) * 65535.0;
-                    r += t; g += 0.25 * t; b -= t;
-                } else {
-                    const double ws = ss * std::pow(1 - lum, 2 * gexp), wh = sh * std::pow(lum, 2 * hexp);
-                    r += (ws * cs[0] + wh * chh[0]) * 65535.0;
-                    g += (ws * cs[1] + wh * chh[1]) * 65535.0;
-                    b += (ws * cs[2] + wh * chh[2]) * 65535.0;
+    // Lens blur precedes finishing so the vignette covers the blurred result and grain stays uniform.
+    if (a.lensBlur > 1e-3) applyLensBlur(img, lensRef, a);
+    CubeLut finishLut;
+    if (!a.lut.isEmpty() && a.lutAmount > 1e-3) {
+        finishLut = loadCubeLut(a.lut);
+        if (!finishLut.valid() || (!a.lutHash.isEmpty() && finishLut.sha256 != a.lutHash)) finishLut = CubeLut();
+    }
+    // Finishing: split toning, vignette, optional LUT, then grain (the last pixel operation).
+    enum class Finish { All, BeforeGrain, GrainOnly };
+    const auto finish = [&](Finish mode) {
+        const bool beforeGrain = mode != Finish::GrainOnly;
+        const bool addGrain = mode != Finish::BeforeGrain;
+        if ((beforeGrain && (a.splitSh != 0 || a.splitHi != 0 || a.vignette != 0)) || (addGrain && a.grain > 0)) {
+            const int W = img.width(), H = img.height();
+            const double gs = !addGrain ? 0.0 : a.grain / 100.0 * 0.07 * 65535.0, vg = !beforeGrain ? 0.0 : a.vignette / 100.0 * 0.75;
+            const double ss = std::abs(a.splitSh) / 100.0 * 0.12, sh = std::abs(a.splitHi) / 100.0 * 0.12;
+            // Split tone colours: 0.7 used warm orange (+) or cool teal (-) by sign; 0.8 can pick any hue.
+            auto toneColour = [](double hue, double signedAmount, double rgb[3]) {
+                if (hue < 0) {
+                    const double sgn = signedAmount < 0 ? -1 : 1;
+                    rgb[0] = sgn; rgb[1] = 0.25 * sgn; rgb[2] = -sgn;
+                    return;
                 }
-                if (vg != 0) {
-                    const double dx = (x + 0.5) / W - 0.5;
-                    double d2;
-                    if (legacyVig) d2 = std::min(1.0, (dx * dx + dy * dy) * 2.0);
-                    else {
-                        // Frame-shaped distance (0 centre, 1 corner) blended toward a circle by roundness > 0,
-                        // or toward a rectangle by roundness < 0.
-                        const double ex = dx * 2, ey = dy * 2;   // -1..1
-                        const double ell = std::sqrt((ex * ex + ey * ey) / 2);
-                        double shape = ell;
-                        if (roundness > 0) {
-                            const double px = dx * W, py = dy * H, half = 0.5 * std::hypot(double(W), double(H));
-                            shape = ell + (std::hypot(px, py) / half - ell) * roundness;
-                        } else if (roundness < 0) {
-                            const double rect = std::max(std::abs(ex), std::abs(ey));
-                            shape = ell + (rect - ell) * (-roundness);
+                const double hr = hue * M_PI / 180;
+                // Unit hue direction around grey, scaled like the 0.7 orange vector (length ~1.44).
+                double cr = std::cos(hr), cg = std::cos(hr - 2 * M_PI / 3), cb = std::cos(hr + 2 * M_PI / 3);
+                const double m = (cr + cg + cb) / 3;
+                cr -= m; cg -= m; cb -= m;
+                const double len = std::max(1e-6, std::sqrt(cr * cr + cg * cg + cb * cb));
+                const double k = 1.4361 / len;
+                rgb[0] = cr * k; rgb[1] = cg * k; rgb[2] = cb * k;
+            };
+            double cs[3], chh[3];
+            toneColour(a.splitShHue, a.splitSh, cs);
+            toneColour(a.splitHiHue, a.splitHi, chh);
+            const double bal = std::clamp(a.splitBal, -100.0, 100.0) / 100.0;   // + favours highlights
+            const double gexp = 1.0 + bal;                                     // shadow weight exponent
+            const double hexp = 1.0 - bal;
+            const bool legacySplit = a.splitShHue < 0 && a.splitHiHue < 0 && std::abs(bal) < 1e-9;
+            // Grain: size relative to the 0.7 cell (short edge / 1200), roughness mixes fine and coarse octaves.
+            const double cell0 = std::max(1.0, std::min(W, H) / 1200.0);
+            const double cellF = std::max(0.5, cell0 * std::clamp(a.grainSize, 0.0, 100.0) / 25.0);
+            const int cell = std::max(1, int(cellF));
+            const bool legacyGrain = std::abs(a.grainSize - 25) < 1e-9 && std::abs(a.grainRough - 50) < 1e-9;   // default grain keeps the 0.7 pattern
+            const double rough = std::clamp(a.grainRough, 0.0, 100.0) / 100.0;
+            const quint32 gseed = a.seed;
+            // Vignette shape.
+            const bool legacyVig = std::abs(a.vigMid - 50) < 1e-9 && std::abs(a.vigRound) < 1e-9 && std::abs(a.vigFeather - 50) < 1e-9 && std::abs(a.vigHilite) < 1e-9;
+            const double mid = std::clamp(a.vigMid, 0.0, 100.0) / 100.0, feather = std::clamp(a.vigFeather, 0.0, 100.0) / 100.0;
+            const double roundness = std::clamp(a.vigRound, -100.0, 100.0) / 100.0, hp = std::clamp(a.vigHilite, 0.0, 100.0) / 100.0;
+            const double aspect = double(W) / double(H);
+            uchar *fbase = img.bits();
+            const qsizetype fstride = img.bytesPerLine();
+            auto hash = [](uint32_t x, uint32_t y, uint32_t sd) {
+                uint32_t hsh = x * 73856093u ^ y * 19349663u ^ sd * 83492791u;
+                hsh ^= hsh >> 13; hsh *= 0x5bd1e995u; hsh ^= hsh >> 15;
+                return (double(hsh & 0xffff) / 65535.0 - 0.5) * 2;
+            };
+            // Value noise at a given cell size, bilinear between cell centres.
+            auto vnoise = [&](double vx, double vy, double c, uint32_t sd) {
+                const double gx = vx / c - 0.5, gy = vy / c - 0.5;
+                const double fx = std::floor(gx), fy = std::floor(gy);
+                const double tx = gx - fx, ty = gy - fy;
+                const int ix = int(fx), iy = int(fy);
+                const double n00 = hash(uint32_t(ix), uint32_t(iy), sd), n10 = hash(uint32_t(ix + 1), uint32_t(iy), sd);
+                const double n01 = hash(uint32_t(ix), uint32_t(iy + 1), sd), n11 = hash(uint32_t(ix + 1), uint32_t(iy + 1), sd);
+                return (n00 * (1 - tx) + n10 * tx) * (1 - ty) + (n01 * (1 - tx) + n11 * tx) * ty;
+            };
+    #pragma omp parallel for schedule(static)
+            for (int y = 0; y < H; ++y) {
+                auto *row = reinterpret_cast<QRgba64 *>(fbase + y * fstride);
+                const double dy = (y + 0.5) / H - 0.5;
+                for (int x = 0; x < W; ++x) {
+                    double r = row[x].red(), g = row[x].green(), b = row[x].blue();
+                    const double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 65535.0;
+                    if (beforeGrain) {
+                        if (legacySplit) {
+                            const double ws = a.splitSh / 100.0 * 0.12 * (1 - lum) * (1 - lum), wh = a.splitHi / 100.0 * 0.12 * lum * lum;
+                            const double t = (ws + wh) * 65535.0;
+                            r += t; g += 0.25 * t; b -= t;
+                        } else {
+                            const double ws = ss * std::pow(1 - lum, 2 * gexp), wh = sh * std::pow(lum, 2 * hexp);
+                            r += (ws * cs[0] + wh * chh[0]) * 65535.0;
+                            g += (ws * cs[1] + wh * chh[1]) * 65535.0;
+                            b += (ws * cs[2] + wh * chh[2]) * 65535.0;
                         }
-                        (void)aspect;
-                        shape = std::min(1.0, shape);
-                        // Midpoint moves where the falloff starts; feather sets its width.
-                        const double start = mid * 0.9;
-                        const double fw = 0.15 + feather * 1.2;
-                        const double t = std::clamp((shape - start) / fw, 0.0, 1.0);
-                        d2 = t * t * (3 - 2 * t);
-                        d2 = std::sqrt(d2);   // so d2*d2 below equals the smooth step
                     }
-                    double f = vg > 0 ? 1 - vg * d2 * d2 : 1 - vg * d2 * d2 * 0.6;
-                    if (!legacyVig && vg > 0 && hp > 0) f = 1 - (1 - f) * (1 - hp * lum * lum * lum);
-                    r *= f; g *= f; b *= f;
-                }
-                if (gs > 0) {
-                    double n;
-                    if (legacyGrain) {
-                        n = hash(uint32_t(x / cell), uint32_t(y / cell), 0);
-                    } else {
-                        const double fine = vnoise(x + 0.5, y + 0.5, std::max(0.7, cellF * 0.6), gseed ^ 0x9e3779b9u);
-                        const double coarse = vnoise(x + 0.5, y + 0.5, cellF * 2.2, gseed ^ 0x85ebca6bu);
-                        n = fine * (1 - rough) + coarse * rough;
-                        n *= 1.6;   // interpolated noise has lower variance; bring it back toward 0.7 strength
+                    if (vg != 0) {
+                        const double dx = (x + 0.5) / W - 0.5;
+                        double d2;
+                        if (legacyVig) d2 = std::min(1.0, (dx * dx + dy * dy) * 2.0);
+                        else {
+                            // Frame-shaped distance (0 centre, 1 corner) blended toward a circle by roundness > 0,
+                            // or toward a rectangle by roundness < 0.
+                            const double ex = dx * 2, ey = dy * 2;   // -1..1
+                            const double ell = std::sqrt((ex * ex + ey * ey) / 2);
+                            double shape = ell;
+                            if (roundness > 0) {
+                                const double px = dx * W, py = dy * H, half = 0.5 * std::hypot(double(W), double(H));
+                                shape = ell + (std::hypot(px, py) / half - ell) * roundness;
+                            } else if (roundness < 0) {
+                                const double rect = std::max(std::abs(ex), std::abs(ey));
+                                shape = ell + (rect - ell) * (-roundness);
+                            }
+                            (void)aspect;
+                            shape = std::min(1.0, shape);
+                            // Midpoint moves where the falloff starts; feather sets its width.
+                            const double start = mid * 0.9;
+                            const double fw = 0.15 + feather * 1.2;
+                            const double t = std::clamp((shape - start) / fw, 0.0, 1.0);
+                            d2 = t * t * (3 - 2 * t);
+                            d2 = std::sqrt(d2);   // so d2*d2 below equals the smooth step
+                        }
+                        double f = vg > 0 ? 1 - vg * d2 * d2 : 1 - vg * d2 * d2 * 0.6;
+                        if (!legacyVig && vg > 0 && hp > 0) f = 1 - (1 - f) * (1 - hp * lum * lum * lum);
+                        r *= f; g *= f; b *= f;
                     }
-                    n *= gs * (1 - 0.6 * std::abs(lum - 0.5) * 2);
-                    r += n; g += n; b += n;   // luminance only
+                    if (gs > 0) {
+                        double n;
+                        if (legacyGrain) {
+                            n = hash(uint32_t(x / cell), uint32_t(y / cell), 0);
+                        } else {
+                            const double fine = vnoise(x + 0.5, y + 0.5, std::max(0.7, cellF * 0.6), gseed ^ 0x9e3779b9u);
+                            const double coarse = vnoise(x + 0.5, y + 0.5, cellF * 2.2, gseed ^ 0x85ebca6bu);
+                            n = fine * (1 - rough) + coarse * rough;
+                            n *= 1.6;   // interpolated noise has lower variance; bring it back toward 0.7 strength
+                        }
+                        n *= gs * (1 - 0.6 * std::abs(lum - 0.5) * 2);
+                        r += n; g += n; b += n;   // luminance only
+                    }
+                    row[x] = QRgba64::fromRgba64(quint16(std::clamp(r, 0.0, 65535.0)), quint16(std::clamp(g, 0.0, 65535.0)),
+                                                 quint16(std::clamp(b, 0.0, 65535.0)), 65535);
                 }
-                row[x] = QRgba64::fromRgba64(quint16(std::clamp(r, 0.0, 65535.0)), quint16(std::clamp(g, 0.0, 65535.0)),
-                                             quint16(std::clamp(b, 0.0, 65535.0)), 65535);
             }
         }
-    }
-    if (a.lensBlur > 1e-3) applyLensBlur(img, a);
-    if (!a.lut.isEmpty() && a.lutAmount > 1e-3) {
-        const CubeLut cl = loadCubeLut(a.lut);
-        if (cl.valid() && (a.lutHash.isEmpty() || cl.sha256 == a.lutHash)) applyCubeLut(img, cl, a.lutAmount / 100.0);
+    };
+    if (finishLut.valid()) {
+        finish(Finish::BeforeGrain);
+        applyCubeLut(img, finishLut, a.lutAmount / 100.0);
+        finish(Finish::GrainOnly);
+    } else {
+        finish(Finish::All);
     }
     return deep ? img : img.convertToFormat(QImage::Format_RGB32);
 }

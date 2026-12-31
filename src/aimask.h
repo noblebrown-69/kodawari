@@ -42,5 +42,8 @@ bool mattingPresent();
 bool depthPresent();
 std::vector<float> portraitAlpha(const QImage &ref, int w, int h);
 std::vector<float> depthMap(const QImage &ref, int w, int h);
+// Actual inference counts for portrait matting and depth (cache hits do not increment them).
+struct LensInferenceCounts { int matting = 0, depth = 0; };
+LensInferenceCounts lensInferenceCounts();
 QImage lamaRemove(const QImage &src, std::vector<float> mask, bool overrideSubject, QString *error = nullptr);
 }

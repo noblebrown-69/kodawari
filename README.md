@@ -7,6 +7,9 @@ darktable read.
 
 ![grid](docs/screenshots/grid.png)
 
+## 0.8.5: pipeline hardening
+- Lens blur now analyses the healed image before tone changes, keeps grain uniform across subject and background, and includes small documentation, mask-kind and portability cleanups.
+
 ## 0.8.4: background blur v2
 - **Portrait matting.** Replaces 320 px U2-Net upscale with **MODNet** (modnet_photographic_portrait_matting.onnx, Apache-2.0, 25 MB) plus trimap-band 3-channel RGB guided-filter refinement for hair strands and lace.
 - **Depth-aware lens blur.** Uses **Depth Anything V2 Small** (depth_anything_v2_small.onnx, Apache-2.0, 95 MB; normalized 1 = near, 0 = far) with focus anchored at median subject depth (or click-to-focus on the photo).

@@ -10,6 +10,7 @@
 #include <QStandardPaths>
 #include <QThread>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -43,7 +44,18 @@ const Model kModnet{"modnet_photographic_portrait_matting.onnx",
 const Model kDepth{"depth_anything_v2_small.onnx",
                    "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
                    "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"};
-const Model &modelFor(int kind) { return kind == 5 ? kSamEnc : kind == 2 || kind == 3 ? kPerson : kSubject; }
+const Model &modelFor(int kind) {
+    switch (static_cast<AiMaskKind>(kind)) {
+    case AiMaskKind::ClickSelect: return kSamEnc;
+    case AiMaskKind::Person:
+    case AiMaskKind::Skin: return kPerson;
+    case AiMaskKind::None:
+    case AiMaskKind::Subject:
+    case AiMaskKind::Background:
+    case AiMaskKind::Remove: return kSubject;
+    }
+    return kSubject;
+}
 bool present(const Model &m) { return QFileInfo::exists(findModel(QString::fromLatin1(m.file))); }
 constexpr int kSide = 320;
 
@@ -53,6 +65,7 @@ std::function<void(qint64, qint64)> g_progress;
 std::set<QString> g_downloading;
 std::map<std::pair<QString, QByteArray>, std::vector<float>> g_cache;   // (model, image hash) -> 320x320
 std::vector<std::pair<QString, QByteArray>> g_order;
+// Bounded caches: 12 segmentation entries here, 8 portrait-matting entries and 8 depth entries (below).
 
 QByteArray imageKey(const QImage &ref) {
     const QImage t = ref.scaled(24, 24, Qt::IgnoreAspectRatio, Qt::FastTransformation).convertToFormat(QImage::Format_RGB888);
@@ -361,7 +374,7 @@ QString findModel(const QString &file) {
     }
     return modelDir() + '/' + file;
 }
-bool modelPresent(int kind) { return present(modelFor(kind)) && (kind != 5 || present(kSamDec)); }
+bool modelPresent(int kind) { return present(modelFor(kind)) && (!isAi(kind, AiMaskKind::ClickSelect) || present(kSamDec)); }
 
 std::vector<FaceInfo> detectFaces(const QImage &src) {
     std::vector<FaceInfo> out;
@@ -415,12 +428,31 @@ std::vector<FaceInfo> detectFaces(const QImage &src) {
     return out;
 }
 
-void install() { setAiMaskProvider(&provider); setFaceProvider(&detectFaces); setRemoveProvider(&lamaRemove); }
-int modelSizeMB(int kind) { return kind == 2 || kind == 3 ? 176 : kind == 5 ? 37 : 5; }
+namespace {
+std::vector<float> lensDepthProvider(const QImage &ref, int w, int h) {
+    return depthPresent() ? depthMap(ref, w, h) : std::vector<float>();   // empty keeps the mask-based depth fallback
+}
+}
+void install() {
+    setAiMaskProvider(&provider); setFaceProvider(&detectFaces); setRemoveProvider(&lamaRemove);
+    setDepthProvider(&lensDepthProvider);
+}
+int modelSizeMB(int kind) {
+    switch (static_cast<AiMaskKind>(kind)) {
+    case AiMaskKind::Person:
+    case AiMaskKind::Skin: return 176;
+    case AiMaskKind::ClickSelect: return 37;
+    case AiMaskKind::None:
+    case AiMaskKind::Subject:
+    case AiMaskKind::Background:
+    case AiMaskKind::Remove: return 5;
+    }
+    return 5;
+}
 void downloadModel(int kind) {
     if (!available()) return;
     if (!present(modelFor(kind))) startDownload(modelFor(kind));
-    if (kind == 5 && !present(kSamDec)) startDownload(kSamDec);
+    if (isAi(kind, AiMaskKind::ClickSelect) && !present(kSamDec)) startDownload(kSamDec);
 }
 bool downloading(int kind) { std::lock_guard<std::mutex> lk(g_mu); return g_downloading.count(QString::fromLatin1(modelFor(kind).file)) > 0; }
 void setProgressCallback(std::function<void(qint64, qint64)> fn) { std::lock_guard<std::mutex> lk(g_mu); g_progress = std::move(fn); }
@@ -507,11 +539,11 @@ void guidedRefine(std::vector<float> &p, const QImage &ref, int w, int h) {
 
 static void guidedRefineTrimap(std::vector<float> &p, const QImage &ref, int w, int h, float eps, bool trimapOnly);
 std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px, double py) {
-    if (!available() || ref.isNull() || w <= 0 || h <= 0 || kind < 1 || kind > 5) return {};
-    if (kind == 5) {
+    if (!available() || ref.isNull() || w <= 0 || h <= 0 || kind < aiCode(AiMaskKind::Subject) || kind > aiCode(AiMaskKind::ClickSelect)) return {};
+    if (isAi(kind, AiMaskKind::ClickSelect)) {
         if (!present(kSamEnc)) startDownload(kSamEnc);
         if (!present(kSamDec)) startDownload(kSamDec);
-        if (!modelPresent(5)) return {};
+        if (!modelPresent(aiCode(AiMaskKind::ClickSelect))) return {};
 #ifdef KODAWARI_HAVE_ORT
         return clickSelect(ref, w, h, std::clamp(px, 0.0, 1.0), std::clamp(py, 0.0, 1.0));
 #else
@@ -538,14 +570,14 @@ std::vector<float> segment(int kind, const QImage &ref, int w, int h, double px,
 #endif
     if (base.empty()) return {};
     std::vector<float> out = resample(base, w, h);
-    if ((kind == 1 || kind == 4) && present(kModnet)) {
+    if ((isAi(kind, AiMaskKind::Subject) || isAi(kind, AiMaskKind::Background)) && present(kModnet)) {
         out = portraitAlpha(ref, w, h);
-        if (kind == 4) for (float &v : out) v = 1.f - v;
+        if (isAi(kind, AiMaskKind::Background)) for (float &v : out) v = 1.f - v;
         return out;
     }
-    if (kind == 4) for (float &v : out) v = 1 - v;
-    if ((kind == 1 || kind == 4)) guidedRefineTrimap(out, ref, w, h, 2e-4f, true);
-    if (kind == 3) {
+    if (isAi(kind, AiMaskKind::Background)) for (float &v : out) v = 1 - v;
+    if ((isAi(kind, AiMaskKind::Subject) || isAi(kind, AiMaskKind::Background))) guidedRefineTrimap(out, ref, w, h, 2e-4f, true);
+    if (isAi(kind, AiMaskKind::Skin)) {
         const QImage rr = ref.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGBX64);
         for (int y = 0; y < h; ++y) {
             const QRgba64 *l = reinterpret_cast<const QRgba64 *>(rr.constScanLine(y));
@@ -585,7 +617,7 @@ QImage lamaRemove(const QImage &src, std::vector<float> mask, bool overrideSubje
     const int w = src.width(), h = src.height();
     if (mask.size() != size_t(w) * h) return fail(QStringLiteral("mask size mismatch"));
     if (!overrideSubject) {
-        std::vector<float> subj = segment(1, src, w, h);
+        std::vector<float> subj = segment(aiCode(AiMaskKind::Subject), src, w, h);
         if (subj.size() != mask.size()) return fail(QStringLiteral("subject mask unavailable; LaMa stays off the subject"));
         mask = clipRemovalMask(mask, subj, false);
     }
@@ -794,6 +826,11 @@ static std::vector<float> resample2D(const std::vector<float> &src, int sw, int 
 bool mattingPresent() { return present(kModnet); }
 bool depthPresent() { return present(kDepth); }
 
+namespace {
+std::atomic<int> g_mattingRuns{0}, g_depthRuns{0};
+}
+LensInferenceCounts lensInferenceCounts() { return {g_mattingRuns.load(), g_depthRuns.load()}; }
+
 std::vector<float> portraitAlpha(const QImage &ref, int w, int h) {
     if (ref.isNull() || w <= 0 || h <= 0) return {};
 #ifdef KODAWARI_HAVE_ORT
@@ -832,6 +869,7 @@ std::vector<float> portraitAlpha(const QImage &ref, int w, int h) {
                 auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
                 auto tin = Ort::Value::CreateTensor<float>(mem, in.data(), in.size(), sh, 4);
                 const char *ins[] = {inName.get()}, *outs[] = {outName.get()};
+                ++g_mattingRuns;
                 auto res = sess->Run(Ort::RunOptions{nullptr}, ins, &tin, 1, outs, 1);
                 auto osh = res[0].GetTensorTypeAndShapeInfo().GetShape();
                 e.mh = int(osh[osh.size() - 2]); e.mw = int(osh[osh.size() - 1]);
@@ -852,8 +890,8 @@ std::vector<float> portraitAlpha(const QImage &ref, int w, int h) {
         }
     }
 #endif
-    std::vector<float> fallback = segment(2, ref, w, h);
-    if (fallback.empty()) fallback = segment(1, ref, w, h);
+    std::vector<float> fallback = segment(aiCode(AiMaskKind::Person), ref, w, h);
+    if (fallback.empty()) fallback = segment(aiCode(AiMaskKind::Subject), ref, w, h);
     if (!fallback.empty()) guidedRefineTrimap(fallback, ref, w, h, 2e-4f, true);
     return fallback;
 }
@@ -894,6 +932,7 @@ std::vector<float> depthMap(const QImage &ref, int w, int h) {
                 auto mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
                 auto tin = Ort::Value::CreateTensor<float>(mem, in.data(), in.size(), sh, 4);
                 const char *ins[] = {inName.get()}, *outs[] = {outName.get()};
+                ++g_depthRuns;
                 auto res = sess->Run(Ort::RunOptions{nullptr}, ins, &tin, 1, outs, 1);
                 auto osh = res[0].GetTensorTypeAndShapeInfo().GetShape();
                 e.dh = int(osh[osh.size() - 2]); e.dw = int(osh[osh.size() - 1]);

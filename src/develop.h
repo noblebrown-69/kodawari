@@ -7,7 +7,13 @@
 #include <QPointF>
 #include <vector>
 
-// Basic, fast develop adjustments applied to 8-bit sRGB (previews and export).
+// Serialized AI mask kinds; the numeric values are part of the saved develop format.
+enum class AiMaskKind { None = 0, Subject = 1, Person = 2, Skin = 3, Background = 4, ClickSelect = 5, Remove = 6 };
+constexpr int aiCode(AiMaskKind k) { return static_cast<int>(k); }
+constexpr bool isAi(int value, AiMaskKind k) { return static_cast<AiMaskKind>(value) == k; }
+
+// Basic, fast develop adjustments computed at 16 bits per channel (previews and export).
+// A 64-bit input stays Format_RGBX64; an 8-bit input is converted back to Format_RGB32.
 // Slider ranges follow Lightroom: exposure in EV (-5..5), the rest -100..100.
 // The skin sliders act only on skin hues (orange, ~25 deg), the way Lightroom's
 // HSL Orange is used for swim and boudoir work; vibrance spares skin too.
@@ -129,6 +135,8 @@ using AlphaFn = std::vector<float> (*)(const QImage &ref, int w, int h);
 using DepthFn = std::vector<float> (*)(const QImage &ref, int w, int h);
 void setAlphaProvider(AlphaFn fn);
 void setDepthProvider(DepthFn fn);
+AlphaFn alphaProvider();
+DepthFn depthProvider();
 // Skin-tone weight 0..1 for 16-bit RGB (orange hues).
 double skinWeight16(double r, double g, double b);
 // 0.8.3: .cube 1D/3D LUT support (tetrahedral 3D interpolation) and source SHA-256 fingerprint.
