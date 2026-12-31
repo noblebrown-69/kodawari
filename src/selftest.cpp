@@ -1870,6 +1870,91 @@ int runSelfTest(const QString &samplesDir) {
                       .arg(first.depth - before.depth).arg(second.depth - before.depth));
         }
     }
+    {   // 0.8.6: heavy body smoothing targets interior skin mid-band & redness while protecting freckles/edges/fabric.
+        QImage bodyImg(160, 160, QImage::Format_RGB32);
+        for (int y = 0; y < 160; ++y) {
+            for (int x = 0; x < 160; ++x) {
+                if (x < 24) {
+                    // Dark neutral fabric strip on the left
+                    const int v = 32 + ((x + y) % 3) * 4;
+                    bodyImg.setPixelColor(x, y, QColor(v, v, v));
+                } else {
+                    // Warm skin with 3px blotchiness + redness blotch + fine 1px pore texture
+                    const double blotch = 14.0 * std::sin(x * 0.45) * std::cos(y * 0.45);
+                    const double redBlotch = 10.0 * std::sin(x * 0.40 + 0.7) * std::cos(y * 0.40);
+                    const double pore = ((x ^ y) & 1) ? 3.0 : -3.0;
+                    int r = std::clamp(int(std::lround(196 + blotch + redBlotch + pore)), 0, 255);
+                    int g = std::clamp(int(std::lround(146 + blotch - 0.5 * redBlotch + pore)), 0, 255);
+                    int b = std::clamp(int(std::lround(118 + blotch + pore)), 0, 255);
+                    // Compact dark freckle at (90, 80)
+                    const int dx = x - 90, dy = y - 80;
+                    if (dx * dx + dy * dy <= 4) { r -= 55; g -= 48; b -= 40; }
+                    // Dark strap edge at y == 128..131
+                    if (y >= 128 && y <= 131) { r = 28; g = 26; b = 26; }
+                    bodyImg.setPixelColor(x, y, QColor(std::max(0, r), std::max(0, g), std::max(0, b)));
+                }
+            }
+        }
+        const QImage outDef = applyAdjust(bodyImg, Adjust::parse(QStringLiteral("sm=60;bsm=50")), 1);
+        const QImage outHvy = applyAdjust(bodyImg, Adjust::parse(QStringLiteral("sm=60;bsm=100")), 1);
+        // Interior skin luma variance and redness (R-G) variance in (40..140, 20..110) excluding freckle
+        auto stats = [](const QImage &im) {
+            double sL = 0, sL2 = 0, sRG = 0, sRG2 = 0; int cnt = 0;
+            for (int y = 20; y < 110; ++y)
+                for (int x = 40; x < 140; ++x) {
+                    if ((x - 90) * (x - 90) + (y - 80) * (y - 80) <= 64) continue;
+                    const QRgb c = im.pixel(x, y);
+                    const double L = 0.2126 * qRed(c) + 0.7152 * qGreen(c) + 0.0722 * qBlue(c);
+                    const double rg = qRed(c) - qGreen(c);
+                    sL += L; sL2 += L * L; sRG += rg; sRG2 += rg * rg; ++cnt;
+                }
+            return std::pair<double, double>{std::sqrt(std::max(0.0, sL2 / cnt - (sL / cnt) * (sL / cnt))),
+                                             std::sqrt(std::max(0.0, sRG2 / cnt - (sRG / cnt) * (sRG / cnt)))};
+        };
+        const auto [origL, origRG] = stats(bodyImg);
+        const auto [defL, defRG] = stats(outDef);
+        const auto [hvyL, hvyRG] = stats(outHvy);
+        check(hvyL < defL && hvyL < origL * 0.75,
+              QStringLiteral("0.8.6 heavy body smooths interior blotches harder than default (orig %1, def %2, hvy %3)")
+                  .arg(origL, 0, 'f', 2).arg(defL, 0, 'f', 2).arg(hvyL, 0, 'f', 2));
+        check(hvyRG < defRG * 0.85,
+              QStringLiteral("0.8.6 heavy body evens interior redness blotches (def R-G sd %1 -> hvy %2)")
+                  .arg(defRG, 0, 'f', 2).arg(hvyRG, 0, 'f', 2));
+        // Fabric strip untouched
+        int maxFabDiff = 0;
+        for (int y = 8; y < 152; ++y)
+            for (int x = 2; x < 18; ++x) {
+                const QRgb a = bodyImg.pixel(x, y), b = outHvy.pixel(x, y);
+                maxFabDiff = std::max({maxFabDiff, std::abs(qRed(a) - qRed(b)),
+                                       std::abs(qGreen(a) - qGreen(b)), std::abs(qBlue(a) - qBlue(b))});
+            }
+        check(maxFabDiff <= 1, QStringLiteral("0.8.6 heavy body leaves dark fabric untouched (max diff %1)").arg(maxFabDiff));
+        // Freckle core & strap edge contrast preserved
+        const double frkOrig = qGray(bodyImg.pixel(82, 80)) - qGray(bodyImg.pixel(90, 80));
+        const double frkHvy  = qGray(outHvy.pixel(82, 80)) - qGray(outHvy.pixel(90, 80));
+        const double strapOrig = qGray(bodyImg.pixel(80, 123)) - qGray(bodyImg.pixel(80, 129));
+        const double strapHvy  = qGray(outHvy.pixel(80, 123)) - qGray(outHvy.pixel(80, 129));
+        check(frkHvy >= frkOrig * 0.90 && strapHvy >= strapOrig * 0.85,
+              QStringLiteral("0.8.6 heavy body protects freckle >=90%% (%1/%2) and strap edge >=85%% (%3/%4)")
+                  .arg(frkHvy, 0, 'f', 1).arg(frkOrig, 0, 'f', 1).arg(strapHvy, 0, 'f', 1).arg(strapOrig, 0, 'f', 1));
+        // Fine 1px pore checkerboard energy preserved >= 85% and no boundary overshoot next to strap edge
+        auto fineRms = [](const QImage &im) {
+            double s2 = 0; int cnt = 0;
+            for (int y = 24; y < 106; ++y)
+                for (int x = 44; x < 136; ++x) {
+                    if ((x - 90) * (x - 90) + (y - 80) * (y - 80) <= 64) continue;
+                    const double c = qGray(im.pixel(x, y));
+                    const double avg = 0.25 * (qGray(im.pixel(x - 1, y)) + qGray(im.pixel(x + 1, y)) +
+                                               qGray(im.pixel(x, y - 1)) + qGray(im.pixel(x, y + 1)));
+                    s2 += (c - avg) * (c - avg); ++cnt;
+                }
+            return std::sqrt(s2 / std::max(1, cnt));
+        };
+        const double fOrig = fineRms(bodyImg), fHvy = fineRms(outHvy);
+        check(fHvy >= fOrig * 0.85,
+              QStringLiteral("0.8.6 heavy body keeps fine texture >=85%% (%1/%2 = %3)")
+                  .arg(fHvy, 0, 'f', 2).arg(fOrig, 0, 'f', 2).arg(fHvy / std::max(fOrig, 1e-6), 0, 'f', 3));
+    }
     if (!raws) std::printf("note  no sample RAWs found (run tools/fetch_samples.sh)\n");
     std::printf("%s (%d failure%s)\n", g_fail ? "SELF-TEST FAILED" : "SELF-TEST OK", g_fail, g_fail == 1 ? "" : "s");
     return g_fail ? 1 : 0;

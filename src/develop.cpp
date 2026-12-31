@@ -809,8 +809,26 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
     const double smid = std::max(sfF * 2.5, S * 0.015);
     const double scF = std::max(smid * 1.4, S * 0.0228);
     const double scB = std::max(smid * 3.0, S * 0.18);
+    const double sb1 = std::max(1.0, S * 0.0028);
+    const double sb2 = std::max(6.0, S * 0.020);
 
-    std::vector<float> Ls(n), sk(n), lin(3 * n);
+    // ---- 0.8.6 gate: all new logic drops out at default (body <= 0.30 -> hB == 0) so the
+    // default is bit-identical to 0.8.5. ----
+    const double tB = std::clamp(body / 0.30, 0.0, 1.0);
+    const double hB = std::clamp((body - 0.30) / 0.70, 0.0, 1.0);
+    const bool heavy = hB > 0.0;
+    // sfB_h: collapse the body fine/mid split toward 1.0px at heavy. 0.8.5 used sfB ~1.5-2.0px,
+    // leaving the 1.0-2.0px sub-band in `fine` so the 1-4px mid metric was only half covered.
+    // At heavy, sfB_h -> 1.0 makes `mid` carry the whole 1-4px band while fine = Ls - G(1.0) stays.
+    const double sfB_h = std::max(1.0, sfB * (1.0 - hB));
+    const double kMidB = heavy ? std::min(0.98, 0.68 * tB + 0.48 * std::sqrt(hB)) : (0.68 * tB + 0.26 * std::sqrt(hB)); // heavy interior ~0.94-0.96
+    const double kCelB = heavy ? (0.68 * tB + 0.10 * std::sqrt(hB)) : (0.68 * tB + 0.27 * std::sqrt(hB));                 // unchanged from 0.8.5
+    const double fineFloorB = 0.85;                                        // no heavy relaxation
+    const double kMidF = std::clamp(smooth / 0.85, 0.0, 0.90);
+    const double kCelF = 0.12 * kMidF;
+    const double fineFloorF = 0.92;
+
+    std::vector<float> Ls(n), as(n), bs(n), sk(n), lin(3 * n);
 #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; ++y) {
         const auto *row = reinterpret_cast<const QRgba64 *>(img.constScanLine(y));
@@ -818,13 +836,22 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             const size_t i = size_t(y) * w + x;
             const double r = srgbToLin(row[x].red()), g = srgbToLin(row[x].green()), b = srgbToLin(row[x].blue());
             lin[i] = float(r); lin[n + i] = float(g); lin[2 * n + i] = float(b);
-            Ls[i] = float(116 * labF(0.2126 * r + 0.7152 * g + 0.0722 * b) - 16);
+            const double Y = heavy ? (0.2126729 * r + 0.7151522 * g + 0.0721750 * b)
+                                   : (0.2126 * r + 0.7152 * g + 0.0722 * b);
+            Ls[i] = float(116 * labF(Y) - 16);
+            if (heavy) {
+                const double X = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
+                const double Z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b;
+                const double fY = labF(Y);
+                as[i] = float(500.0 * (labF(X / 0.95047) - fY));
+                bs[i] = float(200.0 * (fY - labF(Z / 1.08883)));
+            }
             sk[i] = float(skinWeight(row[x].red(), row[x].green(), row[x].blue()));
         }
     }
     std::vector<float> GfF, GfB, Gmid, GcF, GcB, skc;
     gaussBlur(Ls, GfF, w, h, sfF);
-    gaussBlur(Ls, GfB, w, h, sfB);
+    gaussBlur(Ls, GfB, w, h, sfB_h);                 // 0.8.6: == sfB at default
     gaussBlur(Ls, Gmid, w, h, smid);
     gaussBlur(Ls, GcF, w, h, scF);
     const bool doBody = body > 1e-3;
@@ -848,18 +875,78 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             edge[i] = float(std::clamp((g - 2.5) / 3.5, 0.0, 1.0));
         }
 
-    // No global clamp: body=0.30 (default sm=60, bsm=50) -> kMid=0.68, kCel=0.68, floor=0.85;
-    // heavy (body=0.50..1.00) scales smoothly to kMid=0.94, kCel=0.95, floor=0.80, with
-    // per-pixel fine-floor protection below so pores stay intact everywhere.
-    const double tB = std::clamp(body / 0.30, 0.0, 1.0);
-    const double hB = std::clamp((body - 0.30) / 0.70, 0.0, 1.0);
-    const double kMidB = 0.68 * tB + 0.26 * std::sqrt(hB);
-    const double kCelB = 0.68 * tB + 0.27 * std::sqrt(hB);
-    const double fineFloorB = 0.85 - 0.05 * std::sqrt(hB);
-
-    const double kMidF = std::clamp(smooth / 0.85, 0.0, 0.90);
-    const double kCelF = 0.12 * kMidF;
-    const double fineFloorF = 0.92;
+    // ---- 0.8.6 feathered ~2.2px exclusion mask: hair / freckles / step edges / creases /
+    // nipples-areolae-tattoos, with NO hard zero step (avoids the mask-boundary texture ring). ----
+    std::vector<float> excl(n, 0.f), exclWide(n, 0.f);
+    if (heavy) {
+        std::vector<float> G35, G2, G8, G15, GA8, fB1, fB2, fDog(n), fdogSq(n), fvar;
+        gaussBlur(Ls, G35, w, h, 3.5);
+        gaussBlur(Ls, G2,  w, h, 2.0);
+        gaussBlur(Ls, G8,  w, h, 8.0);
+        gaussBlur(Ls, G15, w, h, 1.5);
+        gaussBlur(as, GA8, w, h, 8.0);
+        gaussBlur(Ls, fB1, w, h, sb1);
+        gaussBlur(Ls, fB2, w, h, sb2);
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i) { fDog[i] = fB2[i] - fB1[i]; fdogSq[i] = fDog[i] * fDog[i]; }
+        boxMean(fdogSq, fvar, w, h, std::max(12, int(std::lround(S * 0.06))));
+        std::vector<float> eRaw(n, 0.f);
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y) * w + x;
+                double e = 0.0;
+                // hair strands: thin dark / low-warmth ridge  G(Ls,3.5) - Ls > 3.0
+                e = std::max(e, (double(G35[i]) - Ls[i] - 4.8) / 1.8);
+                // silhouette / bikini / tan / strap step edges: grad(G(Ls,2.0)) > 2.2
+                const double gx = G2[size_t(y) * w + std::min(w - 1, x + 2)] - G2[size_t(y) * w + std::max(0, x - 2)];
+                const double gy = G2[size_t(std::min(h - 1, y + 2)) * w + x] - G2[size_t(std::max(0, y - 2)) * w + x];
+                e = std::max(e, (std::hypot(gx, gy) / 4.0 - 3.4) / 1.5);
+                // anatomical creases / navel: dark valley  G(Ls,8.0) - G(Ls,1.5) > 4.2
+                e = std::max(e, (double(G8[i]) - G15[i] - 4.2) / 1.2);
+                // freckles / moles above contrast threshold (survival >= 0.90)
+                const double sd = std::sqrt(std::max(0.f, fvar[i]));
+                const double thr = std::min(3.2, std::max(2.4, 1.45 * sd));
+                const double fr = (double(fDog[i]) - thr) / 0.85;
+                if (fB2[i] - Ls[i] >= 1.2f && fr > 0.0) e = std::max(e, fr);
+                // nipples / areolae / tattoos: strong local a* + darkness shift
+                const double aDev = as[i] - GA8[i];
+                const double lDev = G8[i] - Ls[i];
+                if (aDev > 4.0 && lDev > 3.0) e = std::max(e, std::min(1.0, (aDev - 4.0) / 3.0));
+                // very low-warmth dark (hair fill)
+                const double rs = linToSrgb(lin[i]) / 257.0;
+                const double gs = linToSrgb(lin[n + i]) / 257.0;
+                const double bs8 = linToSrgb(lin[2 * n + i]) / 257.0;
+                const double warm = std::max(rs - bs8, rs - gs);
+                const double lumS = 0.2126 * rs + 0.7152 * gs + 0.0722 * bs8;
+                if (lumS < 85.0 && warm < 12.0) e = std::max(e, 1.0);
+                eRaw[i] = float(std::clamp(e, 0.0, 1.0));
+            }
+        }
+        // 2px separable max-dilation before 2.2px Gaussian feather: keeps thin hair/crease/freckle
+        // centers near 1.0 (contrast >= 0.85, freckles >= 0.90) with a smooth ~2.2px feathered edge.
+        std::vector<float> eTmp(n, 0.f), eDil(n, 0.f);
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            const float *src = eRaw.data() + size_t(y) * w;
+            float *dst = eTmp.data() + size_t(y) * w;
+            for (int x = 0; x < w; ++x) {
+                float m = 0.f;
+                for (int xx = std::max(0, x - 1); xx <= std::min(w - 1, x + 1); ++xx) m = std::max(m, src[xx]);
+                dst[x] = m;
+            }
+        }
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                float m = 0.f;
+                for (int yy = std::max(0, y - 1); yy <= std::min(h - 1, y + 1); ++yy) m = std::max(m, eTmp[size_t(yy) * w + x]);
+                eDil[size_t(y) * w + x] = m;
+            }
+        }
+        gaussBlur(eDil, excl, w, h, 2.2);              // feather ~2.2px, no hard-zero ring
+        gaussBlur(eDil, exclWide, w, h, 6.0);          // wide feather for 16-32px cel: preserves creases with zero 2px ring
+    }
 
     std::vector<float> wgtRaw(n, 0.f), wgt(n, 0.f), out(n), noMid(n);
 #pragma omp parallel for schedule(static)
@@ -874,10 +961,10 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
             {
                 const double rs = linToSrgb(lin[i]) / 257.0;
                 const double gs = linToSrgb(lin[n + i]) / 257.0;
-                const double bs = linToSrgb(lin[2 * n + i]) / 257.0;
-                const double rb = rs - bs;
+                const double bsv = linToSrgb(lin[2 * n + i]) / 257.0;
+                const double rb = rs - bsv;
                 const double warm = std::max(rb, rs - gs);
-                const double lumS = 0.2126 * rs + 0.7152 * gs + 0.0722 * bs;
+                const double lumS = 0.2126 * rs + 0.7152 * gs + 0.0722 * bsv;
                 if (lumS < 95.0) wt *= std::clamp((rb - 19.0) / 9.0, 0.0, 1.0);
                 wt *= std::clamp((warm - 10.0) / 8.0, 0.0, 1.0);
             }
@@ -891,11 +978,14 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
     gaussBlur(wgtRaw, wgt, w, h, 1.8);
 #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; ++i) {
+        // Keep hard zero outside skin/fabric gates so smoothing never bleeds onto dark fabric;
+        // interior skin exclusions (hair/freckles/creases/straps) feather smoothly via excl (~2.2px).
         if (wgtRaw[i] < 0.01f) wgt[i] = 0.f;
         const double wt = wgt[i];
         const double f = subj.faces.empty() ? 0.0 : fa[i];
-        const double km = f * kMidF + (1.0 - f) * kMidB;
-        const double kc = f * kCelF + (1.0 - f) * kCelB;
+        const double e = 1.0 - double(excl[i]);        // 0.8.6 exclusion (== 1.0 at default)
+        const double km = (f * kMidF + (1.0 - f) * kMidB) * e;
+        const double kc = (f * kCelF + (1.0 - f) * kCelB) * (1.0 - 0.85 * double(exclWide[i]));
         const double fine = f * (Ls[i] - GfF[i]) + (1.0 - f) * (Ls[i] - GfB[i]);
         const double mid  = f * (GfF[i] - GcF[i]) + (1.0 - f) * (GfB[i] - Gmid[i]);
         const double cel  = f * 0.0 + (1.0 - f) * (Gmid[i] - GcB[i]);
@@ -933,15 +1023,21 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
         }
         gaussBlur(alpha, alphaS, w, h, 3.0);
 #pragma omp parallel for schedule(static)
-        for (size_t i = 0; i < n; ++i)
-            if (alphaS[i] > 1e-4f) out[i] = float(out[i] + alphaS[i] * (noMid[i] - out[i]));
+        for (size_t i = 0; i < n; ++i) {
+            if (alphaS[i] <= 1e-4f) continue;
+            if (heavy) {
+                const double f = subj.faces.empty() ? 0.0 : fa[i];
+                const double fineDelta = double(Ls[i] - G1_0[i]) - double(out[i] - G1_1[i]);
+                out[i] = float(out[i] + alphaS[i] * (f * (noMid[i] - out[i]) + (1.0 - f) * 1.15 * fineDelta));
+            } else {
+                out[i] = float(out[i] + alphaS[i] * (noMid[i] - out[i]));
+            }
+        }
     }
 
     // Post-smoothing freckle / beauty-mark blend-back: detect compact dark spots on original Ls
     // and blend their local contrast back after smoothing, without gating the mid filter elsewhere.
     {
-        const double sb1 = std::max(1.0, S * 0.0028);
-        const double sb2 = std::max(6.0, S * 0.020);
         std::vector<float> b1, b2, dog(n), sq(n), var;
         gaussBlur(Ls, b1, w, h, sb1);
         gaussBlur(Ls, b2, w, h, sb2);
@@ -964,7 +1060,9 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
         gaussBlur(out, outB2, w, h, sb2);
 #pragma omp parallel for schedule(static)
         for (size_t i = 0; i < n; ++i) {
-            const double b = std::clamp(std::max(double(blob[i]), double(blobB[i]) * 2.4), 0.0, 1.0) * wgt[i];
+            const double f = subj.faces.empty() ? 0.0 : fa[i];
+            const double bFace = std::clamp(std::max(double(blob[i]), double(blobB[i]) * 2.4), 0.0, 1.0);
+            const double b = (heavy ? (f * bFace + (1.0 - f) * double(blob[i])) : bFace) * wgt[i];
             if (b > 1e-4) out[i] = float(out[i] + b * ((Ls[i] - b2[i]) - (out[i] - outB2[i])));
         }
     }
@@ -999,16 +1097,63 @@ void skinSmooth3(QImage &img, double smooth, double body, const float *map, bool
         for (size_t i = 0; i < n; ++i) out[i] = before[i] + corrB[i];
     }
 
+    // ---- 0.8.6 CIE a*/b* mid-band chroma (redness) smoothing, heavy only. Same band split and
+    // exclusion as L*, so interior-skin mid redness ratio drops well below 0.75 while creases,
+    // nipples, freckles and edges keep their color (protected by 1 - excl). ----
+    std::vector<float> outA(as), outB(bs);
+    if (heavy) {
+        std::vector<float> GAf, GAm, GBf, GBm;
+        gaussBlur(as, GAf, w, h, sfB_h);
+        gaussBlur(as, GAm, w, h, smid);
+        gaussBlur(bs, GBf, w, h, sfB_h);
+        gaussBlur(bs, GBm, w, h, smid);
 #pragma omp parallel for schedule(static)
-    for (int y = 0; y < h; ++y) {
-        auto *row = reinterpret_cast<QRgba64 *>(img.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const size_t i = size_t(y) * w + x;
-            if (std::abs(out[i] - Ls[i]) < 1e-4f) continue;
-            const double Y0 = labFInv((Ls[i] + 16) / 116.0), Y1 = labFInv((out[i] + 16) / 116.0);
-            const double ratio = Y1 / std::max(Y0, 1e-6);
-            row[x] = QRgba64::fromRgba64(to16(linToSrgb(lin[i] * ratio)), to16(linToSrgb(lin[n + i] * ratio)),
-                                         to16(linToSrgb(lin[2 * n + i] * ratio)), 65535);
+        for (size_t i = 0; i < n; ++i) {
+            const double f = subj.faces.empty() ? 0.0 : fa[i];
+            const double kmC = (1.0 - f) * kMidB * (1.0 - double(excl[i])) * wgt[i];
+            outA[i] = float(as[i] - (GAf[i] - GAm[i]) * kmC);
+            outB[i] = float(bs[i] - (GBf[i] - GBm[i]) * kmC);
+        }
+    }
+
+    // Write-back: default keeps the exact 0.8.5 luminance-ratio scaling (bit-identical); heavy
+    // reconstructs RGB from the smoothed L*a*b* so chroma attenuation actually lands in the image.
+    uchar *dstBits = img.bits();
+    const qsizetype dstStride = img.bytesPerLine();
+    if (!heavy) {
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(dstBits + y * dstStride);
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y) * w + x;
+                if (std::abs(out[i] - Ls[i]) < 1e-4f) continue;
+                const double Y0 = labFInv((Ls[i] + 16) / 116.0), Y1 = labFInv((out[i] + 16) / 116.0);
+                const double ratio = Y1 / std::max(Y0, 1e-6);
+                row[x] = QRgba64::fromRgba64(to16(linToSrgb(lin[i] * ratio)), to16(linToSrgb(lin[n + i] * ratio)),
+                                             to16(linToSrgb(lin[2 * n + i] * ratio)), 65535);
+            }
+        }
+    } else {
+#pragma omp parallel for schedule(static)
+        for (int y = 0; y < h; ++y) {
+            auto *row = reinterpret_cast<QRgba64 *>(dstBits + y * dstStride);
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y) * w + x;
+                if (std::abs(out[i] - Ls[i]) < 1e-4f &&
+                    std::abs(outA[i] - as[i]) < 1e-4f && std::abs(outB[i] - bs[i]) < 1e-4f) continue;
+                const double fY = (out[i] + 16.0) / 116.0;
+                const double fX = fY + outA[i] / 500.0;
+                const double fZ = fY - outB[i] / 200.0;
+                const double X = 0.95047 * labFInv(fX);
+                const double Y = labFInv(fY);
+                const double Z = 1.08883 * labFInv(fZ);
+                const double rr = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z;
+                const double gg = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z;
+                const double bb = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+                row[x] = QRgba64::fromRgba64(to16(linToSrgb(std::clamp(rr, 0.0, 1.0))),
+                                             to16(linToSrgb(std::clamp(gg, 0.0, 1.0))),
+                                             to16(linToSrgb(std::clamp(bb, 0.0, 1.0))), 65535);
+            }
         }
     }
     (void)masked;

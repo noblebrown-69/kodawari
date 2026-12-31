@@ -88,6 +88,18 @@ Every preset leaves crop, spot heals and masks alone, and every one works with t
 - **Strength:** one Amount slider from 0 to 100, defaulting to about 30–40, with a maximum around f/1.4. Most frames want subtle separation, because the location is a character and should stay readable.
 - **Extras:** a Focal Range control that blurs only beyond a set distance, and a brush that removes blur from props she touches, such as a pool edge, chair or bed.
 
+### Interior-skin metric and exclusion masks (0.8.6)
+- **Target scope:** the heavy-body mid-band target (**0.40–0.45**, 1–4 px band, after/before RMS ratio) applies **only to interior skin** (blotches, redness, and uneven texture). Default body strength (`sm=60;bsm=50`, `body <= 0.30`) is unchanged and bit-identical to 0.8.5.
+- **Excluded from both smoothing and measurement (feathered ~2–3 px, no hard step ring):**
+  - Hair strands (thin dark / low-warmth linear ridges).
+  - Freckles and moles above the size and contrast threshold (survival **>= 90%**).
+  - Silhouette edges and anatomical creases such as the glute crease and hamstring line (contrast **>= 0.85**).
+  - Tattoos, nipples and areolae, and the navel.
+  - Bikini, tan, and strap lines: protect the narrow contrast edge itself, not the redness next to it.
+- **Boundary ring rule:** every exclusion mask is feathered by ~2–3 px (2.2 px Gaussian for mid-band and CIE a*/b* chroma; 6.0 px wide feather for 16–32 px cellulite) so there is no visible ring of texture at the mask boundary (boundary mid ratio stays monotonic between smoothed interior and excluded feature, overshoot < 1.0).
+- **Coverage rule:** report interior-skin coverage (% of region skin counted as interior) alongside every ratio. Flag any region under **50%** as `insufficient coverage`, not a pass.
+- **Floors that still hold at heavy:** fine face **>= 0.85**, fine body **>= 0.85** (default >= 0.80), cellulite **>= 0.25** (~0.30 at heavy), low band **>= 0.95**, fabric **0.98–1.03**, and speculars / water droplets preserved.
+
 ## (4) Things that would block switching
 1. **Batch editing:** Sync Settings across selected frames, Copy and Paste with a checkbox picker, Auto Sync, and Previous (apply the last frame's settings).
 2. **Library and culling:** import by date folder, star ratings, pick and reject flags, color labels, and filters on all of them. A full-screen cull view rated from the keyboard (0–5, P, X, arrow keys), a compare view of 2 to 4 frames, a 100% loupe, and fast previews. He culls 500+ RAWs per shoot, so culling speed alone can block the switch.
